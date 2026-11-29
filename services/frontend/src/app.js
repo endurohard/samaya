@@ -3140,9 +3140,24 @@ import {
   document.getElementById('bBookingColors')?.addEventListener('click', (e) => {
     const dot = e.target.closest('.bk-color');
     if (!dot) return;
+    const prev = selectedBookingColor;
     selectedBookingColor = dot.dataset.color || null;
     renderBookingColors();
+    // В открытой записи цвет применяется сразу, без «Сохранить» — как и
+    // правка суммы: администраторы меняли цвет, закрывали окно крестиком и
+    // считали, что запись перекрашена. Шлём ТОЛЬКО цвет, чтобы не сохранить
+    // заодно недоделанные правки остальных полей формы.
+    if (editingBookingId && addBookingMode !== 'block' && prev !== selectedBookingColor) {
+      void autoSaveBookingColor(editingBookingId, selectedBookingColor);
+    }
   });
+
+  async function autoSaveBookingColor(id, color) {
+    const { ok, data, status } = await apiCall('PATCH', `/api/bookings/${id}`, { color });
+    if (!ok) { toast(`Цвет не сохранён: ${data?.error || status}`); return; }
+    await loadBookings();
+    toast('Цвет записи обновлён');
+  }
 
   document.getElementById('bBlockColors')?.addEventListener('click', (e) => {
     const dot = e.target.closest('.color-dot');
