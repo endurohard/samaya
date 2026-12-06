@@ -35,5 +35,8 @@ export function zonedLocalDate(instant: Date, tz: string): string {
   const dtf = new Intl.DateTimeFormat('en-CA', {
     timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
   });
-  return dtf.format(instant); // en-CA даёт YYYY-MM-DD
+  // Порядок и разделители format() зависят от версии ICU, а SQL ждёт ISO-дату.
+  const parts = dtf.formatToParts(instant);
+  const get = (type: string) => parts.find((p) => p.type === type)!.value;
+  return `${get('year')}-${get('month')}-${get('day')}`;
 }

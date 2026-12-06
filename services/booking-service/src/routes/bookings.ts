@@ -5,18 +5,28 @@ import { z } from 'zod';
 import { isoDate } from '../validators';
 import { pool } from '../db';
 import { authenticate, requireRole, HttpError } from '../middleware';
-import { loadServiceSnapshots, assertMaster, assertMasterActor, assertNoTimeBlock } from '../services';
+import { loadServiceSnapshots, assertMaster, assertMasterActor, assertNoTimeBlock, assertBookingWithinSchedule } from '../services';
 import { logBookingChange, diffFields } from '../audit';
 import { config } from '../config';
 import { sendMail, buildReviewEmail } from '../mailer';
 import { notifyMasterNewBooking } from '../notify';
 import { findOrCreateClientId, normalizePhone } from '../client-link';
+import { refundBookingToBalance } from '../balance-refund';
 
 const router = Router();
 router.use(authenticate);
 
+// Возвраты хранятся отдельно от неизменяемых исходных оплат. Legacy-отмены
+// удаляли оплаты: их остаток ограничиваем нулём, а не показываем отрицательным.
+const paidTotalSql = `GREATEST(0,
+  COALESCE((SELECT SUM(bp.amount)::float8 FROM bookings.booking_payments bp
+    WHERE bp.company_id = b.company_id AND bp.booking_id = b.id), 0)
+  - COALESCE((SELECT SUM(bo.amount)::float8 FROM clients.balance_operations bo
+    WHERE bo.company_id = b.company_id AND bo.booking_id = b.id AND bo.kind = 'refund'), 0))`;
+
 // ===== List bookings =====
 const listSchema = z.object({
+  city: z.enum(['Москва', 'Каспийск']).optional(),
   from: isoDate(),
   to: isoDate(),
   master_id: z.string().uuid().optional(),
@@ -42,6 +52,10 @@ router.get('/', async (req, res, next) => {
       params.push(q.master_id);
       where += ` AND b.master_id = $${params.length}`;
     }
+    if (q.city) {
+      params.push(q.city);
+      where += ` AND b.city = $${params.length}`;
+    }
     if (q.client_phone) {
       // Нормализуем фильтр — телефоны в записях хранятся нормализованными.
       params.push(normalizePhone(q.client_phone));
@@ -62,7 +76,7 @@ router.get('/', async (req, res, next) => {
     }
 
     const { rows } = await pool.query(
-      `SELECT b.id, b.master_id, b.manager_id, b.client_id, b.client_phone, b.client_name,
+      `SELECT b.id, b.city, b.master_id, b.manager_id, b.client_id, b.client_phone, b.client_name,
               b.starts_at, b.ends_at, b.status, b.notes, b.total_price::float8 AS total_price,
               b.source, b.created_at, b.updated_at, b.canceled_at, b.completed_at,
               b.paid_at, b.payment_method, b.color,
@@ -71,9 +85,7 @@ router.get('/', async (req, res, next) => {
               -- Фактически проведённая оплата. Брать total_price нельзя:
               -- цену записи правят после продажи, и «оплачено» в карточке
               -- менялось вместе с ней, показывая деньги, которых в кассе нет.
-              COALESCE((SELECT SUM(bp.amount)::float8
-                          FROM bookings.booking_payments bp
-                         WHERE bp.booking_id = b.id), 0) AS paid_total,
+              ${paidTotalSql} AS paid_total,
               COALESCE(m.display_name, '') AS master_name,
               COALESCE(
                 (SELECT json_agg(json_build_object(
@@ -642,10 +654,13 @@ router.patch('/reviews/:id/reply', requireRole(['owner', 'admin']), async (req, 
 router.get('/:id', async (req, res, next) => {
   try {
     const { rows } = await pool.query(
-      `SELECT b.id, b.master_id, b.manager_id, b.client_id, b.client_phone, b.client_name,
+      `SELECT b.id, b.city, b.master_id, b.manager_id, b.client_id, b.client_phone, b.client_name,
               b.starts_at, b.ends_at, b.status, b.notes, b.source,
               b.created_at, b.updated_at, b.canceled_at, b.completed_at, b.cancel_reason,
               b.total_price::float8 AS total_price,
+              b.paid_at, b.payment_method, b.color,
+              b.discount_pct::float8 AS discount_pct, b.discount_amount::float8 AS discount_amount,
+              ${paidTotalSql} AS paid_total,
               COALESCE(
                 (SELECT json_agg(json_build_object(
                     'service_id', bs.service_id,
@@ -668,6 +683,7 @@ router.get('/:id', async (req, res, next) => {
 
 // ===== Create (admin/master) =====
 const createSchema = z.object({
+  city: z.enum(['Москва', 'Каспийск']).nullable().optional(),
   master_id: z.string().uuid(),
   service_ids: z.array(z.string().uuid()).min(1),
   starts_at: z.string().datetime({ offset: true }),
@@ -736,6 +752,7 @@ router.post('/', requireRole(['owner', 'admin', 'master']), async (req, res, nex
     const startsAt = new Date(input.starts_at);
     const endsAt = new Date(startsAt.getTime() + totalDuration * 60_000);
 
+    const city = await assertBookingWithinSchedule(client, companyId, input.master_id, startsAt, endsAt, input.city);
     // Время, занятое мастером под перерыв/обучение, недоступно и админу —
     // иначе смысл блокировки теряется: её же обойдут из журнала.
     await assertNoTimeBlock(client, companyId, input.master_id, startsAt, endsAt);
@@ -744,8 +761,8 @@ router.post('/', requireRole(['owner', 'admin', 'master']), async (req, res, nex
       `INSERT INTO bookings.bookings
          (company_id, master_id, client_id, client_phone, client_name,
           starts_at, ends_at, status, total_price, source, notes, manager_id,
-          discount_pct, discount_amount, color)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,'confirmed',$8,'admin',$9,$10,$11,$12,$13)
+          discount_pct, discount_amount, color, city)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'confirmed',$8,'admin',$9,$10,$11,$12,$13,$14)
        RETURNING *, total_price::float8 AS total_price`,
       [
         companyId, input.master_id,
@@ -759,6 +776,7 @@ router.post('/', requireRole(['owner', 'admin', 'master']), async (req, res, nex
         discountPct,
         discountAmount,
         input.color ?? null,
+        city,
       ],
     );
     const booking = ins.rows[0];
@@ -824,6 +842,8 @@ router.post('/', requireRole(['owner', 'admin', 'master']), async (req, res, nex
 
 // ===== Update notes/status =====
 const patchSchema = z.object({
+  refund_to_balance: z.boolean().optional(),
+  city: z.enum(['Москва', 'Каспийск']).nullable().optional(),
   notes: z.string().max(2000).optional(),
   status: z.enum(['pending', 'confirmed']).optional(),
   master_id: z.string().uuid().optional(),
@@ -861,6 +881,12 @@ router.patch('/:id', requireRole(['owner', 'admin']), async (req, res, next) => 
     );
     const before = cur.rows[0];
     if (!before) { await client.query('ROLLBACK'); return next(new HttpError(404, 'booking not found')); }
+    if (before.status === 'completed' && input.status !== undefined) {
+      throw new HttpError(409, 'оплаченную запись нельзя открыть повторно — используйте отмену с возвратом на баланс', 'PAID_STATUS_LOCKED');
+    }
+    if (['canceled', 'no_show'].includes(before.status) && input.status !== undefined) {
+      throw new HttpError(409, 'для новой продажи создайте новую запись: отменённую нельзя провести повторно', 'PAID_STATUS_LOCKED');
+    }
     // Завершённую запись править разрешаем: в кассе ошибаются, и исправить
     // цену должно быть можно. Но её суммы уже в выручке и зарплате, поэтому
     // каждая такая правка обязательно попадает в историю изменений — иначе
@@ -870,6 +896,7 @@ router.patch('/:id', requireRole(['owner', 'admin']), async (req, res, next) => 
     // альтернатива — запрет правки, который ломает рабочий сценарий.
 
     const masterId = input.master_id ?? before.master_id;
+    const city = input.city === undefined ? before.city ?? null : input.city;
     if (input.master_id) await assertMaster(client, companyId, masterId);
 
     // Услуги и цены пересобираем целиком, если состав прислали.
@@ -878,34 +905,89 @@ router.patch('/:id', requireRole(['owner', 'admin']), async (req, res, next) => 
     let totalDuration = Math.round(
       (new Date(before.ends_at).getTime() - new Date(before.starts_at).getTime()) / 60_000,
     );
-    if (input.service_ids) {
-      const base = await loadServiceSnapshots(client, companyId, input.service_ids);
+    const rebuildServices = input.service_ids !== undefined || input.price_overrides !== undefined
+      || input.duration_overrides !== undefined || input.service_managers !== undefined;
+    const placementInput = input.starts_at !== undefined || input.master_id !== undefined
+      || input.city !== undefined || rebuildServices;
+    const previous = placementInput ? (await client.query(
+      `SELECT service_id AS id, service_name AS name, price::float8 AS price, duration_minutes, manager_id
+       FROM bookings.booking_services WHERE booking_id = $1 ORDER BY sort_order, service_name`, [req.params.id])).rows : [];
+    if (placementInput) totalDuration = previous.reduce((sum, s) => sum + Number(s.duration_minutes), 0);
+    if (rebuildServices) {
+      const base = input.service_ids
+        ? await loadServiceSnapshots(client, companyId, input.service_ids) : previous;
       services = base.map((s) => {
-        const price = input.price_overrides?.[s.id];
-        const duration = input.duration_overrides?.[s.id];
+        const saved = previous.find((p) => p.id === s.id);
         return {
           ...s,
-          price: price === undefined ? s.price : price,
-          duration_minutes: duration === undefined ? s.duration_minutes : duration,
-          manager_id: input.service_managers?.[s.id] ?? null,
+          price: input.price_overrides?.[s.id] ?? saved?.price ?? s.price,
+          duration_minutes: input.duration_overrides?.[s.id] ?? saved?.duration_minutes ?? s.duration_minutes,
+          manager_id: input.service_managers?.[s.id] === undefined
+            ? saved?.manager_id ?? null : input.service_managers[s.id],
         };
       });
-      totalPrice = round2(services.reduce((acc, s) => acc + Number(s.price), 0));
-      totalDuration = services.reduce((acc, s) => acc + s.duration_minutes, 0);
+      totalPrice = round2(services!.reduce((acc, s) => acc + Number(s.price), 0));
+      totalDuration = services!.reduce((acc, s) => acc + s.duration_minutes, 0);
     }
 
     const startsAt = input.starts_at ? new Date(input.starts_at) : new Date(before.starts_at);
     const endsAt = new Date(startsAt.getTime() + totalDuration * 60_000);
 
     // Время или мастер изменились — проверяем, что слот свободен.
-    if (input.starts_at || input.master_id || input.service_ids) {
+    const placementChanged = masterId !== before.master_id || city !== (before.city ?? null)
+      || startsAt.getTime() !== new Date(before.starts_at).getTime()
+      || endsAt.getTime() !== new Date(before.ends_at).getTime();
+    if (placementChanged) {
+      await assertMaster(client, companyId, masterId);
+      await assertBookingWithinSchedule(client, companyId, masterId, startsAt, endsAt, city);
       await assertNoTimeBlock(client, companyId, masterId, startsAt, endsAt);
+      // EXCLUDE защищает только активные строки; completed при переносе
+      // также не должен оказаться поверх другой активной записи.
+      const busy = await client.query(
+        `SELECT 1 FROM bookings.bookings WHERE company_id = $1 AND master_id = $2
+           AND status IN ('pending','confirmed') AND id <> $5::uuid
+           AND starts_at < $4::timestamptz AND ends_at > $3::timestamptz LIMIT 1`,
+        [companyId, masterId, startsAt.toISOString(), endsAt.toISOString(), req.params.id]);
+      if (busy.rows.length) throw new HttpError(409, 'на это время у мастера уже есть запись', 'TIME_TAKEN');
     }
 
     const discountPct = input.discount_pct ?? Number(before.discount_pct ?? 0);
     const discountAmount = input.discount_pct !== undefined
       ? round2(totalPrice * discountPct / 100)
       : Math.min(round2(input.discount_amount ?? Number(before.discount_amount ?? 0)), totalPrice);
+
+    let refundedToBalance = 0;
+    const oldDue = round2(Number(before.total_price) - Number(before.discount_amount ?? 0));
+    const newDue = round2(totalPrice - discountAmount);
+    const payrollInputsChanged = masterId !== before.master_id
+      || (input.manager_id !== undefined && input.manager_id !== before.manager_id)
+      || (services !== null && (services.length !== previous.length || services.some((s) => {
+        const p = previous.find((item) => item.id === s.id);
+        return !p || Number(p.price) !== Number(s.price) || (p.manager_id ?? null) !== s.manager_id;
+      })));
+    if (before.status === 'completed' && (oldDue !== newDue || payrollInputsChanged)) {
+      if (oldDue !== newDue && input.refund_to_balance !== true) {
+        throw new HttpError(409, 'изменение оплаченной суммы требует явного возврата переплаты на баланс', 'PAID_NEEDS_REFUND');
+      }
+      // Тот же claim, которым пользуется salary-worker: ждём его транзакцию
+      // до проверки начислений. Временный свой claim удаляем перед COMMIT,
+      // чтобы зарплата позже посчиталась уже по исправленной цене.
+      const claim = await client.query(
+        `INSERT INTO salary.booking_accrued (company_id, booking_id) VALUES ($1, $2)
+         ON CONFLICT (booking_id) DO NOTHING RETURNING booking_id`, [companyId, req.params.id]);
+      await client.query(
+        `SELECT 1 FROM salary.booking_accrued WHERE company_id = $1 AND booking_id = $2 FOR UPDATE`, [companyId, req.params.id]);
+      const accruals = await client.query(
+        `SELECT 1 FROM salary.accruals WHERE company_id = $1 AND source_booking_id = $2 LIMIT 1`,
+        [companyId, req.params.id]);
+      if ((oldDue !== newDue && (Number(before.bonus_spend ?? 0) !== 0 || Number(before.bonus_accrual ?? 0) !== 0)) || accruals.rows.length) {
+        throw new HttpError(409, 'начислены бонусы или зарплата — отмените продажу с возвратом и создайте новую запись', 'PAID_ADJUSTMENT_UNSUPPORTED');
+      }
+      if (oldDue !== newDue) refundedToBalance = await refundBookingToBalance(
+        client, companyId, req.params.id, before.client_id, req.auth!.sub, newDue);
+      if (claim.rows.length) await client.query(
+        `DELETE FROM salary.booking_accrued WHERE company_id = $1 AND booking_id = $2`, [companyId, req.params.id]);
+    }
 
     const upd = await client.query(
       `UPDATE bookings.bookings SET
@@ -921,6 +1003,7 @@ router.patch('/:id', requireRole(['owner', 'admin']), async (req, res, next) => 
          discount_pct    = $13,
          discount_amount = $14,
          color           = CASE WHEN $15::boolean THEN $16::text ELSE color END,
+         city            = $17::text,
          updated_at      = NOW()
        WHERE company_id = $1 AND id = $2
        RETURNING *, total_price::float8 AS total_price`,
@@ -940,17 +1023,18 @@ router.patch('/:id', requireRole(['owner', 'admin']), async (req, res, next) => 
         discountAmount,
         input.color !== undefined,
         input.color ?? null,
+        city,
       ],
     );
 
     // Прежний состав фиксируем до замены — иначе сравнивать будет не с чем.
+    const serviceAuditSnapshot = (items: { id: string; name: string; price: number; duration_minutes: number; manager_id?: string | null }[]) =>
+      JSON.stringify(items.map((s) => ({ service_id: s.id, name: s.name, price: Number(s.price),
+        duration_minutes: Number(s.duration_minutes), manager_id: s.manager_id ?? null }))
+        .sort((a, b) => a.service_id.localeCompare(b.service_id)));
     let servicesBefore = '';
     if (services) {
-      const prev = await client.query(
-        `SELECT service_name FROM bookings.booking_services WHERE booking_id = $1`,
-        [req.params.id],
-      );
-      servicesBefore = prev.rows.map((r) => r.service_name).sort().join(', ');
+      servicesBefore = serviceAuditSnapshot(previous);
       await client.query(`DELETE FROM bookings.booking_services WHERE booking_id = $1`, [req.params.id]);
       const vals: string[] = [];
       const params: unknown[] = [];
@@ -969,7 +1053,7 @@ router.patch('/:id', requireRole(['owner', 'admin']), async (req, res, next) => 
 
     const after = upd.rows[0];
     const changes = diffFields(before, after, [
-      'notes', 'status', 'master_id', 'starts_at', 'ends_at',
+      'notes', 'status', 'master_id', 'starts_at', 'ends_at', 'city',
       'client_phone', 'client_name', 'manager_id',
       'total_price', 'discount_pct', 'discount_amount',
     ]);
@@ -977,7 +1061,7 @@ router.patch('/:id', requireRole(['owner', 'admin']), async (req, res, next) => 
     // любом сохранении, и без сравнения история заполнялась бы строкой
     // «услуги: — → …» даже когда услуги не трогали.
     if (services) {
-      const after2 = services.map((s) => s.name).sort().join(', ');
+      const after2 = serviceAuditSnapshot(services);
       if (servicesBefore !== after2) changes.services = { from: servicesBefore || '—', to: after2 };
     }
     if (Object.keys(changes).length) {
@@ -991,7 +1075,7 @@ router.patch('/:id', requireRole(['owner', 'admin']), async (req, res, next) => 
     }
 
     await client.query('COMMIT');
-    return res.json(after);
+    return res.json({ ...after, refunded_to_balance: refundedToBalance });
   } catch (e: unknown) {
     await client.query('ROLLBACK').catch(() => { /* соединение уже мертво */ });
     if (typeof e === 'object' && e !== null && (e as { code?: string }).code === '23P01') {
@@ -1031,6 +1115,7 @@ const cancelSchema = z.object({
   // Без флага оплаченная запись по-прежнему не отменяется — чтобы случайный
   // клик по «Отменить» не увёл выручку.
   refund: z.boolean().optional(),
+  refund_to_balance: z.boolean().optional(),
 });
 
 router.post('/:id/cancel', requireRole(['owner', 'admin', 'master']), async (req, res, next) => {
@@ -1071,10 +1156,10 @@ router.post('/:id/cancel', requireRole(['owner', 'admin', 'master']), async (req
       await client.query('ROLLBACK');
       return next(new HttpError(404, 'booking not found or not cancellable'));
     }
-    if (isPaid && !input.refund) {
+    if (isPaid && input.refund_to_balance !== true) {
       await client.query('ROLLBACK');
       return next(new HttpError(409,
-        'запись оплачена: отмена возможна только с возвратом (refund=true)', 'PAID_NEEDS_REFUND'));
+        'запись оплачена: явно выберите возврат на баланс клиента (refund_to_balance=true)', 'PAID_NEEDS_REFUND'));
     }
     // Возврат — деньги, а не расписание: мастеру его не доверяем.
     if (isPaid && req.auth!.role === 'master') {
@@ -1082,6 +1167,7 @@ router.post('/:id/cancel', requireRole(['owner', 'admin', 'master']), async (req
       return next(new HttpError(403, 'возврат по оплаченной записи оформляет администратор', 'FORBIDDEN'));
     }
 
+    if (isPaid && input.no_show) throw new HttpError(400, 'возврат продажи оформляется отменой, не неявкой', 'INVALID_REFUND_MODE');
     if (isPaid) {
       await refundCompletedBooking(client, req, bk0);
     }
@@ -1106,10 +1192,11 @@ router.post('/:id/cancel', requireRole(['owner', 'admin', 'master']), async (req
         cancel_reason: input.cancel_reason ?? null,
         no_show: !!input.no_show,
         refunded: isPaid,
+        refund_to_balance: isPaid,
       }), input.no_show ? 'booking.no_show' : 'booking.canceled'],
     );
     await client.query('COMMIT');
-    return res.json({ ...upd.rows[0], refunded: isPaid });
+    return res.json({ ...upd.rows[0], refunded: isPaid, refund_to_balance: isPaid });
   } catch (e) {
     await client.query('ROLLBACK');
     return next(e);
@@ -1130,46 +1217,15 @@ async function refundCompletedBooking(
   bk: { id: string; client_id: string | null; bonus_spend: number; bonus_accrual: number },
 ): Promise<void> {
   const companyId = req.auth!.company_id;
-  const token = (req.headers.authorization || '').slice(7);
-  const auth = { Authorization: `Bearer ${token}` };
-
-  // 1. Касса. Возвращаем ровно те части, что создавали приход: оплата с
-  // баланса и сертификатом прихода не делала — ей здесь делать нечего.
-  const pays = await client.query(
-    `SELECT method, amount::float8 AS amount
-       FROM bookings.booking_payments
-      WHERE company_id = $1 AND booking_id = $2`,
-    [companyId, bk.id],
-  );
-  const cashParts = pays.rows.filter(
-    (p) => p.method === 'cash' || p.method === 'card' || p.method === 'online');
-  if (cashParts.length > 0) {
-    const accResp = await fetch(`${config.FINANCE_SERVICE_URL}/api/finance/accounts`, { headers: auth });
-    if (!accResp.ok) throw new HttpError(502, 'касса недоступна — возврат не проведён, повторите', 'FINANCE_DOWN');
-    const accounts = ((await accResp.json() as { items?: { id: string; type: string; is_active: boolean }[] }).items) || [];
-    for (const pp of cashParts) {
-      const wantType = pp.method === 'cash' ? 'cash' : 'bank';
-      const account = accounts.find((a) => a.type === wantType && a.is_active !== false)
-        ?? accounts.find((a) => a.is_active !== false);
-      if (!account) throw new HttpError(409, 'в финансах нет ни одного счёта для возврата', 'NO_ACCOUNT');
-      const expResp = await fetch(`${config.FINANCE_SERVICE_URL}/api/finance/operations/expense`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...auth },
-        body: JSON.stringify({
-          account_id: account.id,
-          amount: pp.amount,
-          op_date: new Date().toISOString().slice(0, 10),
-          note: `Возврат: запись ${bk.id.slice(0, 8)} (${pp.method})`,
-          source_type: `booking_refund:${pp.method}`,
-          source_id: bk.id,
-        }),
-      });
-      if (!expResp.ok) throw new HttpError(502, 'не удалось провести возврат в кассу — отмена не выполнена, повторите', 'FINANCE_DOWN');
-    }
-  }
+  // Деньги остаются в кассе: зачисление на баланс не создаёт внешнего расхода.
+  // Маркер сериализует отмену с salary-worker: устаревшая пачка не должна
+  // начислить зарплату заново после того, как мы её сторнировали.
   await client.query(
-    `DELETE FROM bookings.booking_payments WHERE company_id = $1 AND booking_id = $2`,
-    [companyId, bk.id]);
+    `INSERT INTO salary.booking_accrued (company_id, booking_id)
+     VALUES ($1, $2) ON CONFLICT (booking_id) DO NOTHING`, [companyId, bk.id]);
+  await client.query(
+    `SELECT 1 FROM salary.booking_accrued WHERE company_id = $1 AND booking_id = $2 FOR UPDATE`, [companyId, bk.id]);
+  await refundBookingToBalance(client, companyId, bk.id, bk.client_id, req.auth!.sub);
 
   // 2. Зарплата. Мгновенные начисления по этой записи сторнируем встречной
   // строкой с минусом, а не удалением: расчёт за период суммирует accruals,
@@ -1187,17 +1243,19 @@ async function refundCompletedBooking(
     [companyId, bk.id],
   );
   await client.query(
-    `DELETE FROM salary.booking_accrued WHERE company_id = $1 AND booking_id = $2`,
+    `UPDATE salary.booking_accrued SET accrued_total = 0 WHERE company_id = $1 AND booking_id = $2`,
     [companyId, bk.id]);
 
   // 3. Бонусы клиента: возвращаем списанные, снимаем начисленные за визит.
   if (bk.client_id && ((bk.bonus_spend || 0) > 0 || (bk.bonus_accrual || 0) > 0)) {
-    await client.query(
+    const bonusUpdated = await client.query(
       `UPDATE clients.clients
           SET bonus_balance = bonus_balance + $1 - $2, updated_at = NOW()
-        WHERE company_id = $3 AND id = $4`,
+        WHERE company_id = $3 AND id = $4 AND bonus_balance + $1 - $2 >= 0`,
       [bk.bonus_spend || 0, bk.bonus_accrual || 0, companyId, bk.client_id],
     );
+    if (!bonusUpdated.rowCount) throw new HttpError(409,
+      'начисленные бонусы уже потрачены — согласуйте отдельную корректировку бонусов', 'BONUS_ROLLBACK_REQUIRED');
     // Журнал: 'adjust' — единственный вид, подходящий под возврат
     // (check-ограничение знает только spend/accrual/adjust). booking_id не
     // ставим: уникальный индекс (booking_id, kind) уже занят исходными
@@ -1208,24 +1266,6 @@ async function refundCompletedBooking(
        VALUES ($1, $2, 'adjust', $3, NULL, $4, $5)`,
       [companyId, bk.client_id, (bk.bonus_spend || 0) - (bk.bonus_accrual || 0),
        `Возврат бонусов: запись ${bk.id.slice(0, 8)} отменена`, req.auth!.sub],
-    );
-  }
-
-  // 4. Лицевой счёт: часть, оплаченная с баланса, возвращается на счёт.
-  const balancePart = pays.rows
-    .filter((p) => p.method === 'balance')
-    .reduce((acc, p) => acc + Number(p.amount), 0);
-  if (balancePart > 0 && bk.client_id) {
-    await client.query(
-      `UPDATE clients.clients SET balance = balance + $1, updated_at = NOW()
-        WHERE company_id = $2 AND id = $3`,
-      [balancePart, companyId, bk.client_id]);
-    await client.query(
-      `INSERT INTO clients.balance_operations
-         (company_id, client_id, kind, amount, booking_id, note, created_by)
-       VALUES ($1, $2, 'refund', $3, $4, $5, $6)`,
-      [companyId, bk.client_id, balancePart, bk.id,
-       'Возврат на лицевой счёт: запись отменена', req.auth!.sub],
     );
   }
 

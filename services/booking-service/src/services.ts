@@ -69,7 +69,7 @@ export async function assertMaster(
 ): Promise<void> {
   const { rows } = await client.query(
     `SELECT id FROM salons.masters
-     WHERE company_id = $1 AND id = $2 AND is_active = TRUE`,
+     WHERE company_id = $1 AND id = $2 AND is_active = TRUE FOR UPDATE`,
     [companyId, masterId],
   );
   if (!rows[0]) throw new HttpError(404, 'master not found or inactive', 'MASTER_NOT_FOUND');
@@ -126,19 +126,25 @@ export async function assertBookingWithinSchedule(
   masterId: string,
   startsAt: Date,
   endsAt: Date,
-): Promise<void> {
+  city?: string | null,
+): Promise<string | null> {
+  if (!Number.isFinite(startsAt.getTime()) || !Number.isFinite(endsAt.getTime()) || endsAt <= startsAt) {
+    throw new HttpError(400, 'некорректная длительность записи', 'BAD_RANGE');
+  }
   if (startsAt.getTime() <= Date.now()) {
     throw new HttpError(400, 'время записи в прошлом', 'PAST_TIME');
   }
   const tz = await getCompanyTimezone(client, companyId);
   const workDate = companyLocalDate(startsAt, tz);
   const schedRes = await client.query(
-    `SELECT start_time::text AS start_time, end_time::text AS end_time, is_day_off
+    `SELECT start_time::text AS start_time, end_time::text AS end_time, is_day_off, city
      FROM salons.master_schedules
-     WHERE company_id = $1 AND master_id = $2 AND work_date = $3::date`,
-    [companyId, masterId, workDate],
+     WHERE company_id = $1 AND master_id = $2 AND work_date = $3::date
+       AND ($5::boolean OR city IS NOT DISTINCT FROM $4::text)
+     FOR SHARE`,
+    [companyId, masterId, workDate, city ?? null, city === undefined],
   );
-  const sched = schedRes.rows[0] as { start_time: string; end_time: string; is_day_off: boolean } | undefined;
+  const sched = schedRes.rows[0] as { start_time: string; end_time: string; is_day_off: boolean; city?: string | null } | undefined;
   if (!sched || sched.is_day_off) {
     throw new HttpError(400, 'мастер не работает в это время', 'OUTSIDE_SCHEDULE');
   }
@@ -147,6 +153,9 @@ export async function assertBookingWithinSchedule(
   if (startsAt < dayStart || endsAt > dayEnd) {
     throw new HttpError(400, 'время записи вне рабочего графика мастера', 'OUTSIDE_SCHEDULE');
   }
+  // У мастера одна смена на дату. Старые публичные формы не передают город,
+  // поэтому берём фактический город смены, а не подменяем его Москвой/NULL.
+  return sched.city ?? null;
 }
 
 /**

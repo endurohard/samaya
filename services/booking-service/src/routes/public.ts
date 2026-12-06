@@ -12,6 +12,7 @@ import { recordPdConsent } from '../pd-consent';
 const router = Router();
 
 const createSchema = z.object({
+  city: z.enum(['Москва', 'Каспийск']).nullable().optional(),
   company_id: z.string().uuid().optional(),
   master_id: z.string().uuid(),
   service_ids: z.array(z.string().uuid()).min(1),
@@ -52,7 +53,7 @@ router.post('/create', async (req, res, next) => {
 
     // Серверная проверка времени: не в прошлом и в пределах графика мастера.
     // EXCLUDE-констрейнт в БД ловит только пересечения, но не «вне расписания».
-    await assertBookingWithinSchedule(client, companyId, input.master_id, startsAt, endsAt);
+    const city = await assertBookingWithinSchedule(client, companyId, input.master_id, startsAt, endsAt, input.city);
     // Мастер мог занять это время под перерыв/обучение — клиент туда не попадает.
     await assertNoTimeBlock(client, companyId, input.master_id, startsAt, endsAt);
 
@@ -79,14 +80,14 @@ router.post('/create', async (req, res, next) => {
     const ins = await client.query(
       `INSERT INTO bookings.bookings
          (company_id, master_id, client_id, client_phone, client_name,
-          starts_at, ends_at, status, total_price, source, notes)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,'public_widget',$9)
+          starts_at, ends_at, status, total_price, source, notes, city)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,'public_widget',$9,$10)
        RETURNING id, starts_at, ends_at, status, total_price::float8 AS total_price`,
       [
         companyId, input.master_id, clientId,
         normPhone, input.client_name,
         startsAt.toISOString(), endsAt.toISOString(),
-        totalPrice, input.notes ?? null,
+        totalPrice, input.notes ?? null, city,
       ],
     );
     const booking = ins.rows[0];
@@ -219,6 +220,7 @@ router.post('/create', async (req, res, next) => {
     return res.status(201).json({
       booking_id: booking.id,
       status: booking.status,
+      city,
       starts_at: booking.starts_at,
       ends_at: booking.ends_at,
       total_price: booking.total_price,

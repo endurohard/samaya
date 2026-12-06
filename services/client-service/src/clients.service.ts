@@ -178,9 +178,20 @@ export async function listClients(p: ListParams) {
   }
 
   if (p.search && p.search.trim()) {
-    const q = `%${p.search.trim().replace(/[%_]/g, (m) => '\\' + m)}%`;
-    where.push(`(c.full_name ILIKE $${params.length + 1} OR c.phone::text ILIKE $${params.length + 1})`);
-    params.push(q);
+    // Имя часто записано после фамилии: «а» должно находить и «Иванова Амина»,
+    // но не «Марина». Телефон по-прежнему ищется по любой части номера.
+    const term = p.search.trim().replace(/[\\%_]/g, (m) => '\\' + m);
+    const nameIdx = params.length + 1;
+    const phoneIdx = params.length + 2;
+    where.push(`(
+      c.full_name ILIKE $${nameIdx} ESCAPE chr(92)
+      OR EXISTS (
+        SELECT 1 FROM regexp_split_to_table(c.full_name, '[[:space:]]+') AS name_part(value)
+        WHERE name_part.value ILIKE $${nameIdx} ESCAPE chr(92)
+      )
+      OR c.phone::text ILIKE $${phoneIdx} ESCAPE chr(92)
+    )`);
+    params.push(`${term}%`, `%${term}%`);
   }
 
   // Период последнего визита. Сравниваем по дате в часовом поясе клиники:
@@ -214,7 +225,7 @@ export async function listClients(p: ListParams) {
     FROM clients.clients c
     JOIN stats s ON s.client_id = c.id
     WHERE ${where.join(' AND ')}
-    ORDER BY c.full_name ASC
+    ORDER BY c.full_name ASC, c.id ASC
     LIMIT $${limitIdx} OFFSET $${offsetIdx}
   `;
 
