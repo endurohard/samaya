@@ -17,6 +17,7 @@
   <link rel="stylesheet" href="/tokens.css" />
   <link rel="stylesheet" href="/style.css?v=20260517a" />
   <link rel="stylesheet" href="/patch.css" />
+  <link rel="stylesheet" href="/journal.css" />
   <script>
     // Выгоняем service workers, оставшиеся от food-flow или прежних версий — они могут
     // перехватывать /api/* запросы и возвращать пустые/устаревшие ответы.
@@ -683,6 +684,11 @@
 
         <!-- View: journal -->
         <section class="view view-journal" data-view="journal" hidden>
+          <div id="journalMobileModes" class="journal-mobile-modes" role="tablist" aria-label="Вид журнала">
+            <button type="button" data-journal-mode="day" role="tab">День</button>
+            <button type="button" data-journal-mode="month" role="tab">Месяц</button>
+            <button type="button" data-journal-mode="list" role="tab">Список</button>
+          </div>
           <div class="journal-toolbar">
             <div class="cal-toggle">
               <button class="cal-toggle-btn active" data-mode="calendar" type="button" title="Календарь" aria-label="Календарь">
@@ -743,6 +749,13 @@
             </button>
             <button class="btn-success btn-sm" id="addSaleBtn" type="button" title="скоро">Оформить продажу</button>
           </div>
+          <div class="journal-city-controls">
+            <select id="journalCity" aria-label="Город журнала"><option value="">Все города</option><option>Москва</option><option>Каспийск</option></select>
+            <select id="journalSort" aria-label="Сортировка записей"><option value="starts_at">По времени записи</option><option value="updated_at">По последнему изменению</option><option value="created_at">По времени создания</option></select>
+          </div>
+          <div id="journalDateStrip" class="journal-date-strip" aria-label="Даты журнала"></div>
+          <div class="city-legend" aria-label="Легенда городов"><span class="city-moscow">Москва</span><span class="city-kaspiysk">Каспийск</span><small>Полоса — город, фон — статус</small></div>
+          <button id="journalFab" class="journal-fab" type="button" aria-label="Добавить запись">+</button>
           <!-- Поповер по клику на свободное время в календаре -->
           <div class="slot-popover" id="slotPopover" hidden role="dialog" aria-label="Свободное время">
             <div class="slot-popover-title">Время начала</div>
@@ -776,10 +789,12 @@
                   </div>
                   <div>
                     <label class="bk-field-label" for="bTime">Время</label>
-                    <input id="bTime" type="time" step="300" required />
+                    <select id="bTime" required aria-describedby="bSlots"><option value="">Выберите услугу</option></select>
                   </div>
                 </div>
-                <div class="bk-slots" id="bSlots"></div>
+                <label class="bk-field-label" for="bCity">Город записи</label>
+                <select id="bCity" name="city"><option value="">Город не указан</option><option>Москва</option><option>Каспийск</option></select>
+                <div class="bk-slots" id="bSlots" role="status" aria-live="polite"></div>
               </div>
 
               <hr class="bk-divider booking-only" />
@@ -901,7 +916,7 @@
             <div class="modal-foot">
               <button type="button" class="btn-success edit-only" id="bFootComplete" hidden>Оформить продажу</button>
               <button type="button" class="btn-primary edit-only" id="bFootConfirm" hidden>Подтвердить</button>
-              <button type="button" class="btn-secondary edit-only" id="bFootTopup" hidden>Пополнить счёт</button>
+              <button type="button" class="btn-secondary booking-only" id="bFootTopup" hidden>Пополнить счёт</button>
               <button type="button" class="btn-danger-outline edit-only" id="bFootNoShow" hidden>Не пришёл</button>
               <button type="button" class="btn-danger-outline edit-only" id="bFootCancelBooking" hidden>Отменить запись</button>
               <button type="button" class="btn-outline edit-only" id="bFootRepeat" hidden>Повторить запись</button>
@@ -915,6 +930,7 @@
             <div class="journal-main">
               <span class="counter visually-hidden" id="journalCounter">0</span>
               <div id="journalCalendar" class="cal-container"></div>
+              <div id="journalMonthCalendar" class="journal-month-grid" hidden aria-label="Календарь месяца"></div>
 
               <div id="journalFiltersPanel" class="journal-filters-panel" hidden>
                 <div class="jf-row">
@@ -1054,6 +1070,7 @@
             <button class="btn-secondary btn-sm" id="schApplyTemplate" type="button" title="Поставить 10:00–20:00 на все пустые дни месяца у всех активных сотрудников">Шаблон 10–20</button>
             <button class="btn-primary btn-sm" id="schSave" type="button">Сохранить</button>
           </div>
+          <div class="journal-city-controls"><label for="schCity">Город графика</label><select id="schCity"><option value="">Все города</option><option>Москва</option><option>Каспийск</option></select></div>
           <div class="schedule-layout">
             <div class="schedule-main">
               <div id="schGrid" class="schedule-hgrid"></div>
@@ -1073,6 +1090,8 @@
                   <button type="button" class="btn-link" id="schSelClear">Сбросить выбор</button>
                 </div>
                 <label class="sch-edit-label" for="schTimeFrom">Рабочее время</label>
+                <label class="sch-edit-label" for="schEditCity">Город смены</label>
+                <select id="schEditCity"><option value="keep">Сохранить текущий город</option><option>Москва</option><option>Каспийск</option><option value="">Очистить город</option></select>
                 <div class="sch-edit-times">
                   <input type="time" id="schTimeFrom" step="300" value="10:00" />
                   <span class="sch-edit-dash">—</span>
@@ -2068,6 +2087,11 @@
                 <span class="counter" id="finOpsCounter">0</span>
               </div>
               <div id="finOpsList" class="data-list"></div>
+              <details id="finHistoryReport"><summary>История изменений расходов</summary>
+                <p class="hint">История отдельно от итогов: суммы до и после не учитываются повторно. Период берётся из фильтра отчёта.</p>
+                <div id="finHistoryList" class="data-list" aria-live="polite"></div>
+                <button id="finHistoryMore" class="btn-secondary btn-sm" type="button" hidden>Загрузить ещё</button>
+              </details>
             </div>
           </div>
 
@@ -4443,6 +4467,13 @@
     </div>
   </div>
 
+  <nav id="mobileBottomNav" class="mobile-bottom-nav" aria-label="Основная навигация">
+    <button type="button" data-mobile-view="journal"><span aria-hidden="true">▤</span>Записи</button>
+    <button type="button" data-mobile-view="schedule"><span aria-hidden="true">▦</span>График</button>
+    <button type="button" data-mobile-view="clients"><span aria-hidden="true">♙</span>Клиенты</button>
+    <button type="button" data-mobile-view="finance"><span aria-hidden="true">₽</span>Финансы</button>
+    <button type="button" data-mobile-menu><span aria-hidden="true">☰</span>Ещё</button>
+  </nav>
   <script src="/app.js?v=20260430c"></script>
 </body>
 </html>

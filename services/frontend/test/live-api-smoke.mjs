@@ -1,0 +1,88 @@
+// Реальный локальный API. Не запускать на проде: делает тестовую запись.
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+const {chromium}=await import(process.env.SAMAYA_PLAYWRIGHT_PATH || 'playwright');
+const base=process.env.SAMAYA_QA_URL || 'http://127.0.0.1:56300';
+assert.equal(new URL(base).hostname,'127.0.0.1','Только изолированный локальный QA');
+const auth=JSON.parse(await readFile(process.env.SAMAYA_QA_AUTH,'utf8'));
+const browser=await chromium.launch({channel:'chrome',headless:true});
+const page=await browser.newPage({viewport:{width:393,height:852}});
+const errors=[];const requests=[];
+page.on('pageerror',e=>errors.push(e.message));
+page.on('request',r=>{if(r.url().includes('/api/'))requests.push({url:r.url(),method:r.method(),body:r.postData()});});
+await page.addInitScript(a=>{localStorage.setItem('access_token',a.token);localStorage.setItem('user',JSON.stringify(a.user));},auth);
+try {
+ await page.goto(base+'/?live-front-review#journal');
+ await page.waitForTimeout(700);
+ await page.locator('#journalFab').click();
+ await page.waitForFunction(()=>document.querySelectorAll('#bMaster option').length===2);
+ assert.equal(await page.locator('#bCity').inputValue(),'');
+ assert.equal(await page.locator('#bFootTopup').isVisible(),false);
+ await page.locator('#addBookingTabs [data-mode="block"]').click();
+ assert.equal(await page.locator('#bBlockDuration').isVisible(),true);
+ await page.locator('#addBookingTabs [data-mode="booking"]').click();
+ assert.equal(await page.locator('#bFootTopup').isVisible(),false);
+ await page.locator('#bClientSearch').fill('а');
+ await page.locator('.client-suggest-item').first().waitFor();
+ assert.match(await page.locator('#bClientSuggest').innerText(),/Амина/);
+ assert.doesNotMatch(await page.locator('#bClientSuggest').innerText(),/Марина/);
+ await page.locator('.client-suggest-item').first().click();
+ await page.locator('#bFootTopup').click();
+ await page.locator('#bkTopupModal.booking-inline-topup').waitFor({state:'visible'});
+ await page.locator('#bkTopupCancel').click();
+ await page.locator('#bMaster').selectOption(auth.ids.master_moscow);
+ await page.locator('#bCity').selectOption('Каспийск');
+ await page.locator('#bDate').fill('2026-12-07');
+ await page.locator('.bk-combo-trigger').first().click();
+ await page.locator(`[data-service-id="${auth.ids.service20}"]`).first().click();
+ await page.waitForFunction(()=>document.querySelectorAll('#bTime option').length>1);
+ assert.ok(requests.some(r=>r.url.includes('/slots?')&&new URL(r.url).searchParams.get('city')==='Каспийск'));
+ const times=await page.locator('#bTime option').evaluateAll(items=>items.map(x=>x.value).filter(Boolean));
+ assert.ok(times.every(t=>Number(t.slice(-2))%5===0));
+ await page.locator('#bTime').selectOption(times.at(-1));
+ await page.locator('#bNotes').fill('QA live frontend review');
+ const createdResponse=page.waitForResponse(r=>r.url().endsWith('/api/bookings')&&r.request().method()==='POST');
+ await page.locator('#addBookingSubmit').click();
+ const created=await createdResponse;assert.ok(created.ok(),await created.text());
+ const booking=await created.json();
+ assert.equal(booking.city,'Каспийск');
+ const read=await page.request.get(base+`/api/bookings/${booking.id}`,{headers:{Authorization:'Bearer '+auth.token}});
+ assert.ok(read.ok());assert.equal((await read.json()).notes,'QA live frontend review');
+ const paid=await page.request.post(base+`/api/bookings/${booking.id}/complete`,{headers:{Authorization:'Bearer '+auth.token},data:{payments:[{method:'balance',amount:2000}],payment_method:'balance'}});
+ assert.ok(paid.ok(),await paid.text());
+ await page.locator('[data-journal-date="2026-12-07"]').click();
+ await page.locator(`.cal-booking[data-id="${booking.id}"]`).click();
+ await page.waitForFunction(()=>document.querySelector('.bk-svc-price')?.value==='2000');
+ const rejected=page.waitForResponse(r=>r.url().endsWith(`/api/bookings/${booking.id}`)&&r.request().method()==='PATCH');
+ await page.locator('.bk-svc-price').fill('3000');
+ await page.locator('#bNotes').click();
+ assert.equal((await rejected).status(),409);
+ await page.locator('.inline-confirm .ic-ok').click();
+ await page.waitForFunction(()=>document.querySelector('.bk-svc-price')?.value==='2000');
+ assert.match(await page.locator('#bPayBar').innerText(),/2\u00a0000/);
+ const beforeRefund=await page.request.get(base+`/api/bookings/${booking.id}`,{headers:{Authorization:'Bearer '+auth.token}});
+ assert.equal((await beforeRefund.json()).total_price,2000);
+ await page.locator('.bk-svc-price').fill('1000');
+ await page.locator('#bNotes').click();
+ await page.locator('.inline-confirm .ic-no').click();
+ await page.waitForFunction(()=>document.querySelector('.bk-svc-price')?.value==='2000');
+ await page.locator('#addBookingCancel').click();
+ await page.goto(base+'/#schedule');
+ await page.waitForTimeout(400);
+ assert.equal(await page.locator('#schCity').inputValue(),'');
+ assert.equal(await page.locator('#schEditCity').inputValue(),'keep');
+ assert.ok(requests.some(r=>r.url.includes('/api/salons/schedule/')&&!new URL(r.url).searchParams.has('city')));
+ await page.goto(base+'/#finance');
+ await page.waitForTimeout(400);
+ for(const tab of ['ops','accounts','trans']) {
+  const button=page.locator(`[data-fin-tab="${tab}"]`);
+  if(await button.count()) {await button.click();await page.waitForTimeout(100);}
+ }
+ assert.deepEqual(errors,[]);
+ console.log(JSON.stringify({passed:['реальный поиск с первой буквы','новая карточка: inline пополнение','вкладки booking/block','слоты Каспийска: шаг 5 минут','создание с city и read-back','график all/keep','вкладки финансов','нет JS exceptions'],bookingId:booking.id}));
+ // Оставляем тестовую запись отменённой, не занимающей время.
+ const canceled=await page.request.post(base+`/api/bookings/${booking.id}/cancel`,{headers:{Authorization:'Bearer '+auth.token},data:{refund_to_balance:true,cancel_reason:'Завершена локальная QA проверка'}});
+ assert.ok(canceled.ok());
+ const final=await page.request.get(base+`/api/bookings/${booking.id}`,{headers:{Authorization:'Bearer '+auth.token}});
+ assert.equal((await final.json()).status,'canceled');
+} catch(error) { console.error(JSON.stringify({error:String(error),slots:await page.locator('#bSlots').innerText().catch(()=>''),requests:requests.filter(r=>r.url.includes('/slots?')),form:await page.locator('#addBookingForm').innerText().catch(()=>''),errors})); throw error; } finally {await browser.close();}

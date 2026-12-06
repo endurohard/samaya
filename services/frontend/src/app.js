@@ -7,6 +7,7 @@ import {
   escapeHtml, formatPrice, fmtMoney, todayLocalISO, dateToISO, addDaysISO,
 } from './modules/utils.js';
 import QRCode from 'qrcode';
+import { bookingDuration, bookingSlotTimes, sortJournalBookings, bookingServiceRows } from './modules/booking-ui.js';
 import { toast } from './modules/toast.js';
 import { trapFocus } from './modules/focus-trap.js';
 import {
@@ -388,6 +389,9 @@ import {
   let cachedTechCards = [];
   let journalMode = localStorage.getItem('journalMode') || 'calendar'; // calendar | list
   let journalPeriod = localStorage.getItem('journalPeriod') || 'day';   // day | week | month
+  let journalCity = '';
+  let scheduleCity = '';
+  let journalSort = 'starts_at';
   const journalFilters = { master_id: '', status: '', source: '', client: '', anon: false };
   let jrnSelectedMasters = null; // Set<id> — null означает «все»; управляется jrnRenderMasterFilter
   let scheduleItems = []; // [{ work_date, start_time, end_time, is_day_off, saved, dirty }]
@@ -495,6 +499,11 @@ import {
     // дня, а не в настройки своей учётки.
     if (!VIEW_TITLES[view]) view = store.user ? 'today' : 'profile';
     currentView = view;
+    document.querySelectorAll('[data-mobile-view]').forEach((button) => {
+      const allowed = [...els.navItems].some((item) => item.dataset.view === button.dataset.mobileView && !item.hidden);
+      button.hidden = !allowed;
+      button.classList.toggle('active', button.dataset.mobileView === view);
+    });
     // Держим адресную строку в соответствии с разделом: иначе после F5
     // пользователь возвращался не туда, где был. Хеш писали только
     // ссылки меню, а setView о нём не знал — адрес и экран разъезжались.
@@ -1948,7 +1957,7 @@ import {
     const { from, to } = getJournalRange();
     const { ok, data } = await apiCall(
       'GET',
-      `/api/bookings?from=${from}&to=${to}`,
+      `/api/bookings?from=${from}&to=${to}${journalCity ? '&city=' + encodeURIComponent(journalCity) : ''}`,
       null,
     );
     if (!ok) {
@@ -1970,7 +1979,8 @@ import {
   function applyJournalMode() {
     els.calToggleBtns.forEach((b) => b.classList.toggle('active', b.dataset.mode === journalMode));
     const isList = journalMode === 'list';
-    if (els.journalCalendar) els.journalCalendar.hidden = isList;
+    if (els.journalCalendar) els.journalCalendar.hidden = isList || journalMode === 'month';
+    document.getElementById('journalMonthCalendar').hidden = journalMode !== 'month';
     if (els.journalList) els.journalList.hidden = !isList;
     if (els.journalFiltersPanel) els.journalFiltersPanel.hidden = !isList;
     if (els.journalCharts) els.journalCharts.hidden = !isList;
@@ -1978,6 +1988,7 @@ import {
 
   function getFilteredBookings() {
     return cachedBookings.filter((b) => {
+      if (journalCity && b.city !== journalCity) return false;
       if (jrnSelectedMasters && !jrnSelectedMasters.has(b.master_id)) return false;
       if (!jrnSelectedMasters && journalFilters.master_id && b.master_id !== journalFilters.master_id) return false;
       // Отменённые/«не пришёл» скрыты по умолчанию — видны, только если явно выбран этот статус в фильтре
@@ -2020,7 +2031,7 @@ import {
     const durMin = Math.round((new Date(b.ends_at) - new Date(b.starts_at)) / 60000);
     const hours = Math.floor(durMin / 60);
     const mins = durMin % 60;
-    const durStr = `${hours ? hours + ' ч ' : ''}${mins ? mins + ' мин' : ''}`.trim() || '—';
+    const durStr = bookingDuration(durMin);
     const isPaid = !!b.paid_at;
 
     const tip = document.createElement('div');
@@ -2087,6 +2098,7 @@ import {
     const dayISO = (els.journalDate && els.journalDate.value) || todayLocalISO();
     cachedBookings.forEach((b) => {
       // Отменённые и «не пришёл» не показываем в журнале — они доступны через фильтр по статусу / историю действий
+      if (journalCity && b.city !== journalCity) return;
       if (b.status === 'canceled' || b.status === 'no_show') return;
       // Сетка календаря — это ОДИН день: блок позиционируется по часам от
       // начала суток. В режимах «Неделя»/«Месяц» сервер отдаёт записи за весь
@@ -2100,7 +2112,9 @@ import {
 
     const grid = document.createElement('div');
     grid.className = 'cal-grid';
-    grid.style.gridTemplateColumns = `${CAL_TIME_AXIS_W}px repeat(${masters.length}, minmax(180px, 1fr)) ${CAL_TIME_AXIS_W}px`;
+    grid.style.gridTemplateColumns = window.innerWidth <= 768
+      ? `42px repeat(${masters.length}, minmax(160px, 1fr)) 0px`
+      : `${CAL_TIME_AXIS_W}px repeat(${masters.length}, minmax(180px, 1fr)) ${CAL_TIME_AXIS_W}px`;
     grid.style.gridTemplateRows = `${CAL_HEAD_H}px ${gridHeight}px`;
 
     // Top-left corner
@@ -2214,6 +2228,8 @@ import {
 
         const block = document.createElement('div');
         block.className = `cal-booking ${b.status || ''}`;
+        block.dataset.city = b.city || '';
+        block.title = b.city ? `Город: ${b.city}` : 'Город не указан';
         block.style.top = top + 'px';
         block.style.height = height + 'px';
         block.dataset.id = b.id;
@@ -2618,14 +2634,83 @@ import {
     });
   }
 
+  function renderJournalMonth() {
+    const host = document.getElementById('journalMonthCalendar');
+    if (journalMode !== 'month') return;
+    const anchor = (els.journalDate.value || todayLocalISO()).slice(0, 7);
+    const range = monthRange(anchor);
+    const first = new Date(range.from + 'T12:00:00').getDay();
+    const leading = (first + 6) % 7;
+    const bookings = getFilteredBookings();
+    host.innerHTML = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'].map((day) => `<b class="journal-month-weekday">${day}</b>`).join('')
+      + '<span></span>'.repeat(leading)
+      + Array.from({ length: range.days }, (_, index) => {
+        const iso = addDaysISO(range.from, index);
+        const count = bookings.filter((booking) => dateToISO(new Date(booking.starts_at)) === iso).length;
+        return `<button type="button" data-month-date="${iso}" class="${iso === todayLocalISO() ? 'today' : ''}"><b>${index + 1}</b><small>${count ? `${count} зап.` : '—'}</small></button>`;
+      }).join('');
+  }
+  document.getElementById('journalMonthCalendar')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-month-date]');
+    if (!button) return;
+    journalMode = 'calendar';
+    setJournalPeriod('day', button.dataset.monthDate);
+  });
+
+  function renderJournalDateStrip() {
+    const strip = document.getElementById('journalDateStrip');
+    const anchor = els.journalDate.value || todayLocalISO();
+    const from = addDaysISO(anchor, -3);
+    const to = addDaysISO(anchor, 7);
+    strip.innerHTML = Array.from({ length: daysInRange(from, to) }, (_, index) => addDaysISO(from, index)).map((iso) => {
+      const d = new Date(iso + 'T12:00:00');
+      return `<button type="button" data-journal-date="${iso}" class="${iso === anchor ? 'active' : ''}" aria-pressed="${iso === anchor}"><b>${d.getDate()} ${WEEKDAYS_RU[d.getDay()]}</b><span>${MONTHS_RU_SHORT[d.getMonth()]}</span></button>`;
+    }).join('');
+    document.querySelectorAll('[data-journal-mode]').forEach((btn) => {
+      const active = btn.dataset.journalMode === (journalPeriod === 'month' ? 'month' : journalMode === 'list' ? 'list' : 'day');
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+    document.getElementById('journalSort').hidden = journalMode !== 'list';
+  }
+
+  document.getElementById('journalDateStrip')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-journal-date]');
+    if (button) { journalPeriod = 'day'; pickJournalDate(button.dataset.journalDate); }
+  });
+  document.getElementById('journalMobileModes')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-journal-mode]');
+    if (!button) return;
+    journalMode = button.dataset.journalMode === 'day' ? 'calendar' : button.dataset.journalMode;
+    setJournalPeriod(button.dataset.journalMode === 'month' ? 'month' : 'day', els.journalDate.value || todayLocalISO());
+    localStorage.setItem('journalMode', journalMode);
+    void loadBookings();
+  });
+  document.getElementById('journalCity')?.addEventListener('change', (event) => {
+    journalCity = event.target.value;
+    void loadBookings();
+  });
+  document.getElementById('journalSort')?.addEventListener('change', (event) => {
+    journalSort = event.target.value;
+    renderJournal();
+  });
+  document.getElementById('journalFab')?.addEventListener('click', () => els.addBookingToggle?.click());
+  document.getElementById('mobileBottomNav')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-mobile-view]');
+    if (button) setView(button.dataset.mobileView);
+    if (event.target.closest('[data-mobile-menu]')) _toggleSidebar();
+  });
+
   function renderJournal() {
     if (!els.journalCounter) return;
     els.journalCounter.textContent = String(cachedBookings.length);
     updateJournalDateLabel();
+    renderJournalDateStrip();
     applyJournalMode();
     populateJournalFilters();
     renderCalendar();
     renderMiniCal();
+    renderJournalMonth();
     renderFinance();
     const filtered = getFilteredBookings();
     renderJournalCharts(filtered);
@@ -2639,7 +2724,7 @@ import {
     }
     const masterMap = new Map(cachedMasters.map((m) => [m.id, m.display_name]));
     const showDate = journalPeriod !== 'day';
-    els.journalList.innerHTML = filtered.map((b) => {
+    els.journalList.innerHTML = sortJournalBookings(filtered, journalSort).map((b) => {
       const master = masterMap.get(b.master_id) || '?';
       const services = (b.services || []).map((s) => escapeHtml(s.service_name)).join(', ');
       const status = STATUS_LABEL[b.status] || { ru: b.status, cls: 'pill-mute', icon: '' };
@@ -2656,11 +2741,11 @@ import {
         ? `<span class="booking-date">${startD.getDate()} ${MONTHS_RU_GENITIVE[startD.getMonth()]}</span> `
         : '';
       return `
-        <div class="row-item booking-row ${isActive ? '' : 'inactive'} status-${b.status}" data-booking-id="${b.id}">
+        <div class="row-item booking-row ${isActive ? '' : 'inactive'} status-${b.status}" data-city="${escapeHtml(b.city || '')}" data-booking-id="${b.id}">
           <div class="booking-time">${datePrefix}${formatTimeRange(b.starts_at, b.ends_at)}</div>
           <div class="row-main">
             <div class="row-name">${escapeHtml(b.client_name || '—')} · ${escapeHtml(b.client_phone || '')}</div>
-            <div class="row-meta">${escapeHtml(master)} · ${services}</div>
+            <div class="row-meta">${escapeHtml(b.city || 'Город не указан')} · ${escapeHtml(master)} · ${services}</div>
           </div>
           <div class="booking-right">
             <div class="row-stat">${formatPrice(b.total_price)}${payBadge}</div>
@@ -2676,15 +2761,8 @@ import {
         const id = btn.getAttribute('data-id');
         const action = btn.getAttribute('data-action');
         if (!id) return;
-        if (action === 'cancel') {
-          if (!confirm('Отменить запись?')) return;
-          const { ok, status, data } = await apiCall('POST', `/api/bookings/${id}/cancel`, {});
-          if (!ok) { toast(`Ошибка: ${data?.error || status}`); return; }
-        } else if (action === 'complete') {
-          const { ok, status, data } = await apiCall('POST', `/api/bookings/${id}/complete`, {});
-          if (!ok) { toast(`Ошибка: ${data?.error || status}`); return; }
-        }
-        await loadBookings();
+        const booking = cachedBookings.find((b) => b.id === id);
+        if (booking) openEditBooking(booking);
       });
     });
 
@@ -2692,7 +2770,7 @@ import {
       row.addEventListener('click', (e) => {
         if (e.target.closest('button')) return;
         const b = cachedBookings.find((x) => x.id === row.dataset.bookingId);
-        if (b) openBookingModal(b);
+        if (b) openEditBooking(b);
       });
     });
   }
@@ -2958,8 +3036,13 @@ import {
       const pad = (n) => String(n).padStart(2, '0');
       const start = new Date(b.starts_at);
       if (els.bMaster) els.bMaster.value = b.master_id;
+      document.getElementById('bCity').value = b.city || '';
       if (els.bDate) els.bDate.value = dateToISO(start);
-      if (els.bTime) els.bTime.value = `${pad(start.getHours())}:${pad(start.getMinutes())}`;
+      if (els.bTime) {
+        const time = `${pad(start.getHours())}:${pad(start.getMinutes())}`;
+        els.bTime.innerHTML = `<option value="${time}">${time} · текущее время</option>`;
+        els.bTime.value = time;
+      }
       const phoneEl = document.getElementById('bPhone');
       if (phoneEl) phoneEl.value = b.client_phone || '';
       setBookingClientName(b.client_name);
@@ -2973,13 +3056,7 @@ import {
       // иначе редактирование молча переоценит запись по новому прайсу.
       // Цены берём из записи, а не из прайса: открытие на редактирование не
       // должно молча переоценить запись по новым ценам.
-      svcRows = (b.services || []).map((s) => ({
-        service_id: s.service_id,
-        price: Number(s.price),
-        discountPct: 0,
-        duration: s.duration_minutes,
-        manager_id: s.manager_id || '',
-      }));
+      svcRows = bookingServiceRows(b);
       renderServiceRows();
       selectedBookingColor = b.color || null;
       renderBookingColors();
@@ -3029,6 +3106,7 @@ import {
   }
 
   function closeAddBookingModal() {
+    closeBkTopup();
     if (els.addBookingBackdrop) els.addBookingBackdrop.hidden = true;
     if (els.addBookingBlock) els.addBookingBlock.hidden = true;
     if (_addBookingRelease) { _addBookingRelease(); _addBookingRelease = null; }
@@ -3185,6 +3263,10 @@ import {
       b.classList.toggle('tab-btn--active', b.dataset.mode === addBookingMode);
     });
     if (isBlock) { closeClientSuggest(); renderBlockColors(); }
+    const topup = document.getElementById('bFootTopup');
+    const role = (decodeJwt(store.access) || {}).role;
+    if (topup) topup.hidden = isBlock || !_bookingSelectedClient?.client_id || !['owner', 'admin'].includes(role);
+    void loadBookingSlots();
   }
 
   document.getElementById('addBookingTabs')?.addEventListener('click', (e) => {
@@ -3234,8 +3316,8 @@ import {
         warn.className = 'bk-readonly-note is-warn';
         form.prepend(warn);
       }
-      warn.textContent = 'Запись оплачена. Изменения повлияют на выручку и зарплату, '
-        + 'а сумма проведённой оплаты останется прежней — проверьте кассу после правки.';
+      warn.textContent = 'Запись оплачена. Снижение суммы требует подтверждения возврата на баланс клиента. '
+        + 'Если корректировка недоступна, отмените продажу с возвратом и создайте новую запись.';
       warn.hidden = false;
     } else if (warn) {
       warn.hidden = true;
@@ -3263,12 +3345,8 @@ import {
     // обратно, администратор видел «Оплачено: 100 000» — денег, которых в
     // кассе нет. Платежи же правкой цены не меняются.
     //
-    // Запасной вариант по сумме записи — только для старых продаж, у которых
-    // платежи не детализированы: иначе оплаченная запись показала бы ноль.
-    const paidRows = Number(b?.paid_total ?? 0);
-    const paid = paidRows > 0
-      ? paidRows
-      : (b?.paid_at ? Math.max(0, Number(b.total_price || 0) - Number(b.discount_amount || 0)) : 0);
+    // Не восстанавливаем оплату из изменяемой цены: после возврата paid_total законно равен нулю.
+    const paid = Math.max(0, Number(b?.paid_total ?? 0));
     const debt = Math.max(0, due - paid);
     const over = Math.max(0, paid - due);
     host.innerHTML = `
@@ -3284,7 +3362,12 @@ import {
 
   // Выбранный клиент показывается карточкой: имя, телефон и переход в его
   // историю — искать клиента в общем списке ради этого неудобно.
+  let _bookingSelectedClient = null;
   async function renderSelectedClient(b) {
+    _bookingSelectedClient = b.client_id ? { ...b } : null;
+    const role = (decodeJwt(store.access) || {}).role;
+    const topup = document.getElementById('bFootTopup');
+    if (topup) topup.hidden = !(b.client_id && ['owner', 'admin'].includes(role) && addBookingMode !== 'block');
     const host = document.getElementById('bClientSelected');
     if (!host) return;
     if (!b.client_name && !b.client_phone) { host.hidden = true; toggleClientManualFields(true); return; }
@@ -3302,7 +3385,7 @@ import {
     if (!b.client_id) return;
     const r = await apiCall('GET', `/api/clients/${b.client_id}`, null);
     const balEl = document.getElementById('bClientBalance');
-    if (!balEl || !r.ok || !r.data) return;
+    if (!balEl || !r.ok || !r.data || _bookingSelectedClient?.client_id !== b.client_id) return;
     const bal = Number(r.data.balance || 0);
     balEl.textContent = `На счету: ${formatPrice(bal)}`;
     balEl.classList.toggle('is-positive', bal > 0);
@@ -3347,12 +3430,17 @@ import {
 
   // Действия над записью прямо из формы правки — не нужно закрывать её и
   // искать запись в календаре заново.
-  document.getElementById('bFootHistory')?.addEventListener('click', () => {
-    const id = editingBookingId;
-    if (!id) return;
-    const b = cachedBookings.find((x) => x.id === id);
-    closeAddBookingModal();
-    if (b) { openBookingModal(b); document.getElementById('bkModalHistory')?.click(); }
+  document.getElementById('bFootHistory')?.addEventListener('click', async () => {
+    if (!editingBookingId) return;
+    let body = document.getElementById('bInlineHistory');
+    if (!body) {
+      body = document.createElement('div');
+      body.id = 'bInlineHistory';
+      body.className = 'bk-section';
+      els.addBookingForm.appendChild(body);
+    }
+    body.hidden = !body.hidden && body.innerHTML !== '';
+    if (!body.hidden) { await renderBookingHistory(editingBookingId, body); body.scrollIntoView({ block: 'nearest' }); }
   });
 
   document.getElementById('bFootConfirm')?.addEventListener('click', async () => {
@@ -3369,7 +3457,7 @@ import {
   document.getElementById('bFootNoShow')?.addEventListener('click', async () => {
     const id = editingBookingId;
     if (!id) return;
-    if (!confirm('Отметить, что клиент не пришёл?')) return;
+    if (!await confirmInline(document.getElementById('bFootNoShow'), 'Отметить, что клиент не пришёл?')) return;
     const { ok, data, status } = await apiCall('POST', `/api/bookings/${id}/cancel`, { no_show: true });
     if (!ok) { toast(`Ошибка: ${data?.error || status}`); return; }
     toast('Отмечено: клиент не пришёл');
@@ -3383,7 +3471,7 @@ import {
   // суммой, которую только что заменили.
   document.getElementById('bFootComplete')?.addEventListener('click', async () => {
     const id = editingBookingId;
-    await bookingMoneySave;
+    if (!await autoSaveBookingMoney() || editingBookingId !== id) return;
     const b = cachedBookings.find((x) => x.id === id);
     if (!b) return;
     resetBookingForm();
@@ -3393,12 +3481,10 @@ import {
 
   document.getElementById('bFootTopup')?.addEventListener('click', async () => {
     const id = editingBookingId;
-    await bookingMoneySave;
-    const b = cachedBookings.find((x) => x.id === id);
+    if (id && (!await autoSaveBookingMoney() || editingBookingId !== id)) return;
+    const b = _bookingSelectedClient;
     if (!b) return;
-    resetBookingForm();
-    closeAddBookingModal();
-    void openTopupFor(b);
+    void openTopupFor({ ...b, total_price: bookingSubtotal(), discount_amount: 0 });
   });
 
   document.getElementById('bFootRepeat')?.addEventListener('click', () => {
@@ -3439,13 +3525,12 @@ import {
     let r = await apiCall('POST', `/api/bookings/${id}/cancel`, body);
     if (!r.ok && r.data?.code === 'PAID_NEEDS_REFUND') {
       const agree = await confirmInline(anchorEl,
-        'Запись оплачена. Отмена вернёт деньги из кассы расходом, снимет '
-        + 'начисленную зарплату и вернёт бонусы клиенту. Продолжить?',
+        'Запись оплачена. Отмена продажи вернёт деньги на баланс клиента, снимет начисления зарплаты и вернёт бонусы. Продолжить?',
         'Отменить с возвратом');
       if (!agree) return { ok: false, canceled: true };
-      r = await apiCall('POST', `/api/bookings/${id}/cancel`, { ...body, refund: true });
+      r = await apiCall('POST', `/api/bookings/${id}/cancel`, { ...body, refund_to_balance: true });
     }
-    if (!r.ok) { toast(`Ошибка: ${r.data?.error || r.status}`); return r; }
+    if (!r.ok) { toast(`Ошибка: ${r.data?.message || r.data?.error || r.status}`); return r; }
     toast(r.data?.refunded ? 'Запись отменена, возврат проведён' : 'Запись отменена');
     return r;
   }
@@ -3462,7 +3547,8 @@ import {
 
   async function releaseTimeBlock(tb) {
     const label = `${formatTimeRange(tb.starts_at, tb.ends_at)}${tb.reason ? ' · ' + tb.reason : ''}`;
-    if (!confirm(`Освободить время ${label}?`)) return;
+    const anchor = document.querySelector(`[data-block-id="${tb.id}"]`);
+    if (!await confirmInline(anchor, `Освободить время ${label}?`)) return;
     const { ok, data, status } = await apiCall('DELETE', `/api/bookings/blocks/${tb.id}`, null);
     if (!ok) { toast(`Не удалось освободить: ${data?.error || status}`); return; }
     toast('Время освобождено');
@@ -3477,7 +3563,8 @@ import {
     setTimeout(() => {
       if (els.bMaster) els.bMaster.value = masterId;
       if (els.bDate) els.bDate.value = dateStr;
-      if (els.bTime) els.bTime.value = timeStr;
+      if (els.bTime) els.bTime.dataset.preferred = timeStr;
+      void loadBookingSlots();
       els.bClientSearch?.focus();
     }, 0);
   }
@@ -3490,7 +3577,8 @@ import {
       const origStart = new Date(b.starts_at);
       const timeStr = `${String(origStart.getHours()).padStart(2, '0')}:${String(origStart.getMinutes()).padStart(2, '0')}`;
       if (els.bDate) els.bDate.value = addDaysISO(todayLocalISO(), 1);
-      if (els.bTime) els.bTime.value = timeStr;
+      if (els.bTime) els.bTime.dataset.preferred = timeStr;
+      void loadBookingSlots();
       const bPhoneEl = document.getElementById('bPhone');
       if (bPhoneEl) bPhoneEl.value = b.client_phone || '';
       setBookingClientName(b.client_name);
@@ -3499,13 +3587,7 @@ import {
       const bNotesEl = document.getElementById('bNotes');
       if (bNotesEl) bNotesEl.value = b.notes || '';
       const serviceIds = new Set((b.services || []).map((s) => s.service_id));
-      svcRows = (b.services || []).map((s) => ({
-        service_id: s.service_id,
-        price: Number(s.price),
-        discountPct: 0,
-        duration: s.duration_minutes,
-        manager_id: s.manager_id || '',
-      }));
+      svcRows = bookingServiceRows(b);
       renderServiceRows();
     }, 30);
   }
@@ -3626,13 +3708,13 @@ import {
             </select>
           </div>
         </div>
-        <div class="bk-svc-cell"><input class="bk-svc-duration" data-idx="${idx}" type="number" min="5" step="5" value="${row.duration}" aria-label="Длительность, мин" /></div>
-        <div class="bk-svc-cell bk-price-wrap">
+        <div class="bk-svc-cell" data-mobile-label="Длительность, мин"><input class="bk-svc-duration" data-idx="${idx}" type="number" min="5" step="5" value="${row.duration}" aria-label="Длительность, мин" /></div>
+        <div class="bk-svc-cell bk-price-wrap" data-mobile-label="Цена, ₽">
           ${row.price !== base ? '<span class="bk-price-badge">изм</span>' : ''}
           <input class="bk-svc-price" data-idx="${idx}" type="number" min="0" step="1" value="${row.price}" aria-label="Цена" />
         </div>
-        <div class="bk-svc-cell"><input class="bk-svc-disc-pct" data-idx="${idx}" type="number" min="0" max="100" step="0.1" value="${row.discountPct}" aria-label="Скидка %" /></div>
-        <div class="bk-svc-cell"><input class="bk-svc-disc-sum" data-idx="${idx}" type="number" min="0" step="1" value="${Math.round((Number(row.price) || 0) - rowTotal(row))}" aria-label="Скидка сумма" /></div>
+        <div class="bk-svc-cell" data-mobile-label="Скидка, %"><input class="bk-svc-disc-pct" data-idx="${idx}" type="number" min="0" max="100" step="0.1" value="${row.discountPct}" aria-label="Скидка %" /></div>
+        <div class="bk-svc-cell" data-mobile-label="Скидка, ₽"><input class="bk-svc-disc-sum" data-idx="${idx}" type="number" min="0" step="1" value="${Math.round((Number(row.price) || 0) - rowTotal(row))}" aria-label="Скидка сумма" /></div>
         <div class="bk-svc-cell"><output class="bk-svc-total-cell">${formatPrice(rowTotal(row))}</output></div>
         <div class="bk-svc-cell">
           <button type="button" class="bk-svc-del" data-idx="${idx}" aria-label="Убрать услугу">
@@ -3652,7 +3734,7 @@ import {
       const sumMin = svcRows.reduce((a, r) => a + (Number(r.duration) || 0), 0);
       const pct = sumPrice ? Math.round((sumDisc / sumPrice) * 1000) / 10 : 0;
       const hours = Math.floor(sumMin / 60);
-      const durLabel = hours ? `${hours} ч${sumMin % 60 ? ' ' + (sumMin % 60) + ' м' : ''}` : `${sumMin} м`;
+      const durLabel = bookingDuration(sumMin);
       const foot = document.createElement('template');
       foot.innerHTML = `
         <span class="bk-svc-cell bk-svc-sum bk-sum-spacer"></span>
@@ -3729,7 +3811,7 @@ import {
     } else {
       const endD = new Date(end);
       const pad2 = (n) => String(n).padStart(2, '0');
-      warn.textContent = `Запись займёт ${minutes} мин · до ${pad2(endD.getHours())}:${pad2(endD.getMinutes())}`;
+      warn.textContent = `Запись займёт ${bookingDuration(minutes)} · до ${pad2(endD.getHours())}:${pad2(endD.getMinutes())}`;
       warn.hidden = false;
       warn.classList.remove('is-conflict');
       return;
@@ -3737,66 +3819,68 @@ import {
     warn.classList.add('is-conflict');
   }
 
-  // Свободные окна мастера под полем времени. Поле остаётся обычным вводом:
-  // слоты считаются от графика мастера, а если график на день не заполнен,
-  // эндпоинт честно отдаёт пустой список — и жёсткий выбор из слотов не дал
-  // бы записать вообще никого. Поэтому окна показываем, но не запрещаем
-  // поставить своё время: администратору регулярно нужно втиснуть клиента.
+  // Время выбирается только из подтверждённых сервером свободных окон.
   let _slotsReq = 0;
-
   function bkSlotsBox() { return document.getElementById('bSlots'); }
-
   function bkSlotsMessage(html) {
     const box = bkSlotsBox();
     if (box) box.innerHTML = `<span class="bk-slots-hint">${html}</span>`;
   }
 
   async function loadBookingSlots() {
-    const box = bkSlotsBox();
-    if (!box) return;
+    if (!bkSlotsBox() || !els.bTime) return;
+    const reqId = ++_slotsReq;
+    const current = els.bTime.value || els.bTime.dataset.preferred || '';
+    if (current) els.bTime.dataset.preferred = current;
+    const setOptions = (times, label = 'Выберите время') => {
+      els.bTime.innerHTML = `<option value="">${label}</option>` + times.map((time) => `<option value="${time}">${time}</option>`).join('');
+      els.bTime.value = times.includes(current) ? current : '';
+      const booking = cachedBookings.find((item) => item.id === editingBookingId);
+      const originalTime = booking && new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Moscow', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(booking.starts_at));
+      if (booking && current === originalTime && !times.includes(current)
+        && els.bDate.value === booking.starts_at.slice(0, 10) && els.bMaster.value === booking.master_id
+        && document.getElementById('bCity').value === (booking.city || '')) {
+        const option = new Option(`${current} · текущее, без переноса`, current, false, true);
+        // Текущее время разрешено только при неизменённых дате, мастере и городе.
+        els.bTime.add(option);
+      }
+    };
+    if (addBookingMode === 'block') {
+      setOptions(Array.from({ length: 288 }, (_, index) => `${String(Math.floor(index / 12)).padStart(2, '0')}:${String(index % 12 * 5).padStart(2, '0')}`));
+      bkSlotsMessage('Занятое время · шаг 5 минут');
+      return;
+    }
     const masterId = els.bMaster?.value;
     const date = els.bDate?.value;
-    const ids = svcRows.map((r) => r.service_id).filter(Boolean);
-    const minutes = svcRows.reduce((acc, r) => acc + (Number(r.duration) || 0), 0);
+    const ids = svcRows.map((row) => row.service_id).filter(Boolean);
+    const minutes = svcRows.reduce((sum, row) => sum + (Number(row.duration) || 0), 0);
+    setOptions([], 'Выберите мастера, дату и услугу');
     if (!masterId || !date || !ids.length || !minutes) {
       bkSlotsMessage('Выберите мастера, дату и услугу — покажем свободные окна');
       return;
     }
-
-    // Ответы приходят вразнобой: пока считался один запрос, мастера успевают
-    // сменить. Рисуем только последний.
-    const reqId = ++_slotsReq;
     bkSlotsMessage('Считаем свободные окна…');
     let url = `/api/bookings/slots?master_id=${encodeURIComponent(masterId)}`
       + `&date=${encodeURIComponent(date)}&service_ids=${encodeURIComponent(ids.join(','))}`;
-    // При переносе исключаем саму запись, иначе её текущее время показано занятым.
+    const companyId = (decodeJwt(store.access) || {}).company_id;
+    if (companyId) url += `&company_id=${encodeURIComponent(companyId)}`;
+    const city = document.getElementById('bCity').value;
+    if (city) url += `&city=${encodeURIComponent(city)}`;
+    const durations = Object.fromEntries(svcRows.filter((row) => row.service_id).map((row) => [row.service_id, Number(row.duration)]));
+    url += `&duration_overrides=${encodeURIComponent(JSON.stringify(durations))}`;
     if (editingBookingId) url += `&exclude_booking_id=${encodeURIComponent(editingBookingId)}`;
     const { ok, data } = await apiCall('GET', url);
     if (reqId !== _slotsReq) return;
-
-    if (!ok) {
-      bkSlotsMessage('Не удалось получить свободные окна');
-      return;
-    }
+    if (!ok) { bkSlotsMessage('Не удалось получить свободные окна. Повторите выбор даты.'); return; }
     if (data?.meta?.schedule === 'day_off_or_missing') {
-      bkSlotsMessage('У мастера нет графика на этот день — окна не рассчитать. '
-        + '<a href="#schedule">Задать график</a>');
+      bkSlotsMessage('У мастера нет графика на этот день. <a href="#schedule">Задать график</a>');
       return;
     }
-    const items = data?.items || [];
-    if (!items.length) {
-      bkSlotsMessage('Свободных окон в этот день нет — время можно поставить вручную');
-      return;
-    }
-
-    const pad2 = (n) => String(n).padStart(2, '0');
-    const current = els.bTime?.value || '';
-    box.innerHTML = items.map((it) => {
-      const d = new Date(it.starts_at);
-      const t = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-      return `<button type="button" class="bk-slot${t === current ? ' is-active' : ''}" data-time="${t}">${t}</button>`;
-    }).join('');
-    scrollSlotsToCurrent();
+    const times = bookingSlotTimes(data?.items || [], data?.meta?.timezone || 'Europe/Moscow');
+    setOptions(times);
+    bkSlotsMessage(times.length ? `Свободных стартов: ${times.length} · длительность ${bookingDuration(minutes)}`
+      : 'Свободных окон на полную длительность услуг нет. Выберите другую дату или мастера.');
+    checkBookingOverlap();
   }
 
   // Лента прокручивается, и её начало — утро. Открывая запись на вечер, админ
@@ -3842,6 +3926,7 @@ import {
     e.preventDefault();
   }, { passive: false });
 
+  document.getElementById('bCity')?.addEventListener('change', () => { void loadBookingSlots(); });
   els.bDate?.addEventListener('change', () => { checkBookingOverlap(); void loadBookingSlots(); });
   els.bTime?.addEventListener('change', () => {
     checkBookingOverlap();
@@ -3937,6 +4022,7 @@ import {
       if (row) row.manager_id = t.value || '';
       return;
     }
+    if (t.classList.contains('bk-svc-duration')) void loadBookingSlots();
     // Правка суммы в открытой записи применяется сразу, без «Сохранить»:
     // администратор меняет цену и тут же идёт пополнять счёт клиента, а
     // раньше новая сумма жила только в форме — пополнение и продажа считались
@@ -3952,20 +4038,33 @@ import {
   // отправили бы двумя параллельными PATCH, и порядок применения был бы
   // случайным. Кнопки «Пополнить счёт» и «Оформить продажу» ждут эту же
   // цепочку, чтобы открыться уже с пересчитанной суммой.
-  let bookingMoneySave = Promise.resolve();
+  let bookingMoneySave = Promise.resolve(true);
 
   function autoSaveBookingMoney() {
-    // Новую запись автосохранять некуда — она появится по «Создать».
-    if (!editingBookingId || addBookingMode === 'block') return bookingMoneySave;
-    bookingMoneySave = bookingMoneySave.then(async () => {
-      if (!editingBookingId) return;
-      const { ok, error } = await sendBookingForm();
-      if (!ok) { toast(`Сумма не сохранена: ${error}`); return; }
-      // Форма остаётся открытой — перечитываем журнал, чтобы кэш записи (а с
-      // ним суммы для продажи и пополнения) был свежим.
+    if (!editingBookingId || addBookingMode === 'block') return Promise.resolve(true);
+    // Снимок привязан к записи: очередь не должна сохранить следующую открытую карточку.
+    const id = editingBookingId;
+    const snapshot = buildBookingBody();
+    bookingMoneySave = bookingMoneySave.catch(() => false).then(async () => {
+      if (editingBookingId !== id) return false;
+      const result = snapshot.error ? { ok: false, error: snapshot.error }
+        : await sendBookingForm({ id, body: snapshot.body });
+      if (editingBookingId !== id) return false;
+      if (!result.ok) {
+        toast(`Сумма не сохранена: ${result.error}`);
+        // Нельзя показывать несостоявшийся возврат как уже изменённую оплату.
+        const saved = cachedBookings.find((item) => item.id === id);
+        if (saved?.status === 'completed') {
+          svcRows = bookingServiceRows(saved);
+          renderServiceRows();
+          renderPayBar(saved);
+        }
+        return false;
+      }
       await loadBookings();
-      toast('Сумма обновлена');
-    });
+      renderPayBar(cachedBookings.find((item) => item.id === id));
+      return true;
+    }).catch((error) => { toast(`Сумма не сохранена: ${error.message}`); return false; });
     return bookingMoneySave;
   }
 
@@ -4031,7 +4130,7 @@ import {
     const sumMin = svcRows.reduce((a, r) => a + (Number(r.duration) || 0), 0);
     const pct = sumPrice ? Math.round((sumDisc / sumPrice) * 1000) / 10 : 0;
     const hours = Math.floor(sumMin / 60);
-    cells[1].textContent = hours ? `${hours} ч${sumMin % 60 ? ' ' + (sumMin % 60) + ' м' : ''}` : `${sumMin} м`;
+    cells[1].textContent = bookingDuration(sumMin);
     cells[2].textContent = formatPrice(sumPrice);
     cells[3].textContent = `${pct} %`;
     cells[4].textContent = formatPrice(sumDisc);
@@ -4054,6 +4153,7 @@ import {
   const clientLabel = (c) => `${c.full_name || c.client_name || ''} · ${c.phone || c.client_phone || ''}`.trim();
 
   function closeClientSuggest() {
+    ++_clientSearchRequest;
     if (!els.bClientSuggest) return;
     els.bClientSuggest.hidden = true;
     els.bClientSuggest.innerHTML = '';
@@ -4111,8 +4211,12 @@ import {
     return (r.data.items || []).filter((c) => !c.is_deleted);
   }
 
+  let _clientSearchRequest = 0;
   async function showClientSuggest(q) {
-    _clientSuggestItems = await searchClientsForBooking(q);
+    const request = ++_clientSearchRequest;
+    const items = await searchClientsForBooking(q);
+    if (request !== _clientSearchRequest) return;
+    _clientSuggestItems = items;
     _clientSuggestIdx = -1;
     renderClientSuggest();
   }
@@ -4146,12 +4250,12 @@ import {
     input.addEventListener('input', () => {
       moveSuggestHere();
       const q = input.value.trim();
+      _bookingSelectedClient = null;
+      document.getElementById('bFootTopup').hidden = true;
       clearTimeout(_clientSuggestTimer);
       // Пустое поле — прячем список, а не показываем всех подряд.
       if (!q) { closeClientSuggest(); return; }
-      // Одна буква отбирает сотни совпадений — ждём минимум двух символов,
-      // цифры телефона исключение: по ним отбор точный уже с двух.
-      if (q.length < 2) { closeClientSuggest(); return; }
+      // Сервер ищет префикс с первой буквы: не отсекаем существующих клиентов.
       _clientSuggestTimer = setTimeout(() => { void showClientSuggest(q); }, 250);
     });
 
@@ -4236,7 +4340,7 @@ import {
     completed: 'завершена', no_show: 'клиент не пришёл',
   };
   const AUDIT_FIELD_RU = {
-    notes: 'примечание', status: 'статус', master_id: 'сотрудник',
+    notes: 'примечание', city: 'город', status: 'статус', master_id: 'сотрудник',
     starts_at: 'начало', ends_at: 'окончание', client_phone: 'телефон',
     client_name: 'имя клиента', manager_id: 'менеджер', services: 'услуги',
     total_price: 'стоимость', discount_pct: 'скидка %', discount_amount: 'скидка ₽',
@@ -4256,11 +4360,12 @@ import {
   }
 
   document.getElementById('bkModalHistory')?.addEventListener('click', async () => {
-    if (!_bkModalCurrent) return;
-    const body = document.getElementById('bkModalBody');
+    if (_bkModalCurrent) await renderBookingHistory(_bkModalCurrent.id, document.getElementById('bkModalBody'));
+  });
+  async function renderBookingHistory(id, body) {
     if (!body) return;
     body.innerHTML = '<div class="muted">Загрузка истории…</div>';
-    const r = await apiCall('GET', `/api/bookings/${_bkModalCurrent.id}/history`, null);
+    const r = await apiCall('GET', `/api/bookings/${id}/history`, null);
     if (!r.ok) { body.innerHTML = '<div class="muted">Не удалось загрузить историю</div>'; return; }
     const items = r.data?.items || [];
     if (!items.length) {
@@ -4285,7 +4390,7 @@ import {
           ${changes ? `<ul class="audit-changes">${changes}</ul>` : ''}
         </div>`;
     }).join('')}</div>`;
-  });
+  }
 
   document.getElementById('bkModalConfirm')?.addEventListener('click', async () => {
     if (!_bkModalCurrent) return;
@@ -4305,7 +4410,7 @@ import {
   // «Не пришёл» — статус no_show (клиент не явился). В расчёт зарплаты/выручки не попадает.
   document.getElementById('bkModalNoShow')?.addEventListener('click', async () => {
     if (!_bkModalCurrent) return;
-    if (!confirm('Отметить, что клиент не пришёл? Начислений и оплаты по записи не будет.')) return;
+    if (!await confirmInline(document.getElementById('bkModalNoShow'), 'Отметить, что клиент не пришёл? Начислений и оплаты по записи не будет.')) return;
     const { ok } = await apiCall('POST', `/api/bookings/${_bkModalCurrent.id}/cancel`, { no_show: true });
     if (ok) { toast('Отмечено: клиент не пришёл'); closeBookingModal(); void loadBookings(); }
     else toast('Не удалось отметить');
@@ -4318,6 +4423,11 @@ import {
     const md = document.getElementById('bkTopupModal');
     if (bd) bd.hidden = true;
     if (md) md.hidden = true;
+    if (md?.classList.contains('booking-inline-topup')) {
+      els.addBookingForm.hidden = false;
+      els.addBookingBlock.querySelector(':scope > .modal-foot').hidden = false;
+      document.getElementById('bFootTopup')?.focus();
+    }
     _bkTopupClientId = null;
   }
   document.getElementById('bkModalTopup')?.addEventListener('click', () => void openTopupFor(_bkModalCurrent));
@@ -4354,7 +4464,17 @@ import {
     }
     const bd = document.getElementById('bkTopupBackdrop');
     const md = document.getElementById('bkTopupModal');
-    if (bd) bd.hidden = false;
+    if (isAddBookingOpen() && md) {
+      md.classList.add('booking-inline-topup');
+      els.addBookingBlock.insertBefore(md, els.addBookingBlock.querySelector(':scope > .modal-foot'));
+      els.addBookingForm.hidden = true;
+      els.addBookingBlock.querySelector(':scope > .modal-foot').hidden = true;
+      if (bd) bd.hidden = true;
+    } else {
+      if (md) document.body.appendChild(md);
+      md?.classList.remove('booking-inline-topup');
+      if (bd) bd.hidden = false;
+    }
     if (md) md.hidden = false;
     document.getElementById('bkTopupAmount')?.focus();
   }
@@ -4379,7 +4499,7 @@ import {
     const r = await apiCall('POST', `/api/clients/${id}/balance/topup`, { amount, account_id, note });
     if (btn) { btn.disabled = false; btn.textContent = 'Пополнить'; }
     if (!r.ok) {
-      if (errEl) { errEl.textContent = 'Ошибка: ' + (r.data?.error || r.status); errEl.hidden = false; }
+      if (errEl) { errEl.textContent = 'Ошибка: ' + (r.data?.message || r.data?.error || r.status); errEl.hidden = false; }
       return;
     }
     toast('Счёт пополнен на ' + formatPrice(amount));
@@ -4387,6 +4507,7 @@ import {
     // Обновим кэш клиента, если он загружен
     const c = clientsState?.items?.find?.((x) => x.id === id);
     if (c && r.data?.balance != null) c.balance = r.data.balance;
+    if (_bookingSelectedClient?.client_id === id) await renderSelectedClient(_bookingSelectedClient);
   });
 
   els.journalPeriodBtns?.forEach((btn) => {
@@ -4490,6 +4611,7 @@ import {
       starts_at: `${startLocal}:00${tz}`,
       ends_at: `${endLocal}:00${tz}`,
       color: selectedBlockColor,
+      city: document.getElementById('bCity').value || null,
     };
     if (reason) body.reason = reason;
     const { ok, data, status } = await apiCall('POST', '/api/bookings/blocks', body);
@@ -4505,9 +4627,16 @@ import {
   }
 
   function resetBookingForm() {
+    document.getElementById('bInlineHistory')?.remove();
     els.addBookingForm.reset();
+    if (els.bTime) delete els.bTime.dataset.preferred;
+    ++_slotsReq;
+    document.getElementById('bCity').value = journalCity || '';
     // Иначе следующая «Новая запись» молча перезапишет ту, что правили до этого.
     editingBookingId = null;
+    _bookingSelectedClient = null;
+    bookingMoneySave = Promise.resolve(true);
+    document.getElementById('bFootTopup').hidden = true;
     document.querySelectorAll('#addBookingBlock .edit-only').forEach((el) => { el.hidden = true; });
     const selClient = document.getElementById('bClientSelected');
     if (selClient) selClient.hidden = true;
@@ -4559,7 +4688,7 @@ import {
     const manager_id = String(fd.get('manager_id') || '').trim() || null;
     const tz = '+03:00'; // соответствует COMPANY_TZ_OFFSET в booking-service
     const starts_at = `${startsLocal}:00${tz}`;
-    const body = { master_id, service_ids, starts_at, client_phone };
+    const body = { master_id, service_ids, starts_at, client_phone, city: document.getElementById('bCity').value || null };
     // Цена позиции = цена из строки; на сервер уходит только то, что реально
     // отличается от прайса, иначе запись навсегда зафиксирует текущие цены.
     const overrides = {};
@@ -4589,7 +4718,7 @@ import {
     // Скидки заданы построчно — на запись уходит их сумма: в bookings скидка
     // хранится одним полем, и именно её вычитают выручка и зарплата.
     const discountAmount = Math.round(bookingDiscountSum());
-    if (discountAmount > 0) body.discount_amount = discountAmount;
+    if (discountAmount > 0 || editingBookingId) body.discount_amount = discountAmount;
     // При правке шлём и null — так снимается ранее выбранный цвет.
     if (selectedBookingColor || editingBookingId) body.color = selectedBookingColor;
     if (client_name) body.client_name = client_name;
@@ -4601,14 +4730,23 @@ import {
   // Отправка формы без побочных эффектов интерфейса: закрывать модалку и
   // перезагружать журнал решает вызывающий — автосохранение оставляет форму
   // открытой, а «Сохранить» её закрывает.
-  async function sendBookingForm() {
-    const { body, error } = buildBookingBody();
+  async function sendBookingForm(options = {}) {
+    const id = options.id ?? editingBookingId;
+    const { body, error } = options.body ? { body: options.body } : buildBookingBody();
     if (error) return { ok: false, error };
-    const { ok, data, status } = editingBookingId
-      ? await apiCall('PATCH', `/api/bookings/${editingBookingId}`, body)
+    let result = id
+      ? await apiCall('PATCH', `/api/bookings/${id}`, body)
       : await apiCall('POST', '/api/bookings', body);
+    if (!result.ok && result.data?.code === 'PAID_NEEDS_REFUND' && id) {
+      const agree = await confirmInline(document.getElementById('bPayBar'),
+        'Изменить сумму оплаченной записи? Остаток будет возвращён на баланс клиента. Бонусы и зарплата могут требовать отмены продажи.', 'Изменить с возвратом');
+      if (!agree) return { ok: false, error: 'Изменение суммы отменено' };
+      if (editingBookingId !== id) return { ok: false, error: 'Карточка закрыта' };
+      result = await apiCall('PATCH', `/api/bookings/${id}`, { ...body, refund_to_balance: true });
+    }
+    const { ok, data, status } = result;
     if (!ok) {
-      return { ok: false, error: `${data?.error || status}${data?.code ? ' · ' + data.code : ''}` };
+      return { ok: false, error: `${data?.message || data?.error || status}${data?.code ? ' · ' + data.code : ''}` };
     }
     return { ok: true, data };
   }
@@ -4617,6 +4755,7 @@ import {
     e.preventDefault();
     if (addBookingMode === 'block') { await submitTimeBlock(); return; }
     const wasEditing = !!editingBookingId;
+    if (wasEditing && !await bookingMoneySave) { toast('Предыдущее автосохранение не выполнено. Проверьте сумму и сохраните ещё раз.'); bookingMoneySave = Promise.resolve(true); return; }
     const { ok, error } = await sendBookingForm();
     if (!ok) { toast(`Ошибка: ${error}`); return; }
     toast(wasEditing ? 'Запись изменена' : 'Запись создана');
@@ -4644,6 +4783,16 @@ import {
   let schLastPick = null;   // для ⇧+клика: продолжение диапазона в той же строке
   const schKey = (mid, iso) => `${mid}|${iso}`;
 
+
+  document.getElementById('schCity')?.addEventListener('change', async (event) => {
+    if ([...scheduleByMaster.values()].some((days) => [...days.values()].some((item) => item.dirty))) {
+      toast('Сначала сохраните несохранённые изменения графика'); event.target.value = scheduleCity; return;
+    }
+    scheduleCity = event.target.value;
+    document.getElementById('schEditCity').value = 'keep';
+    schSelected.clear(); schLastPick = null;
+    await loadAllSchedules();
+  });
 
   async function initScheduleView() {
     if (!cachedMasters.length) await loadMasters();
@@ -4677,13 +4826,14 @@ import {
     // сохранилось», хотя в базе оно есть.
     const failed = [];
     for (const m of masters) {
-      const { ok, data } = await apiCall('GET', `/api/salons/schedule/${m.id}?from=${from}&to=${to}`);
+      const { ok, data } = await apiCall('GET', `/api/salons/schedule/${m.id}?from=${from}&to=${to}${scheduleCity ? `&city=${encodeURIComponent(scheduleCity)}` : ''}`);
       const dayMap = new Map();
       if (!ok) failed.push(m.display_name || m.id);
       if (ok && data?.items) {
         data.items.forEach((it) => {
           dayMap.set(it.work_date, {
             work_date: it.work_date,
+            city: it.city ?? null,
             start_time: it.start_time ? it.start_time.slice(0, 5) : '',
             end_time: it.end_time ? it.end_time.slice(0, 5) : '',
             is_day_off: !!it.is_day_off,
@@ -4710,7 +4860,7 @@ import {
 
   async function loadAssistantAssignments(from, to) {
     assistantByDay = new Map();
-    const { ok, data } = await apiCall('GET', `/api/salons/schedule/assistants/all?from=${from}&to=${to}`);
+    const { ok, data } = await apiCall('GET', `/api/salons/schedule/assistants/all?from=${from}&to=${to}${scheduleCity ? `&city=${encodeURIComponent(scheduleCity)}` : ''}`);
     if (!ok) return;
     (data?.items || []).forEach((it) => {
       assistantByDay.set(assistKey(it.assistant_id, it.work_date), it.master_id);
@@ -4836,6 +4986,8 @@ import {
         const cell = document.createElement('div');
         cell.dataset.iso = iso;
         cell.dataset.masterId = mst.id;
+        cell.dataset.city = it?.city || '';
+        cell.title = it?.city || 'Город не задан';
         const cls = ['sch-cell'];
         if (isWk) cls.push('weekend');
         if (isToday) cls.push('today');
@@ -4984,7 +5136,7 @@ import {
       : 'Изменения сохраняются сразу при применении';
   }
 
-  function applyTemplate() {
+  async function applyTemplate() {
     const { y, m, days } = monthRange(scheduleMonth);
     const masters = cachedMasters.filter((x) => x.is_active);
     const isoOf = (d) => `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
@@ -5005,7 +5157,7 @@ import {
       toast('Нет пустых дней для шаблона.');
       return;
     }
-    const ok = confirm(
+    const ok = await confirmInline(els.schApplyTemplate,
       `Поставить 10:00–20:00 на ${touched} пустых дней у всех активных сотрудников `
       + `(${masters.length}) за ${MONTHS_RU[m - 1].toLowerCase()}?\n\nИзменения сохранятся сразу.`,
     );
@@ -5016,7 +5168,7 @@ import {
       for (let d = 1; d <= days; d++) {
         const iso = isoOf(d);
         if (!isEmpty(dayMap, iso)) continue;
-        dayMap.set(iso, { work_date: iso, start_time: '10:00', end_time: '20:00', is_day_off: false, saved: false, dirty: true });
+        dayMap.set(iso, { work_date: iso, city: scheduleCity || null, cityChanged: true, start_time: '10:00', end_time: '20:00', is_day_off: false, saved: false, dirty: true });
       }
       scheduleByMaster.set(mst.id, dayMap);
     });
@@ -5061,7 +5213,7 @@ import {
       const pending = [];
       dayMap.forEach((it, iso) => {
         if (!it.dirty) return;
-        const obj = { work_date: it.work_date, is_day_off: it.is_day_off };
+        const obj = { work_date: it.work_date, is_day_off: it.is_day_off, ...(it.cityChanged ? { city: it.city ?? null } : {}) };
         if (!it.is_day_off) {
           obj.start_time = it.start_time;
           obj.end_time = it.end_time;
@@ -5168,6 +5320,7 @@ import {
     const masterId = isDoctor ? staffId : pairId;
     const items = [...schSelected].map((k) => ({
       work_date: k.split('|')[1],
+      ...(scheduleCity ? { city: scheduleCity } : {}),
       assistant_id: assistantId,
       master_id: masterId,
     }));
@@ -5190,7 +5343,9 @@ import {
       const [mid, iso] = key.split('|');
       const dayMap = scheduleByMaster.get(mid) || new Map();
       const prev = dayMap.get(iso) || { work_date: iso, saved: false };
-      dayMap.set(iso, { ...prev, work_date: iso, ...patch, dirty: true });
+      const selectedCity = document.getElementById('schEditCity').value;
+      const cityPatch = selectedCity === 'keep' ? {} : { city: selectedCity || null, cityChanged: true };
+      dayMap.set(iso, { ...prev, work_date: iso, ...patch, ...cityPatch, dirty: true });
       scheduleByMaster.set(mid, dayMap);
     });
     schSelected.clear();
@@ -10136,12 +10291,13 @@ function waAttachChatToClient(phoneDigits, row) {
           <div class="row-meta">${escapeHtml(o.op_date.slice(0, 10))} · ${escapeHtml(o.account_name || '—')}${o.counterparty_name ? ' · ' + escapeHtml(o.counterparty_name) : ''}${o.note ? ' · ' + escapeHtml(o.note) : ''}</div>
         </div>
         <div class="row-stat ${opCls(o.kind)}">${opSign(o.kind)} ${formatPrice(o.amount)}</div>
+        ${expenseActions(o)}
         <button type="button" class="fin-del-btn" data-delid="${escapeHtml(o.id)}" aria-label="Удалить">×</button>
       </div>
     `).join('');
     els.finTransList.querySelectorAll('.fin-del-btn[data-delid]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        if (!confirm('Удалить операцию?')) return;
+        if (!await confirmInline(btn, 'Удалить операцию? Предыдущее значение останется в истории.')) return;
         const r = await finApi('DELETE', `/operations/${btn.dataset.delid}`);
         if (!r.ok) { toast('Ошибка: ' + (r.data?.error || r.status)); return; }
         await renderFinanceView();
@@ -10177,6 +10333,78 @@ function waAttachChatToClient(phoneDigits, row) {
     });
   }
 
+  let editingExpenseId = null;
+  let financeHistoryOffset = 0;
+  let financeHistoryRequest = 0;
+
+  function expenseEditable(operation) {
+    const role = (decodeJwt(store.access) || {}).role;
+    return ['owner', 'admin'].includes(role) && operation.kind === 'expense'
+      && !operation.is_deleted && !operation.source_type && !operation.source_id && !operation.transfer_group_id;
+  }
+
+  function expenseActions(operation) {
+    return expenseEditable(operation)
+      ? `<button type="button" class="btn-secondary btn-xs" data-expense-edit="${escapeHtml(operation.id)}">Изменить расход</button>` : '';
+  }
+
+  async function openExpenseEditor(operation = null) {
+    if (operation && !expenseEditable(operation)) return;
+    editingExpenseId = operation?.id || null;
+    els.finExpenseForm.reset();
+    els.finExpenseModal.querySelector('h3').textContent = operation ? 'Изменить расход' : 'Расход';
+    await openFinModal(els.finExpenseBackdrop, els.finExpenseModal, async () => {
+      await finPopulateCategorySelect(els.finExpenseCategory, 'expense');
+      els.finExpenseDate.value = operation?.op_date?.slice(0, 10) || todayLocalISO();
+      els.finExpenseAmount.value = operation?.amount ?? '';
+      if (operation) {
+        els.finExpenseAccount.value = operation.account_id;
+        els.finExpenseCategory.value = operation.category_id || '';
+        els.finExpenseCparty.value = operation.counterparty_id || '';
+        els.finExpenseNote.value = operation.note || '';
+      }
+    });
+  }
+
+  async function loadFinanceHistory(append = false) {
+    const host = document.getElementById('finHistoryList');
+    const more = document.getElementById('finHistoryMore');
+    const request = ++financeHistoryRequest;
+    if (!append) { financeHistoryOffset = 0; host.innerHTML = '<div class="hint">Загрузка истории…</div>'; }
+    more.disabled = true;
+    const range = calendarRange(finPeriod);
+    const result = await finApi('GET', `/operations/history?kind=expense&from=${range.from}&to=${range.to}&limit=100&offset=${financeHistoryOffset}`);
+    if (request !== financeHistoryRequest) return;
+    more.disabled = false;
+    if (!result.ok) { if (!append) host.innerHTML = ''; toast('Не удалось загрузить историю расходов'); return; }
+    const items = result.data?.items || [];
+    const markup = items.map((item) => {
+      const before = item.before;
+      const after = item.after;
+      const action = { create: 'Создан', insert: 'Создан', update: 'Изменён', delete: 'Удалён' }[String(item.action).toLowerCase()] || item.action;
+      return `<div class="row-item"><div class="row-main"><div class="row-name">${escapeHtml(action)} · ${before ? formatPrice(before.amount) : '—'} → ${after ? formatPrice(after.amount) : '—'}</div>
+        <div class="row-meta">${escapeHtml(formatRuDate(item.changed_at))} · ${escapeHtml(item.actor_user_id || 'Система')}</div>
+        <div class="row-meta">До: ${escapeHtml(before?.op_date?.slice(0, 10) || '—')} · ${escapeHtml(before?.note || '—')}</div>
+        <div class="row-meta">После: ${escapeHtml(after?.op_date?.slice(0, 10) || '—')} · ${escapeHtml(after?.note || '—')}</div></div></div>`;
+    }).join('');
+    if (append) host.insertAdjacentHTML('beforeend', markup);
+    else host.innerHTML = markup || '<div class="empty">Изменений расходов за период нет.</div>';
+    financeHistoryOffset += items.length;
+    more.hidden = !result.data?.has_more;
+  }
+
+  document.getElementById('finHistoryReport')?.addEventListener('toggle', (event) => {
+    if (event.target.open) void loadFinanceHistory();
+  });
+  document.getElementById('finHistoryMore')?.addEventListener('click', () => { void loadFinanceHistory(true); });
+  [els.finTransList, els.finOpsList].forEach((host) => host?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-expense-edit]');
+    if (button) {
+      const operation = cachedFinOps.find((item) => item.id === button.dataset.expenseEdit);
+      if (operation) void openExpenseEditor(operation);
+    }
+  }));
+
   function renderFinOps() {
     if (els.finOpsCounter) els.finOpsCounter.textContent = String(cachedFinOps.length);
     if (!els.finOpsList) return;
@@ -10191,6 +10419,7 @@ function waAttachChatToClient(phoneDigits, row) {
           <div class="row-meta">${escapeHtml(o.op_date.slice(0, 10))} · ${escapeHtml(o.account_name || '—')}${o.counterparty_name ? ' · ' + escapeHtml(o.counterparty_name) : ''}${o.note ? ' · ' + escapeHtml(o.note) : ''}</div>
         </div>
         <div class="row-stat ${opCls(o.kind)}">${opSign(o.kind)} ${formatPrice(o.amount)}</div>
+        ${expenseActions(o)}
       </div>
     `).join('');
   }
@@ -10628,34 +10857,35 @@ function waAttachChatToClient(phoneDigits, row) {
     });
   }
 
-  // + Расход button
-  if (els.finAddExpenseBtn) {
-    els.finAddExpenseBtn.addEventListener('click', () => {
-      void openFinModal(els.finExpenseBackdrop, els.finExpenseModal, async () => {
-        if (!els.finExpenseDate.value) els.finExpenseDate.value = todayLocalISO();
-        await finPopulateCategorySelect(els.finExpenseCategory, 'expense');
-      });
-    });
-  }
-  if (els.finExpenseClose) els.finExpenseClose.addEventListener('click', () => closeFinModal(els.finExpenseBackdrop, els.finExpenseModal, els.finExpenseForm));
-  if (els.finExpenseCancel) els.finExpenseCancel.addEventListener('click', () => closeFinModal(els.finExpenseBackdrop, els.finExpenseModal, els.finExpenseForm));
-  if (els.finExpenseBackdrop) els.finExpenseBackdrop.addEventListener('click', () => closeFinModal(els.finExpenseBackdrop, els.finExpenseModal, els.finExpenseForm));
-  if (els.finExpenseForm) {
-    els.finExpenseForm.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const r = await finApi('POST', '/operations/expense', {
+  // Один редактор для создания и исправления ручных расходов.
+  els.finAddExpenseBtn?.addEventListener('click', () => { void openExpenseEditor(); });
+  [els.finExpenseClose, els.finExpenseCancel, els.finExpenseBackdrop].forEach((element) => {
+    element?.addEventListener('click', () => closeFinModal(els.finExpenseBackdrop, els.finExpenseModal, els.finExpenseForm));
+  });
+  els.finExpenseForm?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const amount = Number(els.finExpenseAmount.value);
+    if (!Number.isFinite(amount) || amount <= 0) { toast('Укажите сумму расхода больше нуля'); return; }
+    const submit = els.finExpenseForm.querySelector('[type="submit"]');
+    submit.disabled = true;
+    const id = editingExpenseId;
+    try {
+      const result = await finApi(id ? 'PATCH' : 'POST', id ? `/operations/${id}` : '/operations/expense', {
         account_id: els.finExpenseAccount.value,
-        amount: parseFloat(els.finExpenseAmount.value) || 0,
+        amount,
         op_date: els.finExpenseDate.value,
-        category_id: els.finExpenseCategory.value || undefined,
-        counterparty_id: els.finExpenseCparty?.value || undefined,
-        note: els.finExpenseNote.value.trim() || undefined,
+        category_id: els.finExpenseCategory.value || (id ? null : undefined),
+        counterparty_id: els.finExpenseCparty?.value || (id ? null : undefined),
+        note: els.finExpenseNote.value.trim() || (id ? null : undefined),
       });
-      if (!r.ok) { toast('Ошибка: ' + (r.data?.error || r.status)); return; }
+      if (!result.ok) { toast(result.data?.message || result.data?.error || 'Расход не сохранён'); return; }
       closeFinModal(els.finExpenseBackdrop, els.finExpenseModal, els.finExpenseForm);
+      editingExpenseId = null;
       await renderFinanceView();
-    });
-  }
+      if (document.getElementById('finHistoryReport').open) await loadFinanceHistory();
+      toast(id ? 'Расход изменён. Предыдущее значение сохранено в истории.' : 'Расход создан');
+    } finally { submit.disabled = false; }
+  });
 
   // Перемещение button
   if (els.finTransferBtn) {
@@ -14292,7 +14522,7 @@ function waAttachChatToClient(phoneDigits, row) {
     }
   }
 
-  async function openSaleModal(bookingId, bookingPrice, servicesHtml, clientId, clientPhone) {
+  async function openSaleModal(bookingId, bookingPrice, servicesHtml, clientId, clientPhone, discountAmount = 0) {
     salesCurrentCouponId = null;
     salesCurrentCouponPromoCode = null;
     salesCurrentBookingId = bookingId;
@@ -14301,7 +14531,12 @@ function waAttachChatToClient(phoneDigits, row) {
     salesCurrentClientPhone = clientPhone || null;
     salesCurrentBonusBalance = 0;
     document.getElementById('saleModalServices').innerHTML = servicesHtml;
-    document.getElementById('saleDiscount').value = '0';
+    // В окне оплаты показываем ту же скидку, что уже сохранена в записи.
+    // Не округляем процент: для скидки в рублях это могло изменить чек на копейки.
+    const discountInput = document.getElementById('saleDiscount');
+    discountInput.step = 'any';
+    discountInput.value = String(bookingPrice > 0
+      ? Math.min(100, Math.max(0, Number(discountAmount) / bookingPrice * 100)) : 0);
     if (els.salePromoCode) els.salePromoCode.value = '';
     if (els.salePromoMsg) els.salePromoMsg.textContent = '';
     if (els.saleBonusSpend) els.saleBonusSpend.value = '0';
@@ -14502,7 +14737,7 @@ function waAttachChatToClient(phoneDigits, row) {
     btn.disabled = false; btn.textContent = 'Сохранить';
     if (!ok) {
       const err = document.getElementById('payError');
-      err.textContent = data?.error || 'Ошибка проведения оплаты';
+      err.textContent = data?.message || data?.error || 'Ошибка проведения оплаты';
       err.hidden = false;
       return;
     }
@@ -14545,7 +14780,7 @@ function waAttachChatToClient(phoneDigits, row) {
     const servicesHtml = (b.services || [])
       .map((s) => `<div>${escapeHtml(s.service_name)} — <strong>${formatPrice(s.price)}</strong></div>`)
       .join('') || '<div>Услуги не указаны</div>';
-    void openSaleModal(b.id, b.total_price || 0, servicesHtml, b.client_id, b.client_phone);
+    void openSaleModal(b.id, b.total_price || 0, servicesHtml, b.client_id, b.client_phone, Number(b.discount_amount || 0));
   }
 
   // Sales period pills

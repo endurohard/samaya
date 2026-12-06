@@ -951,7 +951,7 @@ router.patch('/:id', requireRole(['owner', 'admin']), async (req, res, next) => 
       if (busy.rows.length) throw new HttpError(409, 'на это время у мастера уже есть запись', 'TIME_TAKEN');
     }
 
-    const discountPct = input.discount_pct ?? Number(before.discount_pct ?? 0);
+    const discountPct = input.discount_pct ?? (input.discount_amount !== undefined ? 0 : Number(before.discount_pct ?? 0));
     const discountAmount = input.discount_pct !== undefined
       ? round2(totalPrice * discountPct / 100)
       : Math.min(round2(input.discount_amount ?? Number(before.discount_amount ?? 0)), totalPrice);
@@ -1309,7 +1309,7 @@ router.post('/:id/complete', requireRole(['owner', 'admin', 'master']), async (r
     // Блокируем запись и берём текущие значения до апдейта.
     const cur = await client.query(
       `SELECT id, client_id, master_id, status, total_price::float8 AS total_price,
-              discount_pct::float8 AS discount_pct
+              discount_pct::float8 AS discount_pct, discount_amount::float8 AS discount_amount
        FROM bookings.bookings
        WHERE company_id = $1 AND id = $2 FOR UPDATE`,
       [req.auth!.company_id, req.params.id],
@@ -1351,7 +1351,12 @@ router.post('/:id/complete', requireRole(['owner', 'admin', 'master']), async (r
       }
     }
 
-    const discountAmount = round2(bk0.total_price * discountPct / 100);
+    // Сумма скидки сохранена вместе с записью: повторный расчёт только из
+    // процента терял абсолютные скидки в момент проведения продажи.
+    const discountAmount = input.discount_pct !== undefined
+      ? round2(bk0.total_price * discountPct / 100)
+      : Math.min(bk0.total_price, Math.max(Number(bk0.discount_amount ?? 0),
+        promoId ? round2(bk0.total_price * discountPct / 100) : 0));
     const checkAmount = round2(bk0.total_price - discountAmount); // сумма к оплате до бонусов
 
     // ── Бонусная программа ──────────────────────────────────────────────

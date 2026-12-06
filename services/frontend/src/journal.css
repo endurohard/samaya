@@ -1,0 +1,64 @@
+/* Город — отдельная полоса: статусный фон и ручные цвета остаются видимыми. */
+.cal-booking[data-city="Москва"], .booking-row[data-city="Москва"], .sch-cell[data-city="Москва"] { border-right: 4px solid #93494b; }
+.cal-booking[data-city="Каспийск"], .booking-row[data-city="Каспийск"], .sch-cell[data-city="Каспийск"] { border-right: 4px solid #16847c; }
+.city-legend { display:flex; gap:14px; align-items:center; flex-wrap:wrap; font-size:12px; color:var(--text-dim); }
+.city-legend > span::before { content:''; display:inline-block; width:5px; height:14px; margin-right:6px; vertical-align:middle; border-radius:2px; background:#93494b; }
+.city-legend > .city-kaspiysk::before { background:#16847c; }
+.cal-booking .cal-booking-name, .cal-booking .cal-booking-phone, .booking-row .row-name { font-weight:750; color:var(--text); }
+.cal-tooltip-name, .cal-tooltip-phone { font-weight:700; }
+.journal-city-controls { display:flex; gap:8px; flex-wrap:wrap; }
+.journal-city-controls select { width:auto; min-height:36px; }
+.journal-mobile-modes, .journal-date-strip, .mobile-bottom-nav, .journal-fab { display:none; }
+.journal-month-grid { display:grid; grid-template-columns:repeat(7, minmax(0, 1fr)); gap:5px; }
+.journal-month-weekday { text-align:center; font-size:12px; padding:8px 0; color:var(--text-dim); }
+.journal-month-grid button { min-height:76px; border:1px solid var(--border); border-radius:12px; background:var(--bg-card, #fff); color:var(--text); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; font:inherit; }
+.journal-month-grid button small { color:var(--text-dim); font-size:10px; }
+.journal-month-grid button.today { border:2px solid var(--primary); }
+#addBookingBlock .booking-inline-topup { position:static; transform:none; width:100%; max-width:none; max-height:none; min-height:0; margin:0; border:0; border-radius:0; box-shadow:none; overflow:auto; flex:1; }
+#addBookingBlock .booking-inline-topup .modal-body { max-height:none; }
+#addBookingBlock .modal-foot .btn-danger-outline { border:1px solid var(--danger, #ba4545); background:transparent; color:var(--danger, #ba4545); padding:9px 12px; border-radius:10px; font:inherit; font-size:12px; }
+#addBookingBlock .modal-foot .btn-outline { border:1px solid var(--border); background:var(--bg-card, #fff); color:var(--text); padding:9px 12px; border-radius:10px; font:inherit; font-size:12px; }
+#finHistoryReport { margin-top:20px; padding:12px; border-top:1px solid var(--border); }
+#finHistoryReport summary { font-weight:700; cursor:pointer; }
+/* Цена не должна случайно изменяться стрелками при работе с чеком. */
+.bk-svc-price { -moz-appearance:textfield; appearance:textfield; }
+.bk-svc-price::-webkit-inner-spin-button, .bk-svc-price::-webkit-outer-spin-button { -webkit-appearance:none; margin:0; }
+.client-suggest { max-height:min(360px, 45dvh); overflow-y:auto; }
+
+@media (max-width:768px) {
+  #bSvcGrid [data-mobile-label]::before { content:attr(data-mobile-label); display:block; font-size:10px; line-height:1.4; color:var(--text-dim); margin-bottom:3px; }
+  .view-journal .cal-time-axis.right, .view-journal .cal-corner.right { visibility:hidden; overflow:hidden; }
+  .view-journal .journal-filters-panel { padding:8px; }
+  .view-journal .journal-filters-panel .jf-row { flex-wrap:wrap; }
+  body:not(.guest) .mobile-bottom-nav { display:flex; position:fixed; z-index:70; bottom:max(8px, env(safe-area-inset-bottom)); left:10px; right:10px; min-height:64px; border:1px solid var(--border); border-radius:28px; background:var(--bg-card, #fff); box-shadow:0 -3px 22px #48282a12; padding:4px; }
+  .mobile-bottom-nav button { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:3px; border:0; background:transparent; color:var(--text-dim); font:inherit; font-size:11px; border-radius:24px; min-width:0; }
+  .mobile-bottom-nav button span { font-size:24px; line-height:25px; }
+  .mobile-bottom-nav button.active { color:var(--primary); background:var(--bg-soft); font-weight:700; }
+  body:not(.guest) .main { padding-bottom:calc(92px + env(safe-area-inset-bottom)); }
+  .journal-mobile-modes { display:flex; border-radius:24px; background:var(--bg-soft); padding:3px; }
+  .journal-mobile-modes button { flex:1; min-height:40px; border:0; border-radius:22px; font:inherit; background:transparent; color:var(--text); }
+  .journal-mobile-modes button.active { background:var(--bg-card, #fff); box-shadow:0 1px 4px #48282a16; font-weight:700; }
+  .view-journal .journal-toolbar { flex-wrap:wrap; gap:6px; padding:0; background:transparent; border:0; }
+  .view-journal .journal-toolbar > .journal-period, .view-journal .cal-toggle, .view-journal #addSaleBtn, .view-journal #exportBookingsCsv, .view-journal #addBookingToggle, .view-journal .journal-toolbar-spacer { display:none; }
+  .view-journal .journal-datenav { width:auto; flex:1; }
+  .view-journal .journal-datenav-current { font-size:13px; }
+  .view-journal #jrnMasterFilter { max-width:45%; }
+  .journal-city-controls select { flex:1; min-width:0; font-size:12px; }
+  .journal-date-strip { display:flex; overflow-x:auto; gap:6px; scrollbar-width:none; padding:2px 0 6px; }
+  .journal-date-strip button { flex:0 0 60px; min-height:58px; border-radius:12px; border:1px solid var(--border); background:var(--bg-card, #fff); color:var(--text); font:inherit; font-size:12px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; }
+  .journal-date-strip button.active { background:var(--primary); color:white; border-color:var(--primary); }
+  .view-journal .journal-aside { display:none; }
+  .view-journal .journal-layout { grid-template-columns:minmax(0, 1fr); }
+  .view-journal .journal-main { min-width:0; }
+  .view-journal .cal-container { overflow:auto; max-width:100%; }
+  .view-journal .cal-master-name { font-size:12px; white-space:normal; }
+  .view-journal .cal-master-head { gap:5px; }
+  .view-journal .cal-master-avatar { width:30px; height:30px; }
+  .view-journal .cal-booking { padding:4px 6px; }
+  .view-journal .cal-booking-name, .view-journal .cal-booking-phone { font-size:12px; line-height:1.25; }
+  .view-journal .cal-booking-time, .view-journal .cal-booking-svc { font-size:11px; }
+  .journal-fab { display:grid; place-items:center; position:fixed; z-index:65; right:18px; bottom:calc(90px + env(safe-area-inset-bottom)); width:54px; height:54px; border:0; border-radius:50%; background:var(--primary); color:#fff; font-size:36px; box-shadow:0 5px 16px #48282a30; }
+  .view-journal .journal-charts { display:none !important; }
+  .city-legend { gap:9px; font-size:11px; }
+  .city-legend small { font-size:10px; }
+}

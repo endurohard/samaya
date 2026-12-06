@@ -63,6 +63,26 @@ describe.skipIf(!process.env.BOOKING_TEST_DATABASE_URL)('PostgreSQL: запис�
     await pool.query(`INSERT INTO bookings.booking_payments(company_id,booking_id,method,amount) VALUES($1,$2,'card',1000)`,[state.company,id]);
     return id;
   }
+  it('проведение сохраняет абсолютную скидку и списывает с баланса только остаток', async () => {
+    const made = await create({discount_amount:100});
+    await pool.query('UPDATE clients.clients SET balance=2000 WHERE id=$1',[clientId]);
+    const sale=await call(`/bookings/${made.body.id}/complete`,'POST',{payment_method:'balance'});
+    expect(sale.status).toBe(200);
+    expect(sale.body.paid_amount).toBe(900);
+    expect(Number(sale.body.discount_amount)).toBe(100);
+  });
+  it('абсолютная правка процентной скидки сохраняется при проведении', async () => {
+    const made=await create({discount_pct:10});
+    const saved=await call(`/bookings/${made.body.id}`,'PATCH',{discount_amount:200});
+    expect(saved.status).toBe(200);
+    expect(Number(saved.body.discount_pct)).toBe(0);
+    await pool.query('UPDATE clients.clients SET balance=2000 WHERE id=$1',[clientId]);
+    const sale=await call(`/bookings/${made.body.id}/complete`,'POST',{payment_method:'balance'});
+    expect(sale.status).toBe(200);
+    expect(sale.body.paid_amount).toBe(800);
+    expect(Number(sale.body.discount_amount)).toBe(200);
+  });
+
   it('подтверждает уже начавшуюся запись без переноса времени', async () => {
     const made = await create();
     await pool.query(`UPDATE bookings.bookings SET status='pending', starts_at='2020-01-05T06:00:00Z', ends_at='2020-01-05T07:30:00Z' WHERE id=$1`,[made.body.id]);

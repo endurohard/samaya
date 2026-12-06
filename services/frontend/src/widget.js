@@ -35,6 +35,7 @@
     selectedDate: '',
     selectedSlot: null,      // { starts_at, ends_at }
     slots: [],
+    city: null,              // Город выбранной смены, NULL — не Москва.
     timezone: null,          // IANA-таймзона салона (из meta слотов)
     slotsReq: 0,             // токен запроса слотов (защита от stale-ответа)
   };
@@ -137,6 +138,7 @@
         if (state.selectedServices.has(id)) state.selectedServices.delete(id);
         else state.selectedServices.add(id);
         renderServices();
+        void loadSlots();
         updateSummary();
         if (state.selectedServices.size > 0) showStep('masters');
         else hideFrom('masters');
@@ -210,17 +212,25 @@
 
   // ===== Step 4: Slots =====
   async function loadSlots() {
+    const reqId = ++state.slotsReq;
+    state.selectedSlot = null;
+    state.city = null;
+    state.slots = [];
+    state.timezone = null;
+    hideFrom('contacts');
+    els.slotsList.innerHTML = '';
+    updateSummary();
     if (!state.selectedMaster || state.selectedServices.size === 0 || !state.selectedDate) return;
     els.slotsList.innerHTML = '<div class="w-loading">Загрузка слотов…</div>';
     els.slotsHint.textContent = '';
     const ids = Array.from(state.selectedServices).join(',');
     // Токен запроса: при быстром переключении даты/мастера поздний ответ на
     // устаревший запрос не должен перезаписать актуальные слоты.
-    const reqId = ++state.slotsReq;
     try {
       const data = await api(`/api/bookings/slots?master_id=${state.selectedMaster}&date=${state.selectedDate}&service_ids=${encodeURIComponent(ids)}`);
       if (reqId !== state.slotsReq) return; // пришёл устаревший ответ — игнорируем
       state.slots = data.items || [];
+      state.city = data.meta?.city ?? null;
       if (data.meta?.timezone) state.timezone = data.meta.timezone;
       renderSlots(data.meta);
     } catch (e) {
@@ -237,7 +247,7 @@
         : '';
       return;
     }
-    els.slotsHint.textContent = `Длительность: ${meta?.total_duration_minutes || 0} мин`;
+    els.slotsHint.textContent = `Город: ${state.city || 'не указан'} · Длительность: ${meta?.total_duration_minutes || 0} мин`;
     els.slotsList.innerHTML = state.slots.map((s) => `
       <div class="w-slot ${state.selectedSlot?.starts_at === s.starts_at ? 'selected' : ''}" data-starts="${s.starts_at}" data-ends="${s.ends_at}">
         ${formatTime(s.starts_at)}
@@ -272,6 +282,7 @@
       master_id: state.selectedMaster,
       service_ids: Array.from(state.selectedServices),
       starts_at: state.selectedSlot.starts_at,
+      city: state.city,
       client_name: String(fd.get('client_name') || '').trim(),
       client_phone: String(fd.get('client_phone') || '').trim(),
       // required на чекбоксе не даёт форме отправиться без галочки; сюда
@@ -320,7 +331,7 @@
         await loadSlots();
         return;
       }
-      showError(`Ошибка: ${data?.error || res.status}`);
+      showError(`Ошибка: ${data?.message || data?.error || res.status}`);
       return;
     }
 
@@ -336,7 +347,7 @@
 
     const date = new Date(booking.starts_at);
     const dateStr = date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
-    els.okWhen.textContent = `${dateStr}, ${formatTime(booking.starts_at)}–${formatTime(booking.ends_at)}`;
+    els.okWhen.textContent = `${dateStr}, ${formatTime(booking.starts_at)}–${formatTime(booking.ends_at)} · ${booking.city || state.city || 'город не указан'}`;
     els.okServices.textContent = (booking.services || []).map((s) => s.service_name).join(', ');
     const master = state.masters.find((m) => m.id === state.selectedMaster);
     els.okMaster.textContent = master?.display_name || '—';
@@ -379,7 +390,7 @@
 
     if (state.selectedSlot) {
       const dateStr = formatDateRu(state.selectedDate);
-      els.sumWhen.textContent = `${dateStr}, ${formatTime(state.selectedSlot.starts_at)}`;
+      els.sumWhen.textContent = `${dateStr}, ${formatTime(state.selectedSlot.starts_at)} · ${state.city || 'город не указан'}`;
     } else if (state.selectedDate) {
       els.sumWhen.textContent = formatDateRu(state.selectedDate);
     } else {

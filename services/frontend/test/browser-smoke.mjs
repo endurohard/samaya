@@ -1,0 +1,94 @@
+// Изолированный браузерный прогон: API ниже — только тестовые фикстуры, не боевые данные.
+const { chromium } = await import(process.env.SAMAYA_PLAYWRIGHT_PATH || 'playwright');
+import { readFile } from 'node:fs/promises';
+import assert from 'node:assert/strict';
+const dist = new URL('../dist/', import.meta.url).pathname;
+const browser = await chromium.launch({channel:'chrome',headless:true});
+const page = await browser.newPage({viewport:{width:393,height:852}});
+const errors=[]; const requests=[]; const writes=[];
+page.on('pageerror', e=>errors.push(e.message));
+const master={id:'m1',display_name:'Мастер Тест',is_active:true,provides_services:true};
+const svc={id:'s1',name:'Услуга тест',duration_minutes:80,price:2000,is_active:true};
+const day='2026-12-06';
+const booking={id:'b1',master_id:'m1',client_id:'c1',city:'Москва',status:'confirmed',client_name:'Тест Амина',client_phone:'+79990000000',starts_at:`${day}T10:00:00+03:00`,ends_at:`${day}T11:20:00+03:00`,services:[{service_id:'s1',service_name:svc.name,price:2000,duration_minutes:80}],total_price:2000};
+let expense={id:'e1',kind:'expense',account_id:'a1',account_name:'Касса тест',amount:500,op_date:day,note:'До правки'};
+await page.route('**/*',async route=>{
+ const u=new URL(route.request().url());
+ if(u.hostname!=='samaya.test') return route.abort();
+ if(u.pathname.startsWith('/api/')){
+   requests.push(u.pathname+u.search);
+   let data={items:[]};
+   const method=route.request().method();
+   if(method!=='GET') writes.push({path:u.pathname,method,body:route.request().postDataJSON()});
+   if(u.pathname==='/api/finance/accounts')data={items:[{id:'a1',name:'Касса тест',is_active:true,type:'cash',current_balance:1000}]};
+   if(u.pathname==='/api/finance/operations')data={items:[expense]};
+   if(u.pathname==='/api/finance/operations/e1'&&method==='PATCH'){expense={...expense,...route.request().postDataJSON()};data={id:'e1'};}
+   if(u.pathname==='/api/finance/operations/history')data={items:[{id:1,action:'update',changed_at:day+'T10:00:00Z',before:{amount:500,op_date:day,note:'До правки'},after:expense}],has_more:false};
+   if(u.pathname==='/api/clients/c1')data={id:'c1',full_name:'Тест Амина',phone:'+79990000000',balance:1000};
+   if(u.pathname==='/api/salons/masters')data={items:[master]};
+   if(u.pathname==='/api/salons/services')data={items:[svc]};
+   if(u.pathname==='/api/bookings')data={items:[booking]};
+   if(u.pathname==='/api/bookings/slots')data={items:[{starts_at:`${day}T07:00:00Z`},{starts_at:`${day}T07:05:00Z`}],meta:{timezone:'Europe/Moscow',total_duration_minutes:80,step_minutes:5}};
+   if(u.pathname==='/api/clients')data={items:[{id:'c1',full_name:'Тест Амина',phone:'+79990000000'}]};
+   return route.fulfill({json:data});
+ }
+ const file=u.pathname==='/'?'index.html':u.pathname.slice(1);
+ try {const body=await readFile(`${dist}/${file}`);await route.fulfill({body,contentType:file.endsWith('.js')?'text/javascript':file.endsWith('.css')?'text/css':file.endsWith('.html')?'text/html':'image/jpeg'});}catch{await route.fulfill({status:404,body:''});}
+});
+await page.addInitScript(()=>{
+ const claims=btoa(JSON.stringify({role:'owner',exp:4102444800}));
+ localStorage.setItem('access_token',`e30.${claims}.test`);
+ localStorage.setItem('user',JSON.stringify({id:'u1',role:'owner',full_name:'UI Тест'}));
+});
+await page.goto('http://samaya.test/#journal');
+await page.waitForTimeout(600);
+await page.locator('#journalDate').evaluate(el=>{el.value='2026-12-06';el.dispatchEvent(new Event('change',{bubbles:true}));});
+await page.waitForTimeout(300);
+assert.equal(await page.locator('#journalDateStrip button').count(),11);
+assert.equal(await page.locator('#journalMobileModes').isVisible(),true);
+assert.equal(await page.locator('#mobileBottomNav').isVisible(),true);
+await page.locator('.cal-booking[data-id="b1"]').click();
+await page.waitForTimeout(300);
+assert.equal(await page.locator('#addBookingBlock').isVisible(),true);
+assert.deepEqual(await page.locator('#bTime option').evaluateAll(items=>items.map(i=>i.value)),['','10:00','10:05']);
+await page.locator('#bClientSearch').fill('а');
+await page.waitForTimeout(350);
+assert.ok(requests.some(url=>url.startsWith('/api/clients?')&&new URL('http://x'+url).searchParams.get('search')==='а'));
+await page.locator('.client-suggest-item').first().click();
+await page.locator('#bFootTopup').click();
+await page.waitForTimeout(200);
+assert.equal(await page.locator('#bkTopupModal.booking-inline-topup').isVisible(),true);
+assert.equal(await page.locator('#addBookingBlock').isVisible(),true);
+await page.locator('#bkTopupCancel').click();
+assert.equal(await page.locator('#addBookingForm').isVisible(),true);
+await page.locator('#addBookingCancel').click();
+await page.locator('[data-journal-mode="month"]').click();
+await page.waitForTimeout(200);
+assert.equal(await page.locator('#journalMonthCalendar button').count(),31);
+await page.locator('[data-month-date="2026-12-06"]').click();
+await page.waitForTimeout(200);
+assert.equal(await page.locator('#journalCalendar').isVisible(),true);
+await page.locator('#journalCity').selectOption('Каспийск');
+await page.waitForTimeout(200);
+assert.ok(requests.some(url=>url.startsWith('/api/bookings?')&&new URL('http://x'+url).searchParams.get('city')==='Каспийск'));
+assert.equal(await page.locator('.cal-booking').count(),0);
+await page.locator('[data-mobile-view="finance"]').click();
+await page.waitForTimeout(300);
+await page.locator('#finTransList [data-expense-edit="e1"]').click();
+await page.waitForTimeout(150);
+await page.locator('#finExpenseAmount').fill('450');
+await page.locator('#finExpenseNote').fill('После правки');
+await page.locator('#finExpenseForm [type="submit"]').click();
+await page.waitForTimeout(300);
+assert.equal(writes.find(w=>w.path==='/api/finance/operations/e1').body.amount,450);
+assert.ok(await page.locator('#finTransList').innerText().then(text=>text.includes('450')));
+await page.locator('[data-fin-tab="ops"]').click();
+await page.waitForTimeout(200);
+await page.locator('#finHistoryReport summary').click();
+await page.waitForTimeout(200);
+assert.ok((await page.locator('#finHistoryList').innerText()).includes('После правки'));
+assert.ok((await page.locator('#finHistoryList').innerText()).includes('500'));
+
+assert.deepEqual(errors,[]);
+console.log(JSON.stringify({passed:['11 дат','мобильные режимы','нижняя навигация','единая карточка','select слотов','поиск с одной буквы','inline пополнение без потери карточки','календарь месяца','фильтр города','редактирование расхода','история расходов','нет JS ошибок'],slotsRequest:requests.find(u=>u.startsWith('/api/bookings/slots?'))}));
+await browser.close();
