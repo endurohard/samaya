@@ -5923,6 +5923,14 @@ tr.is-missed td:first-child { box-shadow: inset 3px 0 0 var(--danger); }
 
 .ai-price-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 
+/* Форма одной смены остаётся в карточке, чтобы не терять клиента и услуги. */
+.bk-schedule-setup { width: 100%; min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 12px; }
+.bk-schedule-setup p { margin: 8px 0; font-size: 13px; }
+.bk-shift-fields { display: flex; gap: 10px; flex-wrap: wrap; }
+.bk-shift-fields label { display: flex; flex: 1 1 130px; min-width: 0; flex-direction: column; gap: 4px; }
+.bk-shift-fields input, .bk-shift-fields select { width: 100%; min-width: 0; }
+.bk-shift-error { color: var(--text-dim); }
+
 /* Крупные цели касания и собственный скролл: все 288 вариантов доступны с телефона. */
 .duration-trigger { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 44px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface, #fff); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
 .duration-trigger::after { content: '⌄'; opacity: .6; }

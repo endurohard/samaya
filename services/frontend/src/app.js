@@ -3862,6 +3862,113 @@ import {
     }
   }
 
+  function canSetBookingShift() {
+    const claims = decodeJwt(store.access) || {};
+    return claims.role === 'owner' || (claims.role === 'admin' && hasPerm(claims.permissions, 'schedule.edit'));
+  }
+
+  async function showBookingScheduleSetup({ masterId, date, reqId }) {
+    const current = () => reqId === _slotsReq && els.bMaster.value === masterId && els.bDate.value === date;
+    const linkToSchedule = () => {
+      const link = document.createElement('a');
+      link.href = '#schedule';
+      link.textContent = 'Открыть график';
+      link.addEventListener('click', () => closeAddBookingModal());
+      bkSlotsBox()?.append(' ', link);
+    };
+    if (!canSetBookingShift()) {
+      bkSlotsMessage('Нет рабочей смены для выбранного города и даты. Обратитесь к администратору, чтобы проверить график.');
+      const claims = decodeJwt(store.access) || {};
+      if (claims.role === 'owner' || hasPerm(claims.permissions, 'schedule.view')) linkToSchedule();
+      return;
+    }
+    bkSlotsMessage('Проверяем смену на выбранную дату…');
+    // Без фильтра города: существующую смену в другом филиале нельзя затереть.
+    const url = `/api/salons/schedule/${encodeURIComponent(masterId)}?from=${date}&to=${date}`;
+    const result = await apiCall('GET', url);
+    if (!current()) return;
+    if (!result.ok || !Array.isArray(result.data?.items)) {
+      bkSlotsMessage('Не удалось проверить график. Создание смены недоступно — повторите выбор даты или обратитесь к администратору.');
+      linkToSchedule();
+      return;
+    }
+    const shift = result.data.items.find(item => item.work_date === date);
+    if (shift && !shift.is_day_off) {
+      bkSlotsMessage(`На эту дату уже задана смена${shift.city ? `: ${shift.city}` : ''}. Проверьте город записи и график — существующая смена не изменена.`);
+      linkToSchedule();
+      return;
+    }
+    const panel = document.createElement('div');
+    panel.className = 'bk-schedule-setup';
+    const who = cachedMasters.find(item => item.id === masterId)?.display_name || 'Сотрудник';
+    // Поля отдельного действия не участвуют в проверке/отправке основной записи.
+    panel.innerHTML = `<strong>Задать смену на выбранную дату</strong>
+      <p>${escapeHtml(who)} · ${escapeHtml(date)}. ${shift?.is_day_off
+        ? 'В графике отмечен выходной. Кнопка «Заменить выходной сменой» явно заменит его рабочей сменой только на эту дату.'
+        : 'Изменится только этот день выбранного сотрудника. Запись станет доступна после получения свободных окон.'}</p>
+      <div class="bk-shift-fields">
+        <label>Начало смены<input name="shift_start" form="" type="time" step="300" /></label>
+        <label>Конец смены<input name="shift_end" form="" type="time" step="300" /></label>
+        <label>Город смены<select name="shift_city" form=""><option value="">Выберите город</option><option>Москва</option><option>Каспийск</option></select></label>
+      </div>
+      <p class="bk-shift-error" role="status" aria-live="polite"></p>
+      <button type="button" class="btn-secondary">${shift?.is_day_off ? 'Заменить выходной сменой' : 'Создать смену'}</button>`;
+    const cityInput = panel.querySelector('[name="shift_city"]');
+    cityInput.value = shift?.city || document.getElementById('bCity').value || '';
+    const button = panel.querySelector('button');
+    const error = panel.querySelector('.bk-shift-error');
+    button.addEventListener('click', async () => {
+      if (!current() || !canSetBookingShift() || button.disabled) return;
+      const start = panel.querySelector('[name="shift_start"]').value;
+      const end = panel.querySelector('[name="shift_end"]').value;
+      const city = cityInput.value;
+      if (!start || !end || start >= end || !city) {
+        error.textContent = 'Укажите город и начало/конец смены в пределах одного дня; конец должен быть позже начала.';
+        return;
+      }
+      button.disabled = true;
+      error.textContent = 'Проверяем и сохраняем смену…';
+      try {
+        // Повторный GET нужен для раннего сообщения; атомарную защиту обеспечивает expected в PUT.
+        const check = await apiCall('GET', url);
+        if (!current()) return;
+        const latest = check.data?.items?.find(item => item.work_date === date);
+        const snapshot = item => item ? {
+          is_day_off: item.is_day_off,
+          start_time: item.start_time == null ? null : item.start_time.length === 5 ? `${item.start_time}:00` : item.start_time,
+          end_time: item.end_time == null ? null : item.end_time.length === 5 ? `${item.end_time}:00` : item.end_time,
+          city: item.city ?? null,
+        } : null;
+        const expected = snapshot(shift);
+        if (!check.ok || !Array.isArray(check.data?.items) || JSON.stringify(snapshot(latest)) !== JSON.stringify(expected)) {
+          error.textContent = 'График изменился или недоступен. Повторите выбор даты и проверьте смену перед сохранением.';
+          return;
+        }
+        const item = { work_date: date, start_time: start, end_time: end, city, is_day_off: false, expected };
+        const saved = await apiCall('PUT', `/api/salons/schedule/${encodeURIComponent(masterId)}`, { items: [item] });
+        if (!current()) return;
+        if (!saved.ok) {
+          error.textContent = saved.data?.message || saved.data?.error || 'Смена не сохранена. Проверьте график и права доступа.';
+          return;
+        }
+        const verified = await apiCall('GET', url);
+        if (!current()) return;
+        const actual = verified.data?.items?.find(entry => entry.work_date === date);
+        if (!verified.ok || !actual || actual.is_day_off || actual.start_time?.slice(0, 5) !== start
+          || actual.end_time?.slice(0, 5) !== end || actual.city !== city) {
+          error.textContent = 'Не удалось подтвердить сохранение смены. Проверьте график перед записью.';
+          return;
+        }
+        // Не сбрасываем форму: клиент и svcRows остаются, обновляются только свободные окна.
+        await loadBookingSlots();
+      } finally {
+        button.disabled = false;
+      }
+    });
+    bkSlotsBox()?.replaceChildren(panel);
+    linkToSchedule();
+  }
+
   function updateBookingAvailability() {
     const hasTimes = [...(els.bTime?.options || [])].some(option => option.value);
     const submit = document.getElementById('addBookingSubmit');
@@ -3924,7 +4031,7 @@ import {
     if (reqId !== _slotsReq) return;
     if (!ok) { bkSlotsMessage('Не удалось получить свободные окна. Повторите выбор даты.'); return; }
     if (data?.meta?.schedule === 'day_off_or_missing') {
-      bkSlotsMessage('У мастера нет рабочей смены на выбранную дату и город. Задайте смену в разделе «График», затем повторите выбор даты.');
+      await showBookingScheduleSetup({ masterId, date, reqId });
       return;
     }
     const times = bookingSlotTimes(data?.items || [], data?.meta?.timezone || 'Europe/Moscow');

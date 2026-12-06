@@ -59,6 +59,104 @@ describe.skipIf(!enabled)('Города графика: PostgreSQL + HTTP', () =
     const db = await import('../db'); await db.pool.end();
   });
 
+  it('CAS: две одновременные смены одного города с expected=null не теряют первую', async () => {
+    const gate = await pool.connect();
+    const pending: ReturnType<typeof call>[] = [];
+    async function waitForBlocked(n: number) {
+      let waiting = 0;
+      for (let attempt = 0; attempt < 200; attempt++) {
+        const result = await pool.query(`SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event = 'advisory'`);
+        waiting = result.rows[0].n;
+        if (waiting === n) return;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      expect(waiting).toBe(n);
+    }
+    try {
+      await pool.query(`CREATE FUNCTION salons.cas_write_gate() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_advisory_xact_lock(76330); RETURN NEW; END $$;
+        CREATE TRIGGER cas_write_gate BEFORE INSERT OR UPDATE ON salons.master_schedules
+          FOR EACH ROW EXECUTE FUNCTION salons.cas_write_gate()`);
+      await gate.query('BEGIN'); await gate.query('SELECT pg_advisory_xact_lock(76330)');
+      pending.push(call(`/${master}`, { items: [{ ...shift('Москва'), expected: null }] }));
+      await waitForBlocked(1);
+      pending.push(call(`/${master}`, { items: [{ ...shift('Москва'), start_time: '11:00', expected: null }] }));
+      await waitForBlocked(2);
+      await gate.query('ROLLBACK');
+      const results = await Promise.all(pending);
+      expect(results.map(r => r.status)).toEqual([200, 409]);
+      expect(results[1].body.code).toBe('SCHEDULE_CHANGED');
+      expect((await call(`/${master}?from=${date}&to=${date}`)).body.items).toMatchObject([
+        { city: 'Москва', start_time: '10:00:00', end_time: '18:00:00', is_day_off: false },
+      ]);
+    } finally {
+      await gate.query('ROLLBACK'); gate.release(); await Promise.all(pending);
+      await pool.query('DROP TRIGGER IF EXISTS cas_write_gate ON salons.master_schedules; DROP FUNCTION IF EXISTS salons.cas_write_gate()');
+    }
+  });
+
+  it('CAS: устаревший снимок выходного даёт 409, неизвестный город остаётся null', async () => {
+    const expected = { is_day_off: true, start_time: null, end_time: null, city: null };
+    await call(`/${master}`, { items: [{ work_date: date, is_day_off: true }] });
+    expect((await call(`/${master}?from=${date}&to=${date}`)).body.items[0]).toMatchObject(expected);
+    // Другой администратор уже заменил выходной; старый снимок нельзя применить повторно.
+    expect((await call(`/${master}`, { items: [{ ...shift(null), expected }] })).status).toBe(200);
+    expect(await call(`/${master}`, { items: [{ ...shift(null), start_time: '11:00', expected }] })).toMatchObject({
+      status: 409, body: { code: 'SCHEDULE_CHANGED' },
+    });
+    expect((await call(`/${master}?from=${date}&to=${date}`)).body.items[0]).toMatchObject({ city: null, start_time: '10:00:00' });
+  });
+
+  it('CAS: сравнивает каждое поле снимка, нормализует HH:mm и сохраняет legacy-контракт', async () => {
+    await call(`/${master}`, { items: [shift(null)] });
+    const expected = { is_day_off: false, start_time: '10:00', end_time: '18:00', city: null };
+    for (const change of [{ is_day_off: true }, { start_time: '10:01' }, { end_time: '18:01' }, { city: 'Москва' }]) {
+      expect(await call(`/${master}`, { items: [{ ...shift(null), expected: { ...expected, ...change } }] })).toMatchObject({
+        status: 409, body: { code: 'SCHEDULE_CHANGED' },
+      });
+    }
+    expect((await call(`/${master}`, { items: [{ ...shift(null), start_time: '11:00', expected }] })).status).toBe(200);
+    // Без expected старый клиент всё ещё может явно изменить часы.
+    expect((await call(`/${master}`, { items: [shift(null)] })).status).toBe(200);
+    expect((await call(`/${master}`, { items: [{ ...shift(null), expected: null }] })).status).toBe(409);
+    expect((await call(`/${assistant}`, { items: [{ ...shift(null), expected }] })).status).toBe(409);
+  });
+
+  it('CAS: строго валидирует полный снимок без молчаливых defaults', async () => {
+    const snapshot = { is_day_off: true, start_time: null, end_time: null, city: null };
+    const invalid: unknown[] = [{}, [], false, 'absent', { ...snapshot, city: 'Самара' },
+      { ...snapshot, start_time: '25:00' }, { ...snapshot, end_time: '18:61:00' },
+      { ...snapshot, extra: true }];
+    for (const key of Object.keys(snapshot)) {
+      const partial: Record<string, unknown> = { ...snapshot }; delete partial[key]; invalid.push(partial);
+    }
+    for (const expected of invalid) {
+      expect((await call(`/${master}`, { items: [{ ...shift('Москва'), expected }] })).status).toBe(400);
+    }
+    expect((await pool.query('SELECT count(*)::int AS n FROM salons.master_schedules')).rows[0].n).toBe(0);
+  });
+
+  it('CAS: проверяет все даты до любого write, а не только откатывает первую', async () => {
+    // Sequence не откатывается: ловит даже INSERT, который транзакция потом отменила.
+    await pool.query(`CREATE SEQUENCE salons.cas_write_count;
+      CREATE FUNCTION salons.cas_count_write() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM nextval('salons.cas_write_count'); RETURN NEW; END $$;
+      CREATE TRIGGER cas_count_write BEFORE INSERT OR UPDATE ON salons.master_schedules
+        FOR EACH ROW EXECUTE FUNCTION salons.cas_count_write()`);
+    try {
+      const expected = { is_day_off: true, start_time: null, end_time: null, city: null };
+      expect(await call(`/${master}`, { items: [
+        { ...shift('Москва'), expected: null },
+        { ...shift('Москва', '2026-12-11'), expected },
+      ] })).toMatchObject({ status: 409, body: { code: 'SCHEDULE_CHANGED' } });
+      expect((await pool.query('SELECT is_called FROM salons.cas_write_count')).rows[0].is_called).toBe(false);
+      expect((await pool.query('SELECT count(*)::int AS n FROM salons.master_schedules')).rows[0].n).toBe(0);
+    } finally {
+      await pool.query('DROP TRIGGER cas_count_write ON salons.master_schedules; DROP FUNCTION salons.cas_count_write(); DROP SEQUENCE salons.cas_write_count');
+    }
+  });
+
   it('сохраняет город в смене и возвращает его для раскраски табеля', async () => {
     expect((await call(`/${master}`, { items: [shift('Москва')] })).status).toBe(200);
     const result = await call(`/${master}?from=${date}&to=${date}`);

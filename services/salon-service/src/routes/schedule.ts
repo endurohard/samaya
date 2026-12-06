@@ -196,7 +196,19 @@ router.get('/:masterId', async (req, res, next) => {
   } catch (e) { return next(e); }
 });
 
+// Снимок намеренно полный: null означает неизвестный город/часы, а не значения по умолчанию.
+const snapshotTime = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/)
+  .transform(value => value.length === 5 ? `${value}:00` : value);
+const expectedScheduleSchema = z.object({
+  is_day_off: z.boolean(),
+  start_time: snapshotTime.nullable(),
+  end_time: snapshotTime.nullable(),
+  city: z.enum(['Москва', 'Каспийск']).nullable(),
+}).strict();
+
 const itemSchema = z.object({
+  // Отсутствие ключа сохраняет контракт старых клиентов; null требует отсутствия строки.
+  expected: expectedScheduleSchema.nullable().optional(),
   city: z.enum(['Москва', 'Каспийск']).nullish(),
   work_date: isoDate(),
   is_day_off: z.boolean().optional().default(false),
@@ -227,6 +239,25 @@ router.put('/:masterId', requireRole(['owner', 'admin']), async (req, res, next)
       [req.auth!.company_id, req.params.masterId],
     );
     if (!m.rows[0]) throw new HttpError(404, 'master not found');
+
+    // GET перед PUT не защищает от гонки. Проверяем ВСЮ пачку под теми же
+    // блокировками, что и запись, до первого INSERT/UPDATE (включая другие даты).
+    for (const it of items) {
+      if (it.expected === undefined) continue;
+      const { rows } = await client.query(
+        `SELECT is_day_off, start_time::text AS start_time, end_time::text AS end_time, city
+           FROM salons.master_schedules
+          WHERE company_id = $1 AND master_id = $2 AND work_date = $3::date`,
+        [req.auth!.company_id, req.params.masterId, it.work_date],
+      );
+      const actual = rows[0] ?? null;
+      const expected = it.expected;
+      if (expected === null ? actual !== null : actual === null
+        || actual.is_day_off !== expected.is_day_off || actual.start_time !== expected.start_time
+        || actual.end_time !== expected.end_time || actual.city !== expected.city) {
+        throw new HttpError(409, 'График изменился. Повторите выбор даты и проверьте смену перед сохранением.', 'SCHEDULE_CHANGED');
+      }
+    }
 
     for (const it of items) {
       const current = await client.query(
