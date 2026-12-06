@@ -3713,7 +3713,7 @@ import {
           ${row.price !== base ? '<span class="bk-price-badge">изм</span>' : ''}
           <input class="bk-svc-price" data-idx="${idx}" type="number" min="0" step="1" value="${row.price}" aria-label="Цена" />
         </div>
-        <div class="bk-svc-cell" data-mobile-label="Скидка, %"><input class="bk-svc-disc-pct" data-idx="${idx}" type="number" min="0" max="100" step="0.1" value="${row.discountPct}" aria-label="Скидка %" /></div>
+        <div class="bk-svc-cell" data-mobile-label="Скидка, %"><input class="bk-svc-disc-pct" data-idx="${idx}" type="number" min="0" max="100" step="any" value="${row.discountPct}" aria-label="Скидка %" /></div>
         <div class="bk-svc-cell" data-mobile-label="Скидка, ₽"><input class="bk-svc-disc-sum" data-idx="${idx}" type="number" min="0" step="1" value="${Math.round((Number(row.price) || 0) - rowTotal(row))}" aria-label="Скидка сумма" /></div>
         <div class="bk-svc-cell"><output class="bk-svc-total-cell">${formatPrice(rowTotal(row))}</output></div>
         <div class="bk-svc-cell">
