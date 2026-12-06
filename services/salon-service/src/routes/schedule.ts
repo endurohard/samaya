@@ -10,6 +10,7 @@ router.use(authenticate);
 const querySchema = z.object({
   from: isoDate(),
   to: isoDate(),
+  city: z.enum(['Москва', 'Каспийск']).optional(),
 });
 
 // ===== Ассистенты: кто к какому врачу прикреплён в конкретный день =====
@@ -19,11 +20,12 @@ router.get('/assistants/all', async (req, res, next) => {
   try {
     const q = querySchema.parse(req.query);
     const { rows } = await pool.query(
-      `SELECT work_date::text AS work_date, assistant_id, master_id
+      `SELECT work_date::text AS work_date, assistant_id, master_id, city
          FROM salons.assistant_assignments
         WHERE company_id = $1 AND work_date >= $2::date AND work_date <= $3::date
+          AND ($4::text IS NULL OR city = $4::text)
         ORDER BY work_date`,
-      [req.auth!.company_id, q.from, q.to],
+      [req.auth!.company_id, q.from, q.to, q.city ?? null],
     );
     return res.json({ items: rows });
   } catch (e) { return next(e); }
@@ -38,6 +40,7 @@ router.get('/assistants/all', async (req, res, next) => {
 const assignSchema = z.object({
   items: z.array(z.object({
     work_date: isoDate(),
+    city: z.enum(['Москва', 'Каспийск']).nullish(),
     assistant_id: z.string().uuid().nullable().optional(),
     master_id: z.string().uuid().nullable().optional(),
   }).refine((d) => d.assistant_id || d.master_id, {
@@ -51,12 +54,17 @@ router.put('/assistants/all', requireRole(['owner', 'admin']), async (req, res, 
     const { items } = assignSchema.parse(req.body);
     const companyId = req.auth!.company_id;
     await client.query('BEGIN');
+    // Общий lock компании берём ДО любых строк: связанные legacy-смены могут
+    // иметь NULL в прикреплении, а блокировка только своего сотрудника не защищает соседа.
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 76328))', [req.auth!.company_id]);
 
     // Оба сотрудника должны принадлежать компании: id приходят с клиента, и
     // без проверки чужого мастера можно было бы прикрепить к своему графику.
     const ids = [...new Set(items.flatMap((it) => [it.assistant_id, it.master_id].filter(Boolean)))];
+    // Пустой день ещё не имеет строки расписания: блокируем сотрудников,
+    // иначе два города прошли бы проверку одновременно. Общий порядок исключает дедлоки.
     const own = await client.query(
-      `SELECT id FROM salons.masters WHERE company_id = $1 AND id = ANY($2::uuid[])`,
+      `SELECT id FROM salons.masters WHERE company_id = $1 AND id = ANY($2::uuid[]) ORDER BY id FOR UPDATE`,
       [companyId, ids],
     );
     if (own.rows.length !== ids.length) throw new HttpError(404, 'master not found');
@@ -65,8 +73,9 @@ router.put('/assistants/all', requireRole(['owner', 'admin']), async (req, res, 
       if (!it.master_id) {
         await client.query(
           `DELETE FROM salons.assistant_assignments
-            WHERE company_id = $1 AND assistant_id = $2 AND work_date = $3::date`,
-          [companyId, it.assistant_id, it.work_date],
+            WHERE company_id = $1 AND assistant_id = $2 AND work_date = $3::date
+              AND ($4::text IS NULL OR city = $4::text)`,
+          [companyId, it.assistant_id, it.work_date, it.city ?? null],
         );
         continue;
       }
@@ -75,17 +84,29 @@ router.put('/assistants/all', requireRole(['owner', 'admin']), async (req, res, 
       if (!it.assistant_id) {
         await client.query(
           `DELETE FROM salons.assistant_assignments
-            WHERE company_id = $1 AND master_id = $2 AND work_date = $3::date`,
-          [companyId, it.master_id, it.work_date],
+            WHERE company_id = $1 AND master_id = $2 AND work_date = $3::date
+              AND ($4::text IS NULL OR city = $4::text)`,
+          [companyId, it.master_id, it.work_date, it.city ?? null],
         );
         continue;
       }
       if (it.master_id === it.assistant_id) throw new HttpError(400, 'assistant cannot assist self');
+      const schedules = await client.query(
+        `SELECT master_id, city FROM salons.master_schedules
+          WHERE company_id = $1 AND work_date = $2::date AND master_id = ANY($3::uuid[])`,
+        [companyId, it.work_date, [it.master_id, it.assistant_id]],
+      );
+      const doctorCity = schedules.rows.find(row => row.master_id === it.master_id)?.city;
+      const assistantCity = schedules.rows.find(row => row.master_id === it.assistant_id)?.city;
+      const city = it.city ?? doctorCity ?? assistantCity ?? null;
+      if ((doctorCity && city !== doctorCity) || (assistantCity && city !== assistantCity)) {
+        throw new HttpError(409, 'Врач и ассистент должны работать в одном городе', 'SCHEDULE_CITY_CONFLICT');
+      }
       await client.query(
-        `INSERT INTO salons.assistant_assignments (company_id, assistant_id, master_id, work_date)
-         VALUES ($1, $2, $3, $4::date)
-         ON CONFLICT (assistant_id, work_date) DO UPDATE SET master_id = EXCLUDED.master_id`,
-        [companyId, it.assistant_id, it.master_id, it.work_date],
+        `INSERT INTO salons.assistant_assignments (company_id, assistant_id, master_id, work_date, city)
+         VALUES ($1, $2, $3, $4::date, $5::text)
+         ON CONFLICT (assistant_id, work_date) DO UPDATE SET master_id = EXCLUDED.master_id, city = EXCLUDED.city`,
+        [companyId, it.assistant_id, it.master_id, it.work_date, city],
       );
 
       // Прикрепление к врачу и есть выход ассистента на работу: держать смену
@@ -99,11 +120,11 @@ router.put('/assistants/all', requireRole(['owner', 'admin']), async (req, res, 
       // или длиннее. А вот выходной перебиваем — прикрепили, значит работает.
       await client.query(
         `INSERT INTO salons.master_schedules AS ms
-           (company_id, master_id, work_date, start_time, end_time, is_day_off)
+           (company_id, master_id, work_date, start_time, end_time, is_day_off, city)
          SELECT $1, $2, $4::date,
                 COALESCE(doc.start_time, tmpl.start_time, TIME '10:00'),
                 COALESCE(doc.end_time,   tmpl.end_time,   TIME '20:00'),
-                FALSE
+                FALSE, $5::text
            FROM (SELECT 1) AS one
            LEFT JOIN salons.master_schedules doc
              ON doc.master_id = $3 AND doc.work_date = $4::date AND doc.is_day_off = FALSE
@@ -116,11 +137,12 @@ router.put('/assistants/all', requireRole(['owner', 'admin']), async (req, res, 
            ) tmpl ON TRUE
          ON CONFLICT (master_id, work_date) DO UPDATE SET
            is_day_off = FALSE,
+           city = COALESCE(EXCLUDED.city, ms.city),
            start_time = COALESCE(
              CASE WHEN ms.is_day_off THEN NULL ELSE ms.start_time END, EXCLUDED.start_time),
            end_time = COALESCE(
              CASE WHEN ms.is_day_off THEN NULL ELSE ms.end_time END, EXCLUDED.end_time)`,
-        [companyId, it.assistant_id, it.master_id, it.work_date],
+        [companyId, it.assistant_id, it.master_id, it.work_date, city],
       );
     }
 
@@ -134,23 +156,48 @@ router.put('/assistants/all', requireRole(['owner', 'admin']), async (req, res, 
   }
 });
 
+// До /:masterId: иначе слово services разобралось бы как UUID мастера.
+router.get('/services', async (req, res, next) => {
+  try {
+    const q = z.object({ work_date: isoDate(), city: z.enum(['Москва', 'Каспийск']).optional() }).parse(req.query);
+    const { rows } = await pool.query(
+      `SELECT s.id, s.name, s.price, s.duration_minutes, s.color
+         FROM salons.services s
+        WHERE s.company_id = $1 AND s.is_active = TRUE
+          AND EXISTS (
+            SELECT 1 FROM salons.master_services ms
+            JOIN salons.masters m ON m.id = ms.master_id
+            JOIN salons.master_schedules d ON d.master_id = m.id AND d.company_id = m.company_id
+            WHERE ms.service_id = s.id AND m.company_id = $1 AND m.is_active = TRUE
+              AND d.work_date = $2::date AND d.is_day_off = FALSE
+              AND ($3::text IS NULL OR d.city = $3::text)
+          )
+        ORDER BY s.name, s.id`,
+      [req.auth!.company_id, q.work_date, q.city ?? null],
+    );
+    return res.json({ items: rows });
+  } catch (e) { return next(e); }
+});
+
 router.get('/:masterId', async (req, res, next) => {
   try {
     const q = querySchema.parse(req.query);
     const { rows } = await pool.query(
       `SELECT id, master_id, work_date::text AS work_date,
-              start_time::text AS start_time, end_time::text AS end_time, is_day_off
+              start_time::text AS start_time, end_time::text AS end_time, is_day_off, city
        FROM salons.master_schedules
        WHERE company_id = $1 AND master_id = $2
          AND work_date >= $3::date AND work_date <= $4::date
+         AND ($5::text IS NULL OR city = $5::text)
        ORDER BY work_date`,
-      [req.auth!.company_id, req.params.masterId, q.from, q.to],
+      [req.auth!.company_id, req.params.masterId, q.from, q.to, q.city ?? null],
     );
     return res.json({ items: rows });
   } catch (e) { return next(e); }
 });
 
 const itemSchema = z.object({
+  city: z.enum(['Москва', 'Каспийск']).nullish(),
   work_date: isoDate(),
   is_day_off: z.boolean().optional().default(false),
   start_time: z.string().regex(/^\d{2}:\d{2}(:\d{2})?$/).optional(),
@@ -169,19 +216,48 @@ router.put('/:masterId', requireRole(['owner', 'admin']), async (req, res, next)
   try {
     const { items } = bulkSchema.parse(req.body);
     await client.query('BEGIN');
+    // Общий lock компании берём ДО любых строк: связанные legacy-смены могут
+    // иметь NULL в прикреплении, а блокировка только своего сотрудника не защищает соседа.
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 76328))', [req.auth!.company_id]);
 
+    // Та же блокировка, что у прикреплений: защищает и создание пустого дня,
+    // и гонку прямой правки смены с автосменой ассистента.
     const m = await client.query(
-      `SELECT id FROM salons.masters WHERE company_id = $1 AND id = $2`,
+      `SELECT id FROM salons.masters WHERE company_id = $1 AND id = $2 FOR UPDATE`,
       [req.auth!.company_id, req.params.masterId],
     );
     if (!m.rows[0]) throw new HttpError(404, 'master not found');
 
     for (const it of items) {
+      const current = await client.query(
+        `SELECT city FROM salons.master_schedules WHERE company_id = $1 AND master_id = $2 AND work_date = $3::date`,
+        [req.auth!.company_id, req.params.masterId, it.work_date],
+      );
+      if (it.city !== undefined) {
+        const attached = await client.query(
+          `SELECT 1 FROM salons.assistant_assignments a
+             LEFT JOIN salons.master_schedules linked
+               ON linked.company_id = a.company_id AND linked.work_date = a.work_date
+              AND linked.master_id = CASE WHEN a.master_id = $3 THEN a.assistant_id ELSE a.master_id END
+            WHERE a.company_id = $1 AND a.work_date = $2::date
+              AND (a.master_id = $3 OR a.assistant_id = $3)
+              AND ((a.city IS NOT NULL AND a.city IS DISTINCT FROM $4::text)
+                OR (linked.city IS NOT NULL AND linked.city IS DISTINCT FROM $4::text)) LIMIT 1`,
+          [req.auth!.company_id, it.work_date, req.params.masterId, it.city],
+        );
+        if (attached.rows.length) {
+          throw new HttpError(409, 'Сначала снимите прикрепление ассистента на этот день, затем измените город', 'SCHEDULE_CITY_CONFLICT');
+        }
+      }
+      if (it.city && current.rows[0]?.city && it.city !== current.rows[0].city) {
+        throw new HttpError(409, 'На этот день уже назначен другой город — сначала очистите город смены', 'SCHEDULE_CITY_CONFLICT');
+      }
       await client.query(
         `INSERT INTO salons.master_schedules
-           (company_id, master_id, work_date, start_time, end_time, is_day_off)
-         VALUES ($1, $2, $3::date, $4::time, $5::time, $6)
+           (company_id, master_id, work_date, start_time, end_time, is_day_off, city)
+         VALUES ($1, $2, $3::date, $4::time, $5::time, $6, $7::text)
          ON CONFLICT (master_id, work_date) DO UPDATE SET
+           city = CASE WHEN $8::boolean THEN EXCLUDED.city ELSE salons.master_schedules.city END,
            start_time = EXCLUDED.start_time,
            end_time   = EXCLUDED.end_time,
            is_day_off = EXCLUDED.is_day_off`,
@@ -192,6 +268,8 @@ router.put('/:masterId', requireRole(['owner', 'admin']), async (req, res, next)
           it.is_day_off ? null : it.start_time,
           it.is_day_off ? null : it.end_time,
           it.is_day_off,
+          it.city ?? null,
+          it.city !== undefined,
         ],
       );
     }

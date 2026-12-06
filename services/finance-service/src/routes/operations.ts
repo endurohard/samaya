@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import { isoDate } from '../validators';
 import { pool } from '../db';
@@ -62,7 +63,9 @@ router.get('/', async (req, res, next) => {
               o.counterparty_id, cp.name AS counterparty_name,
               o.amount::float8 AS amount,
               o.op_date, o.note, o.transfer_group_id,
-              o.created_by_user_id, o.created_at
+              o.created_by_user_id, o.created_at, o.source_type, o.source_id,
+              (o.kind = 'expense' AND o.source_type IS NULL AND o.source_id IS NULL
+                AND o.transfer_group_id IS NULL) AS editable
        FROM finance.operations o
        LEFT JOIN finance.accounts a ON a.id = o.account_id
        LEFT JOIN finance.cashflow_categories c ON c.id = o.category_id
@@ -124,7 +127,9 @@ const incomeWithSourceSchema = incomeSchema.extend({
 });
 
 // ===== POST /expense =====
+const expenseAmount = z.number().finite().positive().max(999999999999.99).multipleOf(0.01);
 const expenseSchema = incomeSchema.extend({
+  amount: expenseAmount,
   // Идемпотентный ключ внешнего источника (напр. { source_type:'salary_payout', source_id:<uuid> }).
   source_type: z.string().max(50).optional(),
   source_id: z.string().uuid().optional(),
@@ -135,6 +140,7 @@ router.post('/expense', requireRole(['owner', 'admin']), async (req, res, next) 
   try {
     const input = expenseSchema.parse(req.body);
     await client.query('BEGIN');
+    await validateExpenseReferences(client, req.auth!.company_id, input.account_id, input);
     const { id } = await insertOpAndUpdateBalance(client, {
       companyId: req.auth!.company_id,
       accountId: input.account_id,
@@ -175,6 +181,12 @@ router.post('/transfer', requireRole(['owner', 'admin']), async (req, res, next)
   try {
     const input = transferSchema.parse(req.body);
     await client.query('BEGIN');
+    // Как и PATCH расхода, берём оба счёта по id ДО INSERT: внешний ключ
+    // проводки тоже блокирует счёт и иначе создаёт цикл A→B / B→A.
+    const accounts = await client.query(
+      `SELECT id FROM finance.accounts WHERE company_id=$1 AND id=ANY($2::uuid[]) ORDER BY id FOR UPDATE`,
+      [req.auth!.company_id, [input.from_account_id, input.to_account_id]]);
+    if (accounts.rows.length !== 2) throw new HttpError(404, 'Счёт компании не найден', 'ACCOUNT_NOT_FOUND');
     const groupRes = await client.query(`SELECT uuid_generate_v4() AS id`);
     const transferGroupId: string = groupRes.rows[0].id;
 
@@ -263,6 +275,116 @@ router.post('/adjust', requireRole(['owner', 'admin']), async (req, res, next) =
   }
 });
 
+async function validateExpenseReferences(client: PoolClient, companyId: string, accountId: string,
+  input: { category_id?: string | null; counterparty_id?: string | null }) {
+  const account = await client.query(
+    `SELECT id FROM finance.accounts WHERE id=$1 AND company_id=$2 AND is_active=TRUE`, [accountId, companyId]);
+  if (!account.rows[0]) throw new HttpError(404, 'Выберите действующий счёт компании', 'ACCOUNT_NOT_FOUND');
+  if (input.category_id) {
+    const category = await client.query(
+      `SELECT id FROM finance.cashflow_categories WHERE id=$1 AND company_id=$2 AND kind='expense' AND is_active=TRUE`,
+      [input.category_id, companyId]);
+    if (!category.rows[0]) throw new HttpError(400, 'Выберите статью расхода компании', 'CATEGORY_NOT_FOUND');
+  }
+  if (input.counterparty_id) {
+    const counterparty = await client.query(
+      `SELECT id FROM finance.counterparties WHERE id=$1 AND company_id=$2 AND is_active=TRUE`,
+      [input.counterparty_id, companyId]);
+    if (!counterparty.rows[0]) throw new HttpError(400, 'Выберите контрагента компании', 'COUNTERPARTY_NOT_FOUND');
+  }
+}
+
+// ===== Редактирование ручного расхода =====
+const expensePatchSchema = incomeSchema.partial().extend({
+  amount: expenseAmount.optional(),
+  category_id: z.string().uuid().nullish(),
+  counterparty_id: z.string().uuid().nullish(),
+  note: z.string().max(500).nullish(),
+}).strict().refine((input) => Object.keys(input).length > 0, { message: 'Укажите изменения расхода' });
+
+router.patch('/:id', requireRole(['owner', 'admin']), async (req, res, next) => {
+  const client = await pool.connect();
+  try {
+    const id = z.string().uuid().parse(req.params.id);
+    const input = expensePatchSchema.parse(req.body);
+    const companyId = req.auth!.company_id;
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      `SELECT * FROM finance.operations WHERE id=$1 AND company_id=$2 FOR UPDATE`, [id, companyId]);
+    const op = rows[0];
+    if (!op) throw new HttpError(404, 'Расход не найден', 'OPERATION_NOT_FOUND');
+    if (op.is_deleted) throw new HttpError(410, 'Расход уже удалён', 'OPERATION_DELETED');
+    if (op.kind !== 'expense' || op.source_type !== null || op.source_id !== null || op.transfer_group_id !== null) {
+      throw new HttpError(409, 'Изменять можно только ручной расход. Для продажи используйте отмену с возвратом', 'OPERATION_NOT_EDITABLE');
+    }
+    const accountId = input.account_id ?? op.account_id;
+    await validateExpenseReferences(client, companyId, accountId, input);
+    await client.query(`SELECT set_config('finance.actor_user_id', $1, TRUE)`, [req.auth!.sub]);
+    // NUMERIC считает в копейках без накопления ошибок двоичной арифметики JS.
+    // Порядок блокировок счетов одинаков для конкурентных переносов расхода.
+    await client.query(`SELECT id FROM finance.accounts WHERE company_id=$1 AND id=ANY($2::uuid[]) ORDER BY id FOR UPDATE`,
+      [companyId, [op.account_id, accountId]]);
+    const amount = input.amount ?? op.amount;
+    await client.query(
+      `UPDATE finance.accounts SET current_balance=current_balance
+         - CASE WHEN id=$2 THEN $4::numeric ELSE 0 END
+         - CASE WHEN id=$3 THEN $5::numeric ELSE 0 END
+       WHERE company_id=$1 AND id=ANY($6::uuid[])`,
+      [companyId, op.account_id, accountId, op.balance_delta ?? -Number(op.amount), amount, [op.account_id, accountId]]);
+    await client.query(
+      `UPDATE finance.operations SET account_id=$3, amount=$4::numeric, balance_delta=-$4::numeric,
+        op_date=$5, category_id=$6, counterparty_id=$7, note=$8 WHERE id=$1 AND company_id=$2`,
+      [id, companyId, accountId, amount, input.op_date ?? op.op_date,
+       input.category_id === undefined ? op.category_id : input.category_id,
+       input.counterparty_id === undefined ? op.counterparty_id : input.counterparty_id,
+       input.note === undefined ? op.note : input.note]);
+    await client.query('COMMIT');
+    return res.json({ id });
+  } catch (e) {
+    await client.query('ROLLBACK');
+    return next(e);
+  } finally { client.release(); }
+});
+
+const historySchema = z.object({
+  from: isoDate().optional(),
+  to: isoDate().optional(),
+  kind: z.enum(['income', 'expense', 'transfer_out', 'transfer_in', 'adjust']).optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(200),
+  offset: z.coerce.number().int().min(0).default(0),
+}).refine((q) => !q.from || !q.to || q.from <= q.to, { message: 'Начало периода позже окончания' });
+
+// История — отдельный отчёт: её суммы не участвуют повторно в финансовых итогах.
+router.get('/history', async (req, res, next) => {
+  try {
+    const q = historySchema.parse(req.query);
+    const { rows } = await pool.query(
+      `SELECT id, operation_id, action, actor_user_id, changed_at, before, after
+       FROM finance.operation_audit WHERE company_id=$1
+         AND ($4::text IS NULL OR after->>'kind'=$4::text)
+         AND ((($2::date IS NULL OR (before->>'op_date')::date >= $2::date)
+                AND ($3::date IS NULL OR (before->>'op_date')::date <= $3::date))
+           OR (($2::date IS NULL OR (after->>'op_date')::date >= $2::date)
+                AND ($3::date IS NULL OR (after->>'op_date')::date <= $3::date)))
+       ORDER BY id DESC LIMIT $5 OFFSET $6`,
+      [req.auth!.company_id, q.from ?? null, q.to ?? null, q.kind ?? null, q.limit + 1, q.offset]);
+    return res.json({ items: rows.slice(0, q.limit), has_more: rows.length > q.limit });
+  } catch (e) { return next(e); }
+});
+
+router.get('/:id/history', async (req, res, next) => {
+  try {
+    const id = z.string().uuid().parse(req.params.id);
+    const exists = await pool.query(`SELECT id FROM finance.operations WHERE id=$1 AND company_id=$2`,
+      [id, req.auth!.company_id]);
+    if (!exists.rows[0]) throw new HttpError(404, 'Операция не найдена', 'OPERATION_NOT_FOUND');
+    const { rows } = await pool.query(`SELECT id, operation_id, action, actor_user_id, changed_at, before, after
+      FROM finance.operation_audit WHERE company_id=$1 AND operation_id=$2 ORDER BY id`,
+      [req.auth!.company_id, id]);
+    return res.json({ items: rows });
+  } catch (e) { return next(e); }
+});
+
 // ===== DELETE /:id =====
 router.delete('/:id', requireRole(['owner', 'admin']), async (req, res, next) => {
   const client = await pool.connect();
@@ -272,7 +394,7 @@ router.delete('/:id', requireRole(['owner', 'admin']), async (req, res, next) =>
     // чтобы два конкурентных DELETE не сделали двойной реверс баланса.
     const { rows: ops } = await client.query(
       `SELECT id, account_id, kind, amount::float8 AS amount,
-              balance_delta::float8 AS balance_delta, transfer_group_id, is_deleted
+              balance_delta::float8 AS balance_delta, transfer_group_id, is_deleted, source_type, source_id
        FROM finance.operations
        WHERE company_id = $1 AND id = $2
        FOR UPDATE`,
@@ -282,11 +404,14 @@ router.delete('/:id', requireRole(['owner', 'admin']), async (req, res, next) =>
     if (ops[0].is_deleted) throw new HttpError(410, 'already deleted');
 
     const target = ops[0];
+    if (target.source_type !== null || target.source_id !== null) {
+      throw new HttpError(409, 'Интеграционную проводку нельзя удалить вручную. Используйте отмену исходной операции', 'OPERATION_NOT_EDITABLE');
+    }
     let toDelete: typeof ops = [target];
     if (target.transfer_group_id) {
       const { rows: pair } = await client.query(
         `SELECT id, account_id, kind, amount::float8 AS amount,
-                balance_delta::float8 AS balance_delta, transfer_group_id, is_deleted
+                balance_delta::float8 AS balance_delta, transfer_group_id, is_deleted, source_type, source_id
          FROM finance.operations
          WHERE company_id = $1 AND transfer_group_id = $2 AND is_deleted = FALSE
          FOR UPDATE`,
@@ -294,6 +419,7 @@ router.delete('/:id', requireRole(['owner', 'admin']), async (req, res, next) =>
       );
       toDelete = pair;
     }
+    await client.query(`SELECT set_config('finance.actor_user_id', $1, TRUE)`, [req.auth!.sub]);
     for (const op of toDelete) {
       // Reverse balance. Предпочитаем знаковую balance_delta (корректно для adjust);
       // для legacy-строк без неё — старая ветка по kind.
