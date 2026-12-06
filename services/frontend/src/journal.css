@@ -42,7 +42,10 @@
   .view-journal .journal-toolbar > .journal-period, .view-journal .cal-toggle, .view-journal #addSaleBtn, .view-journal #exportBookingsCsv, .view-journal #addBookingToggle, .view-journal .journal-toolbar-spacer { display:none; }
   .view-journal .journal-datenav { width:auto; flex:1; }
   .view-journal .journal-datenav-current { font-size:13px; }
-  .view-journal #jrnMasterFilter { max-width:45%; }
+  .view-journal #jrnMasterFilter { max-width:45%; min-width:0; margin-left:auto; }
+  /* Даже после переноса кнопки на следующую строку список остаётся в экране. */
+  .view-journal #jrnMasterFilterPanel { left:auto; right:0; width:min(360px, calc(100vw - 32px)); min-width:0; max-width:none; max-height:min(480px, 55dvh); }
+  .view-journal #jrnMasterFilterLabel { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .journal-city-controls select { flex:1; min-width:0; font-size:12px; }
   .journal-date-strip { display:flex; overflow-x:auto; gap:6px; scrollbar-width:none; padding:2px 0 6px; }
   .journal-date-strip button { flex:0 0 60px; min-height:58px; border-radius:12px; border:1px solid var(--border); background:var(--bg-card, #fff); color:var(--text); font:inherit; font-size:12px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; }

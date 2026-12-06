@@ -6435,21 +6435,21 @@ import {
       const selectedInGroup = arr.filter((m) => !jrnSelectedMasters || jrnSelectedMasters.has(m.id)).length;
       const allChecked = selectedInGroup === arr.length;
       html += `
-        <div class="sch-mf-row sch-mf-group" data-group="${escapeHtml(role)}">
+        <label class="sch-mf-row sch-mf-group" data-group="${escapeHtml(role)}">
           <span class="sch-mf-name">${escapeHtml(role)}</span>
           <span class="sch-mf-count">${arr.length}</span>
           <input type="checkbox" data-jgrp-cb="${escapeHtml(role)}" ${allChecked ? 'checked' : ''} />
-        </div>
+        </label>
       `;
       arr.forEach((m) => {
         const initials = (m.display_name || '?').split(' ').map((p) => p[0]).filter(Boolean).slice(0, 2).join('').toUpperCase();
         html += `
-          <div class="sch-mf-row sch-mf-master" data-master-id="${m.id}">
-            <div class="sch-mf-avatar" style="background:${stringToColor(m.id)}">${escapeHtml(initials || '?')}</div>
+          <label class="sch-mf-row sch-mf-master" data-master-id="${m.id}">
+            <span class="sch-mf-avatar" style="background:${stringToColor(m.id)}">${escapeHtml(initials || '?')}</span>
             <span class="sch-mf-name">${escapeHtml(m.display_name || '—')}</span>
             <span></span>
             <input type="checkbox" data-jmaster-cb="${m.id}" ${!jrnSelectedMasters || jrnSelectedMasters.has(m.id) ? 'checked' : ''} />
-          </div>
+          </label>
         `;
       });
     });
