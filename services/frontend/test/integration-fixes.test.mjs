@@ -30,8 +30,8 @@ test('вкладки не показывают пополнение без вы�
  const topup={hidden:true};
  const els={addBookingBlock:{querySelectorAll:(selector)=>selector==='.booking-only'?[topup]:[]}};
  const document={getElementById:(id)=>id==='bFootTopup'?topup:null,querySelectorAll:()=>[]};
- const ctx={els,document,addBookingMode:'booking',_bookingSelectedClient:null,decodeJwt:()=>({role:'owner'}),store:{},closeClientSuggest(){},renderBlockColors(){},loadBookingSlots(){}};
- vm.runInNewContext(fn('setAddBookingMode',"\n  document.getElementById('addBookingTabs')")+'\nsetAddBookingMode("booking")',ctx);
+ const ctx={els,document,inactiveBookingControls:new WeakMap(),addBookingMode:'booking',_bookingSelectedClient:null,decodeJwt:()=>({role:'owner'}),store:{},closeClientSuggest(){},renderBlockColors(){},loadBookingSlots(){}};
+ vm.runInNewContext(fn('syncBookingTabControls','\n  // Палитра меток')+fn('setAddBookingMode',"\n  document.getElementById('addBookingTabs')")+'\nsetAddBookingMode("booking")',ctx);
  assert.equal(topup.hidden,true);
 });
 test('отказ автосохранения блокирует денежное действие', async()=>{

@@ -10,6 +10,7 @@ import QRCode from 'qrcode';
 import { bookingDuration, bookingSlotTimes, sortJournalBookings, bookingServiceRows } from './modules/booking-ui.js';
 import { toast } from './modules/toast.js';
 import { trapFocus } from './modules/focus-trap.js';
+import { enhanceDurationInputs } from './modules/duration-picker.js';
 import {
   stringToColor, decodeJwt, clientInitial, formatRuDate, formatDateShort,
   isWeekend, formatPhonePretty, formatFileSize, plural, capitalizeName,
@@ -21,6 +22,11 @@ import {
 
 (() => {
   'use strict';
+
+  enhanceDurationInputs();
+  document.addEventListener('reset', event => {
+    if (event.target.id === 'addServiceForm') setTimeout(() => enhanceDurationInputs(event.target), 0);
+  });
 
   const els = {
     // sidebar
@@ -831,6 +837,7 @@ import {
     document.getElementById('svcEditName').value = s.name;
     document.getElementById('svcEditPrice').value = s.price;
     document.getElementById('svcEditDuration').value = s.duration_minutes;
+    enhanceDurationInputs(document.getElementById('svcEditForm'));
     document.getElementById('svcEditColor').value = s.color || '#93494b';
     document.getElementById('svcEditCommType').value = comm?.commission_type || '';
     document.getElementById('svcEditCommAmount').value = comm?.amount || '';
@@ -1472,6 +1479,10 @@ import {
   els.addServiceForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(els.addServiceForm);
+    if (!fd.get('duration_minutes')) {
+      document.getElementById('svcDurationTrigger')?.click();
+      return;
+    }
     const body = {
       name: String(fd.get('name') || '').trim(),
       price: Number(fd.get('price')) || 0,
@@ -2136,7 +2147,7 @@ import {
         ${headAvatar}
         <div class="cal-master-info">
           <div class="cal-master-name">${escapeHtml(m.display_name || '—')}</div>
-          <div class="cal-master-hours">${escapeHtml(m._hours || '10:00 – 20:00')}</div>
+          <div class="cal-master-hours">${escapeHtml(m._hours || 'Смена — в графике')}</div>
         </div>
       `;
       grid.appendChild(head);
@@ -3184,6 +3195,21 @@ import {
 
   // ===== Режим модалки: запись клиента или «занять время» =====
   let addBookingMode = 'booking';
+  const inactiveBookingControls = new WeakMap();
+  function syncBookingTabControls() {
+    els.addBookingBlock?.querySelectorAll('.booking-only, .block-only').forEach(section => {
+      const inactive = section.classList.contains('booking-only') ? addBookingMode === 'block' : addBookingMode !== 'block';
+      section.querySelectorAll('input, select, textarea, button').forEach(control => {
+        if (inactive) {
+          if (!inactiveBookingControls.has(control)) inactiveBookingControls.set(control, control.disabled);
+          control.disabled = true;
+        } else if (inactiveBookingControls.has(control)) {
+          control.disabled = inactiveBookingControls.get(control);
+          inactiveBookingControls.delete(control);
+        }
+      });
+    });
+  }
 
   // Палитра меток занятого времени — как в DIKIDI: цветом кодируют причину.
   const BLOCK_COLORS = ['#9aa0a6', '#4c8bf5', '#34a853', '#fbbc04', '#ea4335', '#a142f4', '#00acc1', '#f57c00'];
@@ -3251,6 +3277,8 @@ import {
       .forEach((el) => { el.hidden = isBlock; });
     els.addBookingBlock?.querySelectorAll('.block-only')
       .forEach((el) => { el.hidden = !isBlock; });
+    // display:none не исключает rangeUnderflow/required из проверки формы.
+    syncBookingTabControls();
     // required на скрытом поле блокирует submit с непонятной ошибкой браузера.
     const phone = document.getElementById('bPhone');
     if (phone) phone.required = !isBlock;
@@ -3708,7 +3736,7 @@ import {
             </select>
           </div>
         </div>
-        <div class="bk-svc-cell" data-mobile-label="Длительность, мин"><input class="bk-svc-duration" data-idx="${idx}" type="number" min="5" step="5" value="${row.duration}" aria-label="Длительность, мин" /></div>
+        <div class="bk-svc-cell" data-mobile-label="Длительность, мин"><input class="bk-svc-duration" data-duration-picker data-idx="${idx}" type="number" min="5" max="1440" step="5" value="${row.duration}" aria-label="Длительность, мин" /></div>
         <div class="bk-svc-cell bk-price-wrap" data-mobile-label="Цена, ₽">
           ${row.price !== base ? '<span class="bk-price-badge">изм</span>' : ''}
           <input class="bk-svc-price" data-idx="${idx}" type="number" min="0" step="1" value="${row.price}" aria-label="Цена" />
@@ -3752,6 +3780,8 @@ import {
       grid.appendChild(foot.content);
     }
 
+    enhanceDurationInputs(grid);
+    syncBookingTabControls();
     const totalEl = document.getElementById('bTotal');
     if (totalEl) totalEl.textContent = formatPrice(bookingSubtotal());
     // Плашка «Итого к оплате / Оплачено / Долг» читает те же svcRows —
@@ -3824,7 +3854,27 @@ import {
   function bkSlotsBox() { return document.getElementById('bSlots'); }
   function bkSlotsMessage(html) {
     const box = bkSlotsBox();
-    if (box) box.innerHTML = `<span class="bk-slots-hint">${html}</span>`;
+    if (box) {
+      const hint = document.createElement('span');
+      hint.className = 'bk-slots-hint';
+      hint.textContent = html;
+      box.replaceChildren(hint);
+    }
+  }
+
+  function updateBookingAvailability() {
+    const hasTimes = [...(els.bTime?.options || [])].some(option => option.value);
+    const submit = document.getElementById('addBookingSubmit');
+    const hint = document.getElementById('bAvailabilityHint');
+    if (submit) {
+      submit.disabled = !hasTimes;
+      if (!hasTimes) submit.setAttribute('aria-describedby', 'bAvailabilityHint');
+      else submit.removeAttribute('aria-describedby');
+    }
+    if (hint) {
+      hint.hidden = hasTimes;
+      hint.textContent = 'Создание недоступно: выберите сотрудника, дату и услугу, проверьте смену и дождитесь свободных окон.';
+    }
   }
 
   async function loadBookingSlots() {
@@ -3844,6 +3894,7 @@ import {
         // Текущее время разрешено только при неизменённых дате, мастере и городе.
         els.bTime.add(option);
       }
+      updateBookingAvailability();
     };
     if (addBookingMode === 'block') {
       setOptions(Array.from({ length: 288 }, (_, index) => `${String(Math.floor(index / 12)).padStart(2, '0')}:${String(index % 12 * 5).padStart(2, '0')}`));
@@ -3873,7 +3924,7 @@ import {
     if (reqId !== _slotsReq) return;
     if (!ok) { bkSlotsMessage('Не удалось получить свободные окна. Повторите выбор даты.'); return; }
     if (data?.meta?.schedule === 'day_off_or_missing') {
-      bkSlotsMessage('У мастера нет графика на этот день. <a href="#schedule">Задать график</a>');
+      bkSlotsMessage('У мастера нет рабочей смены на выбранную дату и город. Задайте смену в разделе «График», затем повторите выбор даты.');
       return;
     }
     const times = bookingSlotTimes(data?.items || [], data?.meta?.timezone || 'Europe/Moscow');

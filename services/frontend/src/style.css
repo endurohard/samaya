@@ -4920,7 +4920,7 @@ html, body { overflow-x: hidden; }
 /* Таблица услуг: колонки как в чеке — услуга, длительность, цена, скидки, итог */
 .bk-svc-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 84px 110px 92px 100px 110px 32px;
+  grid-template-columns: minmax(0, 1fr) 112px 110px 92px 100px 110px 32px;
   gap: 6px 10px;
   align-items: center;
 }
@@ -5922,3 +5922,25 @@ tr.is-missed td:first-child { box-shadow: inset 3px 0 0 var(--danger); }
 .ai-price-step input { width: 110px; }
 
 .ai-price-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+/* Крупные цели касания и собственный скролл: все 288 вариантов доступны с телефона. */
+.duration-trigger { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 44px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface, #fff); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.duration-trigger::after { content: '⌄'; opacity: .6; }
+.duration-trigger:disabled { opacity: .55; cursor: default; }
+.duration-trigger:focus-visible, .duration-options button:focus-visible { outline: 2px solid var(--accent, #93494b); outline-offset: -2px; }
+.duration-picker { position: fixed; inset: 0; z-index: 30000; display: flex; justify-content: center; align-items: center; padding: 16px; background: rgba(15, 23, 42, .45); }
+.duration-dialog { display: flex; flex-direction: column; min-height: 0; width: 380px; max-width: 100%; max-height: min(680px, calc(100dvh - 32px)); overflow: hidden; border-radius: 18px; background: var(--surface, #fff); color: var(--text); box-shadow: 0 20px 70px #0003; }
+.duration-dialog header { padding: 20px 20px 12px; flex: 0 0 auto; }
+.duration-dialog h3 { margin: 0; font-size: 19px; }
+.duration-dialog p { margin: 6px 0 0; font-size: 13px; color: var(--text-dim); }
+.duration-options { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 4px 12px; }
+.duration-options button { width: 100%; display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 10px 12px; border: 0; border-radius: 8px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.duration-options button[aria-checked="true"] { background: var(--accent-light, #f8eeee); color: var(--accent, #93494b); font-weight: 600; }
+.duration-check { visibility: hidden; }
+.duration-options button[aria-checked="true"] .duration-check { visibility: visible; }
+.duration-dialog footer { display: flex; justify-content: flex-end; gap: 12px; flex: 0 0 auto; padding: 14px 20px max(14px, env(safe-area-inset-bottom)); border-top: 1px solid var(--border); }
+.duration-dialog footer button { min-height: 44px; }
+@media (max-width: 600px) {
+  .duration-picker { align-items: flex-end; padding: 0; }
+  .duration-dialog { width: 100%; max-height: min(680px, 85dvh); border-radius: 18px 18px 0 0; }
+}

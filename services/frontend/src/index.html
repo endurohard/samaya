@@ -466,7 +466,7 @@
                   </div>
                   <div>
                     <label for="svcDuration">Длительность, мин</label>
-                    <input id="svcDuration" name="duration_minutes" type="number" min="5" max="480" required placeholder="120" />
+                    <input id="svcDuration" data-duration-picker name="duration_minutes" type="number" min="5" max="480" step="5" required placeholder="120" />
                   </div>
                   <div>
                     <label for="svcColor">Цвет (hex)</label>
@@ -532,7 +532,7 @@
                     </div>
                     <div>
                       <label for="svcEditDuration">Длительность, мин</label>
-                      <input id="svcEditDuration" name="duration_minutes" type="number" min="5" max="480" required />
+                      <input id="svcEditDuration" data-duration-picker name="duration_minutes" type="number" min="5" max="480" step="5" required />
                     </div>
                     <div>
                       <label for="svcEditColor">Цвет</label>
@@ -795,6 +795,7 @@
                 <label class="bk-field-label" for="bCity">Город записи</label>
                 <select id="bCity" name="city"><option value="">Город не указан</option><option>Москва</option><option>Каспийск</option></select>
                 <div class="bk-slots" id="bSlots" role="status" aria-live="polite"></div>
+                <p id="bAvailabilityHint" class="bk-slots-hint" role="status" hidden></p>
               </div>
 
               <hr class="bk-divider booking-only" />
