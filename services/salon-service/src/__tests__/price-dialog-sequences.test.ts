@@ -36,9 +36,11 @@ describe('последовательности ценового диалога',
     expect(belly.state?.city).toBe('kaspiysk');
     expect(belly.reply).toContain('вес');
     expect((await say('65')).kind).toBe('quote');
-    const chin = await say('Подбородок', true);
-    expect(chin.kind).toBe('quote');
-    expect(chin.state?.zones).toEqual(['chin']);
+    // Переход на действующую фиксированную зону: подбородок теперь
+    // обслуживается отдельным шаблоном, его авторасчёт запрещён.
+    const holka = await say('Холка', true);
+    expect(holka.kind).toBe('quote');
+    expect(holka.state?.zones).toEqual(['holka']);
   });
   it('смена города в живом разговоре пересчитывает ту же зону и вес', async () => {
     const first = await say('Живот Москва 65 кг', true);

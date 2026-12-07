@@ -513,6 +513,16 @@ export async function handleMessage(opts: {
 
   const newZones = parsePriceZones(text);
   const catalog = await loadZoneCatalog(companyId);
+  // Встроенный прайс остаётся совместимым с ручным калькулятором, но не
+  // разрешает авторасчёт замещённой услуги, в том числе из старого state.
+  const retired = (zone: ZoneKey) => zone === 'chin' || zone === 'contour_lift';
+  const replacesRetired = prev.zones.some(retired) && newZones.length > 0;
+  if (newZones.some(retired) || (prev.zones.some(retired) && !newZones.length)) {
+    return {
+      kind: 'handover', reply: null,
+      reason: 'услуга заменена на Contour Lift — нужен выбор шаблона, не расчёт старой цены',
+    };
+  }
 
   // Бот называет цены только по действующему прайсу. Зона, выключенная в
   // ai.price_zones (её нет в прайсе владельца), — разговор с
@@ -575,7 +585,9 @@ export async function handleMessage(opts: {
   // дороже: на вопрос про овал лица клиент получил ноги + руки +
   // подбородок и «Итого: 1 300 000 ₽». Клиника выглядит так, будто
   // навязывает процедуры, а названная сумма не имеет отношения к вопросу.
-  const startsOver = startsNewQuote(prev, newZones, fresh, text);
+  // Явная новая действующая зона начинает новый расчёт и в collecting:
+  // иначе старый chin приклеивался к животу/рукам и снова попадал в сумму.
+  const startsOver = replacesRetired || startsNewQuote(prev, newZones, fresh, text);
   const zones = startsOver
     ? ([...new Set(newZones)] as ZoneKey[])
     : ([...new Set([...prev.zones, ...newZones])] as ZoneKey[]);

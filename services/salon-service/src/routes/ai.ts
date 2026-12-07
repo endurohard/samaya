@@ -14,7 +14,7 @@ import type { Decision } from '../ai/classifier';
 import {
   handleMessage as handlePriceMessage, isCollecting, isCitySwitch, loadPriceDialogPolicy,
   resetState as resetPriceState,
-  loadZoneCatalog,
+  loadZoneCatalog, loadState as loadPriceState,
   PriceOutcome,
 } from '../ai/price-dialog';
 import { looksLikeServiceInterest, renderPrices, isSurveyAnswer, parsePriceZones } from '../ai/price';
@@ -40,13 +40,16 @@ const PRICE_TOPIC = process.env.AI_PRICE_TOPIC || 'liposakciya_ruk';
  * тем ведётся опросом, а не готовым текстом своего шаблона (у тех autosend
  * выключен, они остаются менеджеру для ручной отправки). Общая тема `price`
  * сюда не входит: это консультация, рассрочка и другие услуги — менеджеру.
+ * Contour Lift — отдельная разрешённая шаблонная услуга вместо подбородка,
+ * поэтому contour_lift и price_chin исключены из общего опросника даже в env.
  */
 const LL_PRICE_TOPICS = new Set([
   PRICE_TOPIC,
   ...(process.env.AI_LL_PRICE_TOPICS
-    || 'price_chin,price_belly,price_arms,arms_interest,price_all_zones,contour_lift')
+    || 'price_belly,price_arms,arms_interest,price_all_zones')
     .split(',').map(s => s.trim()).filter(Boolean),
-]);
+// Даже устаревший env не должен перехватывать готовый ответ новой услуги.
+].filter(topic => topic !== 'contour_lift' && topic !== 'price_chin'));
 
 /**
  * Клиент хочет записаться: тема Jev или слова записи в тексте.
@@ -73,6 +76,11 @@ function isBareZone(text: string): boolean {
 }
 
 function isLipoInterest(text: string): boolean {
+  // Эти позиции больше не обслуживаются общим прайсом. Это только запрет
+  // legacy-fallback, не выбор Contour: при сомнении Jev оставляем человека.
+  // Используем существующие ключи каталога, не второй matcher по словам.
+  if (parsePriceZones(text).some(zone => zone === 'chin' || zone === 'contour_lift')) return false;
+  if (text.includes('\n')) return text.split(/\n+/).some(isLipoInterest);
   if (isBareZone(text)) return true;
   return looksLikeServiceInterest(text) && (
       /(^|[^а-яё])(?:липосакц[а-яё]*|лл)(?=$|[^а-яё])/i.test(text)
@@ -276,14 +284,14 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
     const confirmPrefix = /^\s*(?:да|нет|неа)(?=$|[^а-яё])[\s,.!—-]*/iu;
     const confirmWithData = confirmPrefix.test(text) && isSurveyAnswer(
       text.replace(confirmPrefix, '').replace(/(^|[^а-яё])(?:теперь|уже|сейчас)(?=$|[^а-яё])/giu, '$1 '));
+    // Название услуги — новое намерение даже внутри старого опроса.
+    // Здесь лишь отделяем поля от зон; саму услугу выбирает только Jev.
+    const fieldsOnly = parsePriceZones(text).length === 0;
     const slotReply = slotRe.test(text) || (lines.length > 1 && lines.every(l => slotRe.test(l)))
-      // Ответ только из города, веса и зон («Москва, вес 73», «Живот и
-      // руки»): Jev без вопроса клиники отправлял такие в manual_review.
-      || isSurveyAnswer(text)
-      || confirmWithData
+      || (fieldsOnly && (isSurveyAnswer(text) || confirmWithData))
       || greetingOnly;
     const leavesPriceSurvey = /(^|[^а-яё])(?:записаться|запишите|запись)(?=$|[^а-яё])/i.test(text);
-    const lipoInterest = isLipoInterest(text) || (lines.length > 1 && lines.some(isLipoInterest));
+    const lipoInterest = isLipoInterest(text);
     const collecting = !!thread_id && pricePolicy.enabled && !leavesPriceSurvey && (
       await isCollecting(companyId, ch, thread_id)
       || await isCitySwitch(companyId, ch, thread_id, text)
@@ -301,7 +309,14 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
     } else {
       d = await classify(companyId, text, client_name);
     }
-    const fallback = (!d.ok || d.topic === 'manual_review') && lipoInterest;
+    // Зона в подтверждении уже прошла Jev. Только при manual_review/ошибке
+    // возвращаем прежний безопасный разбор ответа на реально заданный вопрос;
+    // выбранную моделью другую тему и замещённые услуги не переопределяем.
+    const unresolved = !d.ok || d.topic === 'manual_review';
+    const activeConfirmation = unresolved && collecting && !fieldsOnly && confirmWithData
+      && isLipoInterest(text.replace(confirmPrefix, '').replace(/(^|[^а-яё])(?:теперь|уже|сейчас)(?=$|[^а-яё])/giu, '$1 '))
+      && !!(await loadPriceState(companyId, ch, thread_id!)).confirmAskedAt;
+    const fallback = unresolved && (lipoInterest || activeConfirmation);
     const usePrice = thread_id && pricePolicy.enabled && !leavesPriceSurvey && !contextual
       && d.action !== 'skipped' && (LL_PRICE_TOPICS.has(d.topic ?? '') || fallback);
     if (usePrice) {
@@ -942,8 +957,10 @@ router.post('/try', manage, async (req: ExpressRequest, res, next) => {
     // Та же развилка, что в /reply: классификатор не понял тему, но
     // сообщение похоже на интерес к услуге — ведём в опросник цены.
     const pricePolicy = await loadPriceDialogPolicy(companyId);
-    if (pricePolicy.enabled && d.action !== 'skipped'
-      && (!d.ok || d.topic === 'manual_review') && isLipoInterest(text)) {
+    const leavesPriceSurvey = /(^|[^а-яё])(?:записаться|запишите|запись)(?=$|[^а-яё])/i.test(text);
+    if (pricePolicy.enabled && d.action !== 'skipped' && !leavesPriceSurvey
+      && (LL_PRICE_TOPICS.has(d.topic ?? '')
+        || ((!d.ok || d.topic === 'manual_review') && isLipoInterest(text)))) {
       // Отдельный канал и одноразовый идентификатор: состояние ляжет в свою
       // строку и тут же удаляется, живые диалоги не затрагиваются.
       const tryThread = 'try-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);

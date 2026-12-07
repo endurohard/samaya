@@ -337,17 +337,22 @@ describe('/reply: бот ведёт только ценовой разговор
     expect(next).not.toHaveBeenCalled();
     return json.mock.calls[0][0];
   }
-  it.each(['Москва, вес 73', 'Живот и руки', 'Каспийск , руки , живот , ноги', 'Москва. Живот.'])(
-    'ответ на вопросы опроса %j разбирает опрос без классификатора', async text => {
+  it('ответ только с городом и весом разбирает опрос без классификатора', async () => {
+    await reply('Москва, вес 73');
+    expect(mocks.price).toHaveBeenCalled();
+    expect(mocks.classify).not.toHaveBeenCalled();
+  });
+  it.each(['Живот и руки', 'Каспийск , руки , живот , ноги', 'Москва. Живот.'])(
+    'названные зоны %j сначала проходят Jev, затем сохраняют ценовой маршрут', async text => {
       await reply(text);
+      expect(mocks.classify).toHaveBeenCalled();
       expect(mocks.price).toHaveBeenCalled();
-      expect(mocks.classify).not.toHaveBeenCalled();
     });
   it('телефон посреди опроса идёт классификатору, а не в вес', async () => {
     await reply('89120363789');
     expect(mocks.classify).toHaveBeenCalled();
   });
-  it.each(['price_chin', 'price_belly', 'price_arms', 'arms_interest', 'price_all_zones', 'contour_lift'])(
+  it.each(['price_belly', 'price_arms', 'arms_interest', 'price_all_zones'])(
     'ценовая тема ЛЛ %s ведётся опросом, а не готовым текстом шаблона', async topic => {
       mocks.collecting.mockResolvedValue(false);
       mocks.classify.mockResolvedValue({ ok: true, topic, template: { id: topic, enabled: true, autosend: false },

@@ -26,10 +26,16 @@ beforeEach(() => {
 });
 
 describe('коротко названная зона — в ценовой разговор', () => {
-  it.each(['А галифе', 'А голень?', 'Ягодицы', 'а лобок', 'А подбородок сколько?', 'Галифе и голень'])('%j', async t => {
+  it.each(['А галифе', 'А голень?', 'Ягодицы', 'а лобок', 'Галифе и голень'])('%j', async t => {
     const r = await reply(t);
     expect(mocks.price).toHaveBeenCalled();
     expect(r.action).toBe('sent');
+  });
+  it('подбородок заменён Contour: при сомнении Jev старый прайс запрещён', async () => {
+    const r = await reply('А подбородок сколько?');
+    expect(mocks.classify).toHaveBeenCalled();
+    expect(mocks.price).not.toHaveBeenCalled();
+    expect(r).toMatchObject({ topic: 'manual_review', action: 'draft', reply: null });
   });
   it.each(['Спасибо', 'А врач кто?', 'Где вы находитесь?'])('%j — не зона, к администратору', async t => {
     const r = await reply(t);
