@@ -455,3 +455,47 @@ describe('/reply: приветствие посреди опроса', () => {
     expect(mocks.price).not.toHaveBeenCalled();
   });
 });
+
+
+describe('/reply: исключение паузы только по текущему DB-whitelist', () => {
+  beforeEach(() => {
+    mocks.collecting.mockResolvedValue(false);
+    mocks.classify.mockResolvedValue({ ok: true, topic: 'greeting',
+      template: { id: 'g', enabled: true, autosend: true },
+      action: 'sent', confidence: 0.99, reply: 'Здравствуйте!', reason: null });
+    mocks.query.mockImplementation(async (sql: string) => {
+      if (sql.includes('instagram.messages')) return { rows: [{ human: true, answered: true, answered_instant: false }] };
+      if (sql.includes('ai.channel_settings')) return { rows: [{ company_id: 'test', channel: 'instagram', test_mode: true, test_users: ['tester.one'] }] };
+      if (sql.includes('instagram.threads')) return { rows: [{ company_id: 'test', thread_id: 'th1', username: 'tester.one' }] };
+      return { rows: [] };
+    });
+  });
+  async function reply(username = 'outside.user') {
+    const json = vi.fn(); const next = vi.fn();
+    await replyHandler({ body: { text: 'Добрый день', thread_id: 'th1', channel: 'instagram', username },
+      auth: { company_id: 'test' } }, { json }, next);
+    expect(next).not.toHaveBeenCalled();
+    return json.mock.calls[0][0];
+  }
+  it('тестовый DB-аккаунт проходит оба employee-stop независимо от request username', async () => {
+    expect(await reply()).toMatchObject({ action: 'sent', reply: 'Здравствуйте!' });
+  });
+  it('подставленный request username из whitelist не отменяет паузу чужому DB-аккаунту', async () => {
+    const normal = mocks.query.getMockImplementation()!;
+    mocks.query.mockImplementation(async (sql: string, ...args: any[]) => {
+      if (sql.includes('instagram.threads')) return { rows: [{ company_id: 'test', thread_id: 'th1', username: 'outside.user' }] };
+      return normal(sql, ...args);
+    });
+    expect(await reply('tester.one')).toMatchObject({ action: 'draft', reason: expect.stringMatching(/администратор/) });
+  });
+  it.each([
+    { action: 'draft', enabled: true, autosend: false, confidence: 0.99 },
+    { action: 'skipped', enabled: false, autosend: true, confidence: 0.99 },
+    { action: 'draft', enabled: true, autosend: true, confidence: 0.2 },
+  ])('не повышает независимое решение $action при enabled=$enabled autosend=$autosend confidence=$confidence', async decision => {
+    mocks.classify.mockResolvedValue({ ok: true, topic: 'greeting',
+      template: { id: 'g', enabled: decision.enabled, autosend: decision.autosend },
+      action: decision.action, confidence: decision.confidence, reply: 'Здравствуйте!' });
+    expect((await reply()).action).toBe(decision.action);
+  });
+});
