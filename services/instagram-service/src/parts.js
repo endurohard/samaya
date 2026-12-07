@@ -10,6 +10,7 @@
 // только по публичной ссылке, поэтому файл копируется в outbox и
 // отдаётся подписанной ссылкой с коротким сроком — тем же механизмом,
 // что и вложение, отправленное администратором из админки.
+import { AUTO_REPLY_BLOCKED } from './auto-reply-policy.js';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -96,7 +97,7 @@ async function assetBytes(name) {
  * mtime файла — заменили картинку, ключ сменился сам, и старый id не
  * подставится вместо новой схемы.
  */
-async function sendAsset(threadId, name) {
+async function sendAsset(threadId, name, beforeSend) {
   const found = await assetBytes(name);
   if (!found) return { ok: false, error: `картинка «${name}» не найдена` };
 
@@ -112,7 +113,8 @@ async function sendAsset(threadId, name) {
     console.log(`[IG][части] картинка «${name}» загружена в Meta (id ${attachmentId})`);
   }
 
-  let r = await sendMediaMessage(threadId, { attachmentId }, 'image');
+  if (beforeSend && !(await beforeSend())) return AUTO_REPLY_BLOCKED;
+  let r = await sendMediaMessage(threadId, { attachmentId }, 'image', { beforeSend });
 
   // Закэшированный id Meta может перестать принимать (истёк на её
   // стороне). Это не повод терять сообщение: забываем id и отправляем
@@ -120,8 +122,9 @@ async function sendAsset(threadId, name) {
   if (!r.ok && /attachment|upload|invalid/i.test(r.error || '')) {
     console.warn(`[IG][части] id вложения «${name}» отвергнут (${r.error}) — отправляю файлом`);
     await forgetAttachment(key).catch(() => {});
+    if (beforeSend && !(await beforeSend())) return AUTO_REPLY_BLOCKED;
     r = await sendMediaMessage(threadId,
-      { buf: found.buf, mime: found.mime, name: `${name}.jpg` }, 'image');
+      { buf: found.buf, mime: found.mime, name: `${name}.jpg` }, 'image', { beforeSend });
   }
   if (!r.ok) return r;
 
@@ -138,14 +141,16 @@ async function sendAsset(threadId, name) {
  * продолжать после обрыва нельзя — клиент получит текст «выше показали 7
  * зон» без самих фотографий, то есть бессмыслицу.
  */
-export async function sendParts(threadId, parts, clientId) {
+// Guard передаёт только ассистент: ручные шаблоны менеджера не ограничиваем.
+export async function sendParts(threadId, parts, clientId, { beforeSend } = {}) {
   let sent = 0;
   for (const p of parts) {
     if (sent) await sleep(rnd(1500, 3500));
+    if (beforeSend && !(await beforeSend())) return { ...AUTO_REPLY_BLOCKED, sent };
 
     if (p.type === 'text') {
-      const r = await sendMessage(threadId, p.text);
-      if (!r.ok) return { ok: false, sent, error: r.error };
+      const r = await sendMessage(threadId, p.text, { beforeSend });
+      if (!r.ok) return { ...r, sent };
       await saveMessages(threadId, [{
         from_me: true, body: p.text, stamp: new Date().toISOString(),
       }], clientId).catch(e => console.warn('[IG][части] запись текста:', e.message));
@@ -154,8 +159,8 @@ export async function sendParts(threadId, parts, clientId) {
     }
 
     if (p.type === 'image') {
-      const r = await sendAsset(threadId, p.asset);
-      if (!r.ok) return { ok: false, sent, error: r.error };
+      const r = await sendAsset(threadId, p.asset, beforeSend);
+      if (!r.ok) return { ...r, sent };
       await saveMessages(threadId, [{
         from_me: true, body: '', stamp: new Date().toISOString(),
         has_media: true, media_kind: 'image',

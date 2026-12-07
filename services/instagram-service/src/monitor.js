@@ -15,6 +15,7 @@
 import { upsertThread, saveMessages, findClientByPhone, linkThreadToClient,
          listThreadMessages, saveDraft, clearDraft } from './store.js';
 import { prepareReply } from './assistant.js';
+import { autoReplyAllowed } from './auto-reply-policy.js';
 
 const WATCH_MS = Number(process.env.INSTAGRAM_MONITOR_WATCH_MS || 20_000);
 const FULL_MS = Number(process.env.INSTAGRAM_MONITOR_FULL_MS || 900_000);
@@ -218,7 +219,10 @@ export class Monitor {
       // Пауза перед автоответом. Мгновенная реплика через секунду после
       // входящего читается как бот и клиентом, и антифродом Instagram.
       await sleep(rnd(8000, 20_000));
-      const sent = await this.ig.sendToThread(threadId, r.draft);
+      if (!(await autoReplyAllowed(threadId))) return;
+      const sent = await this.ig.sendToThread(threadId, r.draft, {
+        beforeSend: () => autoReplyAllowed(threadId),
+      });
       if (sent?.ok) {
         await clearDraft(threadId);
         this.stats.autosent++;

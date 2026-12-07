@@ -13,6 +13,9 @@ process.env.INSTAGRAM_REPLY_JITTER_MS = '0';
 
 const calls = { send: [], parts: [], mark: [], draft: [], saved: [] };
 let saveCounter = 0;
+let policy = { testMode: false, testUsers: [] };
+let username = 'client';
+const notices = [];
 
 mock.module('../src/store.js', {
   namedExports: {
@@ -24,8 +27,8 @@ mock.module('../src/store.js', {
     findClientByPhone: async () => null,
     linkThreadToClient: async () => {},
     threadHasName: async () => true,
-    threadUsername: async () => 'client',
-    channelSettings: async () => ({ testMode: false, testUsers: [] }),
+    threadUsername: async () => username,
+    channelSettings: async () => { if (policy instanceof Error) throw policy; return policy; },
     markBot: async (threadId, body) => { calls.mark.push(body); return 1; },
   },
 });
@@ -51,6 +54,7 @@ globalThis.fetch = async (url, init) => {
     asked.push(body.text);
     return { ok: true, json: async () => assistant(body) };
   }
+  notices.push(String(url));
   return { ok: true, json: async () => ({}), text: async () => '' };
 };
 
@@ -64,6 +68,9 @@ const settle = () => sleep(120);
 beforeEach(() => {
   for (const k of Object.keys(calls)) calls[k].length = 0;
   asked.length = 0;
+  notices.length = 0;
+  policy = { testMode: false, testUsers: [] };
+  username = 'client';
   assistant = async () => ({ ok: true, action: 'sent', topic: 't', reply: 'Ответ', reply_parts: [] });
 });
 
@@ -128,4 +135,49 @@ test('шаблон с фото не ушёл — черновик, а не ти�
   assert.deepEqual(calls.send, []);
   assert.equal(calls.draft.length, 1);
   assert.equal(calls.draft[0][1], 'Подпись');
+});
+
+test('включение обкатки во время ожидания очереди запрещает готовый ответ', async () => {
+  await handleMessages([msg('цена', 'flip-queue')]);
+  policy = { testMode: true, testUsers: ['other'] };
+  await settle();
+  assert.deepEqual(calls.send, []);
+  assert.deepEqual(calls.mark, []);
+  assert.deepEqual(notices, []);
+});
+
+test('изменение списка во время LLM запрещает готовый ответ', async () => {
+  policy = { testMode: true, testUsers: ['client'] };
+  assistant = async () => {
+    policy = { testMode: true, testUsers: [] };
+    return { ok: true, action: 'sent', reply: 'Ответ' };
+  };
+  await handleMessages([msg('цена', 'flip-llm')]);
+  await settle();
+  assert.deepEqual(calls.send, []);
+  assert.deepEqual(calls.mark, []);
+  assert.deepEqual(notices, []);
+});
+
+test('обкатка сравнивает точные ники после trim, @ и регистра', async () => {
+  policy = { testMode: true, testUsers: ['  @CLIENT  '] };
+  username = ' @Client ';
+  await handleMessages([msg('цена', 'normalized')]);
+  await settle();
+  assert.deepEqual(calls.send, ['Ответ']);
+});
+for (const [label, change] of [
+  ['включение обкатки во время LLM', () => { policy = { testMode: true, testUsers: [] }; }],
+  ['ошибка БД policy перед отправкой', () => { policy = new Error('fixture DB down'); }],
+  ['неизвестный ник перед отправкой', () => { policy = { testMode: true, testUsers: ['client'] }; username = null; }],
+  ['ник удалён из списка перед отправкой', () => { policy = { testMode: true, testUsers: ['other'] }; }],
+]) test(label + ': нет отправки и ложной недоставки', async () => {
+  assistant = async () => {
+    change();
+    return { ok: true, action: 'sent', reply: 'Ответ' };
+  };
+  await handleMessages([msg('цена', label)]);
+  await settle();
+  assert.deepEqual(calls.send, []); assert.deepEqual(calls.mark, []);
+  assert.deepEqual(notices, []); assert.deepEqual(calls.draft, []);
 });

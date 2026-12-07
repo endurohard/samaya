@@ -71,6 +71,7 @@ class InstagramManager {
     this._retryTimer = null;
     this._retryAttempt = 0;
     this._queue = Promise.resolve();
+    this._unsafeComposerPages = new WeakSet();
     this._busy = false;
     this._healthIv = null;
     this._healthMisses = 0;
@@ -105,6 +106,12 @@ class InstagramManager {
     const wrapped = async () => {
       this._busy = true;
       try {
+        // Проверяем при исполнении, не при постановке: предыдущая операция
+        // могла оставить запрещённый набор. Общая граница закрывает и live
+        // Enter/клик, и навигацию/cookie; только новый объект page даёт доступ.
+        if (this._unsafeComposerPages.has(this.page)) {
+          throw new Error('поле ввода небезопасно — замените страницу');
+        }
         return await fn();
       } finally {
         this._busy = false;
@@ -506,6 +513,7 @@ class InstagramManager {
     if (!body) throw new Error('пустое сообщение');
 
     return this._enqueue(async () => {
+      const page = this.page;
       if (!this.page.url().includes(`/direct/t/${id}`)) {
         await this.page.goto(`https://www.instagram.com/direct/t/${id}/`,
           { waitUntil: 'domcontentloaded', timeout: 45_000 });
@@ -531,18 +539,63 @@ class InstagramManager {
       await this.page.waitForSelector(COMPOSE_SELECTOR, { timeout: 20_000 });
       const input = await this.page.$(COMPOSE_SELECTOR);
       if (!input) throw new Error('поле ввода не найдено');
+      const readComposer = () => input.evaluate(el => {
+        if (!el.isConnected) throw new Error('поле ввода заменено');
+        return el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' ? el.value : el.textContent;
+      });
+      // Чужой ручной черновик не наш: автоответ не дописывает и не стирает его.
+      if (opts.beforeSend && (await readComposer()) !== '') return { ok: false, blocked: true };
       await input.click();
       await sleep(rnd(300, 700));
 
       // Переносы строк в Direct отправляют сообщение, поэтому многострочный
       // текст склеиваем в абзацы через пробел, а не шлём Enter внутри текста.
       const flat = body.replace(/\s*\n+\s*/g, ' ').trim();
-      for (const ch of flat) {
-        await this.page.keyboard.type(ch, { delay: 0 });
-        await sleep(rnd(18, 60));
+      let ownsComposer = !!opts.beforeSend;
+      let policyBlocked = false;
+      try {
+        for (const ch of flat) {
+          await page.keyboard.type(ch, { delay: 0 });
+          await sleep(rnd(18, 60));
+        }
+        await sleep(rnd(400, 900));
+        // За очередь, навигацию и набор политика могла измениться: последний
+        // допуск нужен у самого Enter, а ручные вызовы остаются без callback.
+        if (opts.beforeSend && !(await opts.beforeSend())) {
+          policyBlocked = true;
+          return { ok: false, blocked: true };
+        }
+        await page.keyboard.press('Enter');
+        ownsComposer = false;
+      } finally {
+        if (ownsComposer) {
+          // Очистка — часть той же очереди, в том числе при исключении guard
+          // или частичном наборе. До подтверждения пустоты страница закрыта.
+          this._unsafeComposerPages.add(page);
+          try {
+            await input.evaluate(el => {
+              if (!el.isConnected) throw new Error('поле ввода заменено');
+              el.focus();
+              if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') el.select();
+              else {
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                const selection = window.getSelection();
+                selection.removeAllRanges();
+                selection.addRange(range);
+              }
+            });
+            await page.keyboard.press('Backspace');
+            if ((await readComposer()) !== '') throw new Error('поле ввода не очищено');
+            this._unsafeComposerPages.delete(page);
+          } catch (e) {
+            // blocked должен дойти до Monitor.saveDraft даже при сбое очистки;
+            // страница остаётся закрытой, ошибки набора/guard не скрываем.
+            if (!policyBlocked) throw e;
+            console.error('[IG] очистка заблокированного автоответа не удалась; страница закрыта для send:', e.message);
+          }
+        }
       }
-      await sleep(rnd(400, 900));
-      await this.page.keyboard.press('Enter');
       await sleep(rnd(1200, 2000));
 
       // Подтверждение отправки: текст должен появиться последним исходящим.

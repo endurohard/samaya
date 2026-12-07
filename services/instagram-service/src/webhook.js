@@ -8,8 +8,9 @@
 // Классификацию делает salon-service, а не этот сервис: шаблоны и журнал
 // живут там, и вторая копия логики разошлась бы с первой при первой же
 // правке. Сюда возвращается уже готовое решение.
-import { upsertThread, saveMessages, saveDraft, clearDraft, findClientByPhone, linkThreadToClient, threadHasName, threadUsername, channelSettings, markBot } from './store.js';
+import { upsertThread, saveMessages, saveDraft, clearDraft, findClientByPhone, linkThreadToClient, threadHasName, threadUsername, markBot } from './store.js';
 import { sendMessage, fetchProfile } from './graph.js';
+import { autoReplyAllowed } from './auto-reply-policy.js';
 import { sendParts } from './parts.js';
 import { createThreadQueue, joinTexts } from './queue.js';
 
@@ -156,11 +157,6 @@ async function confirmIntro(threadId, introKey) {
 export async function handleMessages(items) {
   const stats = { saved: 0, queued: 0, drafts: 0, skipped: 0 };
 
-  // Режим обкатки берём из БД: владелец переключает его в админке, и
-  // настройка должна действовать сразу, без перезапуска контейнера.
-  // Одно чтение на пачку — внутри цикла это был бы запрос на сообщение.
-  const { testMode, testUsers } = await channelSettings('instagram');
-
   for (const it of items) {
     // Ник собеседника: webhook его не присылает, только IGSID, и в списке
     // диалогов строка выглядит как «без имени». Запрашиваем профиль, но
@@ -214,13 +210,9 @@ export async function handleMessages(items) {
     // Режим обкатки: отвечаем только аккаунтам из белого списка.
     // Сообщение уже сохранено выше — администратор увидит переписку
     // целиком, просто ассистент в неё не вмешивается.
-    if (testMode) {
-      const who = (profile?.username || await threadUsername(it.threadId) || '').toLowerCase();
-      if (!who || !testUsers.includes(who)) {
-        stats.skipped += 1;
-        console.log(`[IG] ${who ? '@' + who : it.threadId}: режим обкатки — ассистент не отвечает`);
-        continue;
-      }
+    if (!(await autoReplyAllowed(it.threadId))) {
+      stats.skipped += 1;
+      continue;
     }
 
     // Связывание по номеру из текста.
@@ -308,7 +300,9 @@ async function answerBatch(threadId, batch) {
   // при INSTAGRAM_AUTOREPLY=false сервис не пишет клиенту ничего.
   let introSent = false;
   if (AUTOREPLY && d.action === 'sent' && Array.isArray(d.reply_parts) && d.reply_parts.length) {
-    const r = await sendParts(threadId, d.reply_parts, clientId);
+    const beforeSend = () => autoReplyAllowed(threadId);
+    if (!(await beforeSend())) return;
+    const r = await sendParts(threadId, d.reply_parts, clientId, { beforeSend });
     // Подпись «Ассистент» на текстах вступления: иначе salon-service примет
     // их за ручные сообщения менеджера и бот заглушит сам себя.
     for (const p of d.reply_parts.slice(0, r.sent)) {
@@ -316,6 +310,9 @@ async function answerBatch(threadId, batch) {
         await markBot(threadId, p.text).catch(e => console.warn('[IG][ии] подпись вступления:', e.message));
       }
     }
+    // Отмена политикой — не отказ Meta: не подтверждаем вступление и не
+    // зовём менеджера ложным уведомлением о недоставке.
+    if (r.blocked) return;
     if (r.sent) {
       // Отметку ставим только после фактической отправки: иначе при
       // отказе Meta диалог навсегда остался бы помеченным, и схемы зон
@@ -350,7 +347,10 @@ async function answerBatch(threadId, batch) {
 
   // Между вступлением и ответом — та же пауза, что внутри связки.
   if (introSent) await sleep(rnd(1500, 3500));
-  const sent = await sendMessage(threadId, d.reply);
+  const beforeSend = () => autoReplyAllowed(threadId);
+  if (!(await beforeSend())) return;
+  const sent = await sendMessage(threadId, d.reply, { beforeSend });
+  if (sent.blocked) return;
   if (sent.ok) {
     await clearDraft(threadId);
     await saveMessages(threadId, [{

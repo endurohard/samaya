@@ -12,6 +12,7 @@
 // Причина — один источник правды: токен перевыпускают в админке, и
 // закэшированная копия пережила бы перевыпуск и начала бы молча отказывать.
 import crypto from 'crypto';
+import { AUTO_REPLY_BLOCKED } from './auto-reply-policy.js';
 import { pool } from './store.js';
 
 const COMPANY_ID = process.env.DEFAULT_COMPANY_ID || '';
@@ -186,7 +187,7 @@ export function parseWebhook(body) {
  * остаётся в сервисе, но нужна уже только для просмотра вложений в
  * админке.
  */
-async function sendMediaMessageOnce(recipientIgsid, file, kind = 'image') {
+async function sendMediaMessageOnce(recipientIgsid, file, kind = 'image', beforeSend) {
   const cred = await credentials();
   if (!cred) return { ok: false, error: 'токен Instagram не сохранён (Настройки → Интеграции)' };
   if (!cred.igId && !cred.host.includes('graph.instagram.com')) {
@@ -209,6 +210,7 @@ async function sendMediaMessageOnce(recipientIgsid, file, kind = 'image') {
   try {
     let r;
     if (body) {
+      if (beforeSend && !(await beforeSend())) return AUTO_REPLY_BLOCKED;
       r = await fetch(`https://${cred.host}/${cred.version}/${target}/messages`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${cred.token}`, 'Content-Type': 'application/json' },
@@ -225,6 +227,7 @@ async function sendMediaMessageOnce(recipientIgsid, file, kind = 'image') {
       fd.append('message', JSON.stringify({ attachment: { type, payload: { is_reusable: false } } }));
       fd.append('filedata', new Blob([file.buf], { type: file.mime || 'image/jpeg' }),
         file.name || 'file.jpg');
+      if (beforeSend && !(await beforeSend())) return AUTO_REPLY_BLOCKED;
       r = await fetch(`https://${cred.host}/${cred.version}/${target}/messages`, {
         method: 'POST',
         // Content-Type не ставим руками: FormData сам добавит boundary,
@@ -294,7 +297,7 @@ export async function uploadAttachment(buf, mime = 'image/jpeg', name = 'file.jp
   }
 }
 
-async function sendMessageOnce(recipientIgsid, text) {
+async function sendMessageOnce(recipientIgsid, text, beforeSend) {
   const cred = await credentials();
   if (!cred) return { ok: false, error: 'токен Instagram не сохранён (Настройки → Интеграции)' };
   // Для Instagram Login id не нужен — он зашит в токен (путь /me/messages).
@@ -311,6 +314,7 @@ async function sendMessageOnce(recipientIgsid, text) {
   const target = viaInstagramLogin ? 'me' : cred.igId;
   const url = `https://${cred.host}/${cred.version}/${target}/messages`;
   try {
+    if (beforeSend && !(await beforeSend())) return AUTO_REPLY_BLOCKED;
     const r = await fetch(url, {
       method: 'POST',
       headers: {
@@ -376,12 +380,14 @@ async function withRetry(what, attempt) {
   return last;
 }
 
-export async function sendMessage(recipientIgsid, text) {
-  return withRetry('отправка текста', () => sendMessageOnce(recipientIgsid, text));
+// Проверка стоит внутри попытки, после credentials и прямо перед fetch:
+// повтор после сетевой паузы тоже не должен обходить новую обкатку.
+export async function sendMessage(recipientIgsid, text, { beforeSend } = {}) {
+  return withRetry('отправка текста', () => sendMessageOnce(recipientIgsid, text, beforeSend));
 }
 
-export async function sendMediaMessage(recipientIgsid, file, kind = 'image') {
-  return withRetry('отправка вложения', () => sendMediaMessageOnce(recipientIgsid, file, kind));
+export async function sendMediaMessage(recipientIgsid, file, kind = 'image', { beforeSend } = {}) {
+  return withRetry('отправка вложения', () => sendMediaMessageOnce(recipientIgsid, file, kind, beforeSend));
 }
 
 /**
