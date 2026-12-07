@@ -75,6 +75,25 @@ describe.skipIf(!enabled)('Contour: настоящий PostgreSQL на реал�
   });
   afterEach(() => { vi.unstubAllGlobals(); });
   afterAll(async () => { await clean(); await pool.end(); });
+  it('приветствие после исторического Contour отвечает своим шаблоном, не открывая старые ноги', async () => {
+    const greeting = 'Здравствуйте! Рады вас видеть 💖 Подскажите, что вас интересует — услуга, стоимость или запись?';
+    await pool.query(`INSERT INTO ai.reply_templates(company_id,topic,title,matcher,body,enabled,autosend)
+      VALUES ($1,'greeting','Приветствие','приветствие',$2,true,true)`, [company,greeting]);
+    await evidence();
+    const initial = await loadScenario(company,'instagram',thread);
+    expect(initial).toMatchObject({owner:'contour',active:false});
+    await pool.query(`INSERT INTO ai.price_zones(company_id,zone_key,title,by_weight,price_kaspiysk,price_moscow,enabled)
+      VALUES ($1,'legs_circular','Ноги полностью',false,600000,700000,true)`, [company]);
+    await pool.query(`INSERT INTO ai.price_dialog(company_id,channel,thread_id,zones,asked_at,weight)
+      VALUES ($1,'instagram',$2,ARRAY['legs_circular'],now(),70)`, [company,thread]);
+    const before = (await pool.query(`SELECT * FROM ai.price_dialog WHERE company_id=$1`,[company])).rows;
+    choose('greeting');
+    expect(await request('Здравствуйте')).toMatchObject({topic:'greeting',confidence:0.99,action:'sent',reply:greeting});
+    expect(await loadScenario(company,'instagram',thread)).toMatchObject({owner:'contour',active:false});
+    choose('liposakciya_ruk');
+    expect(await request('Москва')).toMatchObject({action:'draft',reply:null});
+    expect((await pool.query(`SELECT * FROM ai.price_dialog WHERE company_id=$1`,[company])).rows).toEqual(before);
+  });
   it('review P1: проверенный contextual + захватывает Contour до следующего недоставленного города', async () => {
     const invite = 'Contour Lift: оставьте «+», чтобы узнать подробнее';
     await pool.query(`INSERT INTO ai.reply_templates(company_id,topic,title,matcher,body,enabled,autosend)

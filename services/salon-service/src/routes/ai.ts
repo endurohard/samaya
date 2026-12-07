@@ -364,7 +364,10 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
     }
     // Доставленный вопрос информирует Jev, но не подменяет тему/уверенность/action.
     d = await contourCityDecision(companyId, text, d, client_name, !!contourContext);
-    const ownerSlotBlocked = protectedScenario && slotReply && !contourContext;
+    // Приветствие — самостоятельный шаблон, а не ответ на город/вес.
+    // Оно не меняет owner и не разрешает старый LL, но не требует доставки cityQ.
+    const greetingDecision = greetingOnly && d.ok && d.topic === 'greeting';
+    const ownerSlotBlocked = protectedScenario && slotReply && !contourContext && !greetingDecision;
     if (scenarioUnavailable || ownerSlotBlocked || contourContinuationBlocked) {
       d = { ...d, action: 'draft', reply: null, reason: contourContextUnavailable
         ? 'контекст города недоступен — нужен администратор'
