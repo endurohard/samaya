@@ -6,11 +6,15 @@ const mocks = vi.hoisted(() => {
   process.env.AI_LL_PRICE_TOPICS = 'price_chin,price_belly,price_arms,arms_interest,price_all_zones,contour_lift';
   return { query: vi.fn(), notify: vi.fn(async () => ({ ok: true })) };
 });
+vi.mock('../ai/dialog-scenario', async () => (await import('./fixtures/dialog-scenario')).legacyScenarioFixture);
 vi.mock('../db', () => ({ pool: { query: mocks.query } }));
 vi.mock('../ai/telegram', () => ({ notifyNeedsReply: mocks.notify, sendTelegram: vi.fn(), telegramTarget: vi.fn(), tgDispatcher: vi.fn() }));
 vi.mock('../ai/telegram-replies', () => ({ rememberNotification: vi.fn() }));
 import router from '../routes/ai';
 import type { Template } from '../ai/classifier';
+import { parseAskTemplate } from '../ai/price';
+// Исправление бизнес-требования: canonical замена сохранена, но до города цена запрещена.
+const ASK = parseAskTemplate('').city;
 
 // Только тестовая сумма-маркер, не новый прайс и не утверждение о процедуре.
 const BODY = 'DB fixture Contour Lift: 432 109 ₽\nДословная вторая строка 🌷';
@@ -46,6 +50,11 @@ beforeEach(() => {
       if (sql.includes('topic <> ALL')) return { rows: templates.filter(t => !params[1].includes(t.topic)) };
       return { rows: templates.filter(t => t.topic === params[1]) };
     }
+    if (sql.includes('FROM ai.price_zones')) return { rows: [
+      { zone_key: 'contour_lift', title: 'Contour Lift', by_weight: false, price_kaspiysk: 300000, price_moscow: 400000 },
+      { zone_key: 'belly', title: 'живот', by_weight: true },
+    ] };
+    if (sql.includes('FROM ai.price_steps')) return { rows: [{ zone_key: 'belly', max_weight: null, price_kaspiysk: 250000, price_moscow: 350000 }] };
     if (sql.includes('FROM ai.price_dialog')) return { rows: state ? [state] : [] };
     return { rows: [] };
   });
@@ -66,7 +75,7 @@ const STATES: [string, () => Record<string, unknown> | null][] = [
   ['quoted', () => ({ fresh: true, city: 'moscow', weight: 65, zones: ['chin'], quoted_at: new Date() })],
   ['quoted + другой город', () => ({ fresh: true, city: 'kaspiysk', zones: ['chin'], quoted_at: new Date() })],
 ];
-describe.each(['/reply', '/try'])('%s: готовый Contour Lift вместо опроса', route => {
+describe.each(['/reply', '/try'])('%s: canonical Contour с обязательным городом', route => {
   describe.each(STATES)('%s', (_name, makeState) => {
     it.each(PHRASES)('%s', async text => {
       state = makeState();
@@ -75,8 +84,9 @@ describe.each(['/reply', '/try'])('%s: готовый Contour Lift вместо 
       expect(jev).toHaveBeenCalledTimes(1);
       expect(criteria()).not.toHaveProperty('price_chin');
       expect(criteria().contour_lift).toContain('подбородок');
-      expect(result).toMatchObject({ topic: 'contour_lift', action: 'sent', reply: BODY });
-      expect(result.reply).not.toMatch(/150\s?000|200\s?000|город|вес/);
+      expect(result).toMatchObject({ topic: 'contour_lift', action: 'sent',
+        reply: _name === 'quoted + другой город' ? BODY.replace('432 109 ₽', '400 000 ₽') : ASK });
+      expect(result.reply).not.toMatch(/150\s?000|200\s?000|вес/);
       expect(mocks.query.mock.calls.some(([sql]) => /INSERT INTO ai.price_dialog/.test(sql))).toBe(false);
     });
   });
@@ -85,13 +95,13 @@ describe.each(['/reply', '/try'])('%s: готовый Contour Lift вместо 
   ])('enabled=%s autosend=%s → %s', async (enabled, autosend, action) => {
     Object.assign(templates.find(t => t.topic === 'contour_lift')!, { enabled, autosend });
     const result = await request(route, PHRASES[0]);
-    expect(result).toMatchObject({ topic: 'contour_lift', action, reply: enabled ? BODY : null });
+    expect(result).toMatchObject({ topic: 'contour_lift', action, reply: enabled ? ASK : null });
     expect(mocks.query.mock.calls.some(([sql]) => /INSERT INTO ai.price_dialog/.test(sql))).toBe(false);
     if (route === '/reply') expect(mocks.notify).toHaveBeenCalledTimes(action === 'draft' ? 1 : 0);
   });
   it('низкая уверенность Jev не становится автоответом', async () => {
     jev.mockResolvedValue({ ok: true, json: async () => ({ answers: { theme: { choice: 'contour_lift', confidence: 0.84 } } }) });
-    expect(await request(route, PHRASES[0])).toMatchObject({ topic: 'contour_lift', action: 'draft', reply: BODY });
+    expect(await request(route, PHRASES[0])).toMatchObject({ topic: 'contour_lift', action: 'draft', reply: ASK });
     expect(mocks.query.mock.calls.some(([sql]) => /INSERT INTO ai.price_dialog/.test(sql))).toBe(false);
   });
   it('ошибка чтения каталога не отправляет ни шаблон, ни старую цену', async () => {
@@ -117,7 +127,7 @@ describe('guard и независимые решения Jev', () => {
       return query(sql, params);
     });
     const result = await request('/reply', PHRASES[0]);
-    expect(result).toMatchObject({ topic: 'contour_lift', action: 'draft', reply: BODY });
+    expect(result).toMatchObject({ topic: 'contour_lift', action: 'draft', reply: ASK });
     expect(result.reason).toContain('12 ч');
     expect(mocks.notify).toHaveBeenCalledTimes(1);
     expect(mocks.query.mock.calls.find(([sql]) => sql.includes('WITH msgs AS'))![1][2]).toBe(12);
@@ -128,7 +138,7 @@ describe('guard и независимые решения Jev', () => {
       if (sql.includes('WITH msgs AS')) throw new Error('fixture guard unavailable');
       return query(sql, params);
     });
-    expect(await request('/reply', PHRASES[0])).toMatchObject({ topic: 'contour_lift', action: 'draft', reply: BODY });
+    expect(await request('/reply', PHRASES[0])).toMatchObject({ topic: 'contour_lift', action: 'draft', reply: ASK });
   });
   it.each(['/reply', '/try'])('%s: старый ключ не может вернуть старый текст даже при autosend=true', async route => {
     Object.assign(templates.find(t => t.topic === 'price_chin')!, { enabled: true, autosend: true });
@@ -198,13 +208,13 @@ describe('каталог замены закрывается безопасно'
 });
 
 describe('замена подбородка на единственную canonical-тему Contour Lift', () => {
-  it('полный /reply отдаёт DB-шаблон, а Jev получает aliases без старой конкурирующей темы', async () => {
+  it('полный /reply спрашивает город, а Jev получает aliases без старой конкурирующей темы', async () => {
     const result = await request('/reply', 'Лазерная липосакция подбородка');
     expect(criteria()).not.toHaveProperty('price_chin');
     expect(criteria().contour_lift).toContain('подбородок');
     expect(criteria().contour_lift).toContain('овал лица');
     expect(criteria()).toHaveProperty('thanks');
-    expect(result).toMatchObject({ topic: 'contour_lift', action: 'sent', reply: BODY });
+    expect(result).toMatchObject({ topic: 'contour_lift', action: 'sent', reply: ASK });
     expect(mocks.query.mock.calls.some(([sql]) => /INSERT INTO ai.price_dialog/.test(sql))).toBe(false);
   });
 });

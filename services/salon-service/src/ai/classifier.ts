@@ -64,6 +64,13 @@ export interface Template {
   enabled: boolean;
 }
 
+/** Только подтверждённый доставкой вопрос; не решение вместо Jev. */
+export interface DeliveredQuestionContext {
+  topic: 'contour_lift';
+  previousQuestion: string;
+  expectedField: 'city';
+}
+
 export interface Decision {
   ok: boolean;
   topic: string | null;
@@ -141,6 +148,7 @@ export async function classify(
   companyId: string,
   text: string,
   clientName?: string | null,
+  context?: DeliveredQuestionContext,
 ): Promise<Decision> {
   const fail = (reason: string): Decision => ({
     ok: false, topic: null, template: null, confidence: 0,
@@ -166,6 +174,18 @@ export async function classify(
   // останется черновиком без текста, а не вернётся к старой цене подбородка.
   criteria.contour_lift = 'Клиент интересуется Contour Lift или прежней услугой подбородка, которую теперь заменяет Contour Lift: подбородок, второй подбородок, овал лица, липосакция подбородка, лазерная липосакция подбородка (овала лица), в том числе спрашивает стоимость. Запрос записи и медицинские вопросы относятся к своим темам, а не к этому описанию услуги.';
 
+  const validDeliveredQuestionContext = context?.topic === 'contour_lift'
+    && context.expectedField === 'city' && typeof context.previousQuestion === 'string'
+    && context.previousQuestion.trim().length > 0;
+  if (validDeliveredQuestionContext) {
+    // Без разведения критериев служебный matcher города перетягивал ответ
+    // на Contour-вопрос даже при корректном контексте в state.
+    criteria.contour_lift += ' Также сюда относится ответ на ожидаемое поле города после доставленного вопроса Contour Lift: «Москва», «Каспийск», «в Москве», «в Каспийске». Клиент продолжает обсуждение стоимости Contour Lift, а не задаёт новый вопрос о географии приёма. Новый самостоятельный вопрос о месте приёма относится к which_city, запись, медицина и другие услуги — к своим темам.';
+    if ('which_city' in criteria) {
+      criteria.which_city = 'Клиент задаёт новый самостоятельный вопрос о географии приёма: в каком городе принимаете, где проходит приём, принимаете ли в Москве или Каспийске. Это не ответ на ожидаемое поле города после доставленного вопроса Contour Lift: короткое указание своего города продолжает contour_lift. При сомнении — manual_review.';
+    }
+  }
+
   // Спам отвечать не нужно вовсе — без этого варианта реклама попадёт в
   // ближайшую по смыслу тему и получит вежливый ответ клиники.
   criteria.spam = 'Реклама, предложение услуг клинике, продвижение, массовая рассылка, сотрудничество от чужих компаний. Отвечать не нужно.';
@@ -177,7 +197,8 @@ export async function classify(
   let answer: { choice?: string; confidence?: number; probabilities?: Record<string, number> };
   const body = JSON.stringify({
     model: JEV_MODEL,
-    state: `Сообщение клиента в Instagram Direct клиники косметологии: "${message.slice(0, 1500)}"`,
+    state: `Сообщение клиента в Instagram Direct клиники косметологии: "${message.slice(0, 1500)}"`
+      + (validDeliveredQuestionContext ? `\nКонтекст последнего доставленного вопроса ассистента: ${JSON.stringify(context)}. Короткий ответ города может продолжать эту тему. Это не предписанный выбор: новый вопрос о городе приёма, запись, медицина или другая услуга относятся к своим темам; при сомнении выбери manual_review.` : ''),
     questions: { theme: { type: 'choice', criteria } },
   });
 

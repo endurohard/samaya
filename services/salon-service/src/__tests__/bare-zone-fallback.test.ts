@@ -4,6 +4,7 @@
 // Любая зона из прайса, названная коротко, — продолжение ценового разговора.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 const mocks = vi.hoisted(() => ({ classify: vi.fn(), price: vi.fn() }));
+vi.mock('../ai/dialog-scenario', async () => (await import('./fixtures/dialog-scenario')).legacyScenarioFixture);
 vi.mock('../db', () => ({ pool: { query: vi.fn(async () => ({ rows: [] })) } }));
 vi.mock('../ai/classifier', async orig => ({ ...await orig<typeof import('../ai/classifier')>(), classify: mocks.classify, logDecision: vi.fn(), loadTemplates: vi.fn(async () => []) }));
 vi.mock('../ai/telegram', () => ({ notifyNeedsReply: vi.fn(async () => ({ ok: true })), sendTelegram: vi.fn(), telegramTarget: vi.fn(), tgDispatcher: vi.fn() }));

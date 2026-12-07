@@ -4,6 +4,7 @@
 // частями в том порядке, в каком написан, а текст ответа — без разметки.
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 const mocks = vi.hoisted(() => ({ query: vi.fn(async (..._a: any[]) => ({ rows: [] as any[] })), classify: vi.fn(), intro: vi.fn(async (..._a: any[]) => [] as any[]) }));
+vi.mock('../ai/dialog-scenario', async () => (await import('./fixtures/dialog-scenario')).legacyScenarioFixture);
 vi.mock('../db', () => ({ pool: { query: mocks.query } }));
 vi.mock('../ai/classifier', async orig => ({ ...await orig<typeof import('../ai/classifier')>(), classify: mocks.classify, logDecision: vi.fn(), loadTemplates: vi.fn(async () => []) }));
 vi.mock('../ai/telegram', () => ({ notifyNeedsReply: vi.fn(async () => ({ ok: true })), sendTelegram: vi.fn(), telegramTarget: vi.fn(), tgDispatcher: vi.fn() }));

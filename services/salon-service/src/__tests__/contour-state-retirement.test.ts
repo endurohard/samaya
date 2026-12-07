@@ -4,11 +4,13 @@ const mocks = vi.hoisted(() => {
   process.env.TYPESAFE_API_KEY = 'fixture-only';
   return { query: vi.fn(), notify: vi.fn(async () => ({ ok: true })) };
 });
+vi.mock('../ai/dialog-scenario', async () => (await import('./fixtures/dialog-scenario')).legacyScenarioFixture);
 vi.mock('../db', () => ({ pool: { query: mocks.query } }));
 vi.mock('../ai/telegram', () => ({ notifyNeedsReply: mocks.notify, sendTelegram: vi.fn(), telegramTarget: vi.fn(), tgDispatcher: vi.fn() }));
 vi.mock('../ai/telegram-replies', () => ({ rememberNotification: vi.fn() }));
 import router from '../routes/ai';
 import { handleMessage } from '../ai/price-dialog';
+import { parseAskTemplate } from '../ai/price';
 import type { Template } from '../ai/classifier';
 
 const template = (topic: string, extra: Partial<Template> = {}): Template => ({
@@ -70,7 +72,7 @@ describe('подтверждение с активной зоной проход
   });
   it.each(['booking', 'medical', 'contour_lift'])('выбор Jev %s не заменяется подтверждением цены', async topic => {
     pending(); choose(topic);
-    expect(await request('да, живот')).toMatchObject({ topic, reply: `DB ${topic}` });
+    expect(await request('да, живот')).toMatchObject({ topic, reply: topic === 'contour_lift' ? parseAskTemplate('').city : `DB ${topic}` });
     expect(jev).toHaveBeenCalledTimes(1);
     expect(writes()).toHaveLength(0);
   });

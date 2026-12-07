@@ -1,14 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 const mocks = vi.hoisted(() => ({ query: vi.fn(async (..._args: any[]) => ({ rows: [] as any[] })), templates: vi.fn(), classify: vi.fn(), price: vi.fn(), log: vi.fn(), policy: vi.fn(), collecting: vi.fn(), notify: vi.fn(async () => ({ ok: true })), intro: vi.fn(async (..._args: any[]) => [] as any[]) }));
+vi.mock('../ai/dialog-scenario', async () => (await import('./fixtures/dialog-scenario')).legacyScenarioFixture);
 vi.mock('../db', () => ({ pool: { query: mocks.query } }));
 vi.mock('../ai/classifier', async importOriginal => ({ ...await importOriginal<typeof import('../ai/classifier')>(), classify: mocks.classify, logDecision: mocks.log, loadTemplates: mocks.templates }));
 vi.mock('../ai/telegram', () => ({ notifyNeedsReply: mocks.notify, sendTelegram: vi.fn(), telegramTarget: vi.fn(), tgDispatcher: vi.fn() }));
 vi.mock('../ai/telegram-replies', () => ({ rememberNotification: vi.fn() }));
 vi.mock('../ai/intro', () => ({ legsIntroFor: mocks.intro, markIntroSent: vi.fn(), LEGS_INTRO_TOPIC: 'legs_intro' }));
-vi.mock('../ai/price-dialog', () => ({ handleMessage: mocks.price,
+vi.mock('../ai/price-dialog', async importOriginal => ({ ...await importOriginal<typeof import('../ai/price-dialog')>(), handleMessage: mocks.price,
   isCollecting: mocks.collecting, isCitySwitch: vi.fn(async () => false),
   loadPriceDialogPolicy: mocks.policy, isPriceDialogEnabled: vi.fn(async () => true), resetState: vi.fn(async () => {}), loadZoneCatalog: vi.fn() }));
 import router from '../routes/ai';
+import { parseAskTemplate } from '../ai/price';
 const replyHandler = (router as any).stack.find((s: any) => s.route?.path === '/reply').route.stack[1].handle;
 beforeEach(() => {
   vi.clearAllMocks();
@@ -48,7 +50,7 @@ describe('/reply: политика шаблонов', () => {
     mocks.templates.mockResolvedValue([{ id: 'contour', topic: 'contour_lift', title: 'Contour Lift',
       body: 'Одобренный текст Contour Lift', enabled: true, autosend: false }]);
     const result = await reply('+');
-    expect(result).toMatchObject({ topic: 'contour_lift', action: 'draft', reply: 'Одобренный текст Contour Lift' });
+    expect(result).toMatchObject({ topic: 'contour_lift', action: 'draft', reply: parseAskTemplate('').city });
     expect(mocks.price).not.toHaveBeenCalled();
     expect(mocks.classify).not.toHaveBeenCalled();
     expect(mocks.notify).toHaveBeenCalled();
@@ -68,7 +70,7 @@ describe('/reply: политика шаблонов', () => {
     mocks.templates.mockResolvedValue([{ id: 'contour', topic: 'contour_lift', title: 'Contour Lift',
       body: 'Одобренный текст Contour Lift', enabled, autosend }]);
     expect(await reply('+')).toMatchObject({ topic: 'contour_lift', action,
-      reply: enabled ? 'Одобренный текст Contour Lift' : null });
+      reply: enabled ? parseAskTemplate('').city : null });
     expect(mocks.price).not.toHaveBeenCalled();
     expect(mocks.log.mock.calls[0][1].template.id).toBe('contour');
   });

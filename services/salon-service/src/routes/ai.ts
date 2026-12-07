@@ -11,6 +11,8 @@ import { rememberNotification } from '../ai/telegram-replies';
 import { authenticate, requireRole, requirePermission, HttpError } from '../middleware';
 import { classify, logDecision, loadTemplates, render } from '../ai/classifier';
 import type { Decision } from '../ai/classifier';
+import { contourCityDecision, contextualContourCity } from '../ai/contour-city';
+import { loadScenario, advanceScenario, scenarioCurrent, type Scenario } from '../ai/dialog-scenario';
 import {
   handleMessage as handlePriceMessage, isCollecting, isCitySwitch, loadPriceDialogPolicy,
   resetState as resetPriceState,
@@ -40,15 +42,15 @@ const PRICE_TOPIC = process.env.AI_PRICE_TOPIC || 'liposakciya_ruk';
  * тем ведётся опросом, а не готовым текстом своего шаблона (у тех autosend
  * выключен, они остаются менеджеру для ручной отправки). Общая тема `price`
  * сюда не входит: это консультация, рассрочка и другие услуги — менеджеру.
- * Contour Lift — отдельная разрешённая шаблонная услуга вместо подбородка,
- * поэтому contour_lift и price_chin исключены из общего опросника даже в env.
+ * Contour Lift использует отдельный фиксированный городской прайс после Jev.
+ * Старое состояние подбородка и общий опрос не могут выбрать эту услугу.
  */
 const LL_PRICE_TOPICS = new Set([
   PRICE_TOPIC,
   ...(process.env.AI_LL_PRICE_TOPICS
     || 'price_belly,price_arms,arms_interest,price_all_zones')
     .split(',').map(s => s.trim()).filter(Boolean),
-// Даже устаревший env не должен перехватывать готовый ответ новой услуги.
+// Даже устаревший env не должен вернуть Contour в legacy-опрос.
 ].filter(topic => topic !== 'contour_lift' && topic !== 'price_chin'));
 
 /**
@@ -292,7 +294,17 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
       || greetingOnly;
     const leavesPriceSurvey = /(^|[^а-яё])(?:записаться|запишите|запись)(?=$|[^а-яё])/i.test(text);
     const lipoInterest = isLipoInterest(text);
-    const collecting = !!thread_id && pricePolicy.enabled && !leavesPriceSurvey && (
+    let scenario: Scenario | null = null;
+    let scenarioUnavailable = !thread_id;
+    if (thread_id) {
+      try { scenario = await loadScenario(companyId, ch, thread_id); }
+      catch (e) {
+        scenarioUnavailable = true;
+        console.warn('[ai] текущий сценарий недоступен:', (e as Error).message);
+      }
+    }
+    const protectedScenario = !!scenario && scenario.owner !== 'legacy';
+    const collecting = !scenarioUnavailable && !protectedScenario && !!thread_id && pricePolicy.enabled && !leavesPriceSurvey && (
       await isCollecting(companyId, ch, thread_id)
       || await isCitySwitch(companyId, ch, thread_id, text)
     );
@@ -300,14 +312,63 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
     // Любая новая тема сначала проходит enabled/autosend своего шаблона.
     const contextual = thread_id
       ? await contextualPlusDecision(companyId, ch, thread_id, text, client_name) : null;
+    let contourContext: Exclude<Awaited<ReturnType<typeof contextualContourCity>>, 'undelivered'> = null;
+    let contourContextUnavailable = false;
+    let contourQuestionUndelivered = false;
+    if (thread_id) {
+      try {
+        const result = await contextualContourCity(companyId, ch, thread_id, text);
+        if (result === 'undelivered') contourQuestionUndelivered = true;
+        else contourContext = result;
+      }
+      catch (e) {
+        contourContextUnavailable = true;
+        console.warn('[ai] контекст города Contour недоступен:', (e as Error).message);
+      }
+    }
+    const contourContinuationBlocked = contourContextUnavailable || contourQuestionUndelivered;
     let d: Decision;
-    if (contextual) {
+    if (contextual && !protectedScenario && !scenarioUnavailable) {
       d = contextual;
-    } else if (collecting && slotReply) {
+    } else if (collecting && slotReply && !contourContext && !contourContinuationBlocked) {
       d = { ok: true, topic: PRICE_TOPIC, template: null, confidence: 1,
         action: 'sent', reply: null, reason: null };
     } else {
-      d = await classify(companyId, text, client_name);
+      d = await classify(companyId, text, client_name, contourContext ?? undefined);
+    }
+    // Слот не является новым намерением даже при уверенном LL-решении Jev.
+    // Явная новая услуга проходит выбор Jev, а не переименовывается кодом.
+    // Проверенный ответ на приглашение — вход в Contour, хотя «+» похож на слот.
+    // Голый город и остальные слоты без этого доказательства owner не меняют.
+    const contourClaim = (!slotReply || d === contextual) && d.ok && d.topic === 'contour_lift';
+    // Не выбираем Contour вместо manual_review: ставим только запрет старого LL.
+    // Ошибка Jev на retired-зоне не является разрешением вернуться к ногам.
+    const retiredBarrier = !slotReply && (!d.ok || d.topic === 'manual_review')
+      && parsePriceZones(text).some(z => z === 'chin' || z === 'contour_lift');
+    // Выбор новой темы прерывает старый сценарий независимо от разрешения отправки.
+    const explicitIntent = contourClaim || (!slotReply && d.ok && d.confidence >= 0.85
+      && (LL_PRICE_TOPICS.has(d.topic ?? '')
+        || BOOKING_TOPICS.has(d.topic ?? '') || d.topic === 'medical'));
+    const quarantineLegacy = retiredBarrier && scenario?.owner === 'legacy';
+    const llTransition = explicitIntent && LL_PRICE_TOPICS.has(d.topic!);
+    const scenarioBlocksPrice = scenarioUnavailable || (protectedScenario && !llTransition);
+    if (scenario) {
+      const target = explicitIntent
+        ? d.topic === 'contour_lift' ? 'contour' : llTransition ? 'legacy' : 'other'
+        : quarantineLegacy ? 'other' : scenario.owner;
+      try { scenario = await advanceScenario(scenario, target, explicitIntent || quarantineLegacy); }
+      catch (e) {
+        scenarioUnavailable = true;
+        console.warn('[ai] сценарий изменился параллельно:', (e as Error).message);
+      }
+    }
+    // Доставленный вопрос информирует Jev, но не подменяет тему/уверенность/action.
+    d = await contourCityDecision(companyId, text, d, client_name, !!contourContext);
+    const ownerSlotBlocked = protectedScenario && slotReply && !contourContext;
+    if (scenarioUnavailable || ownerSlotBlocked || contourContinuationBlocked) {
+      d = { ...d, action: 'draft', reply: null, reason: contourContextUnavailable
+        ? 'контекст города недоступен — нужен администратор'
+        : 'доставка текущего вопроса Contour не подтверждена — нужен администратор' };
     }
     // Зона в подтверждении уже прошла Jev. Только при manual_review/ошибке
     // возвращаем прежний безопасный разбор ответа на реально заданный вопрос;
@@ -317,12 +378,15 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
       && isLipoInterest(text.replace(confirmPrefix, '').replace(/(^|[^а-яё])(?:теперь|уже|сейчас)(?=$|[^а-яё])/giu, '$1 '))
       && !!(await loadPriceState(companyId, ch, thread_id!)).confirmAskedAt;
     const fallback = unresolved && (lipoInterest || activeConfirmation);
+    // Черновик нельзя снова превратить в старую цену через LL-опросник:
+    // блокируем и расчёт, и запись state, а не только финальную отправку.
     const usePrice = thread_id && pricePolicy.enabled && !leavesPriceSurvey && !contextual
-      && d.action !== 'skipped' && (LL_PRICE_TOPICS.has(d.topic ?? '') || fallback);
+      && !scenarioBlocksPrice && !scenarioUnavailable && !contourContinuationBlocked && d.action !== 'skipped' && (LL_PRICE_TOPICS.has(d.topic ?? '') || fallback);
     if (usePrice) {
       const out = await handlePriceMessage({
         companyId, channel: ch, threadId: thread_id!, text, fresh: !collecting,
-      });
+        scenarioVersion: scenario?.version,
+      }).catch((e): PriceOutcome => ({ kind:'handover', reply:null, reason:`опрос недоступен — ${(e as Error).message}` }));
       if (out.kind !== 'none') {
         const base = d;
         d = priceOutcomeToDecision(out, base);
@@ -345,6 +409,10 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
           return 'не удалось проверить, ведёт ли диалог администратор — нужен администратор';
         });
       if (why) d = { ...d, action: 'draft', reason: why };
+    }
+    if (scenario) {
+      const current = !scenarioUnavailable && await scenarioCurrent(scenario).catch(() => false);
+      if (!current) d = { ...d, action:'draft', reply:null, reason:'текущий сценарий не подтверждён — нужен администратор' };
     }
     await logDecision(companyId, d, {
       channel: channel ?? 'instagram',
@@ -952,7 +1020,7 @@ router.post('/try', manage, async (req: ExpressRequest, res, next) => {
     }).parse(req.body);
 
     const companyId = req.auth!.company_id;
-    const d = await classify(companyId, text, client_name);
+    const d = await contourCityDecision(companyId, text, await classify(companyId, text, client_name), client_name);
 
     // Та же развилка, что в /reply: классификатор не понял тему, но
     // сообщение похоже на интерес к услуге — ведём в опросник цены.

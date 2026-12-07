@@ -102,13 +102,16 @@ export async function isPriceDialogEnabled(companyId: string): Promise<boolean> 
  * возвращаем встроенный прайс. Но причину пишем в лог, иначе «правлю цены
  * в админке, а ассистент называет старые» превратится в долгий поиск.
  *
+ * Для Contour вызывающий код задаёт strict: отсутствие DB-каталога не
+ * разрешает встроенную цену. Остальные услуги сохраняют прежний контракт.
+ *
  * Зона с `by_weight`, у которой нет ни одной ступени, пропускается: иначе
  * `steps!.find` в zonePrice упадёт на боевом вопросе. Такая строка —
  * результат незавершённой правки в админке, и правильная реакция на неё —
  * считать зону отсутствующей (вопрос уйдёт администратору), а не ронять
  * весь ответ.
  */
-export async function loadZoneCatalog(companyId: string): Promise<ZoneCatalog> {
+export async function loadZoneCatalog(companyId: string, strict = false): Promise<ZoneCatalog> {
   try {
     const { rows: zrows } = await pool.query(
       `SELECT zone_key, title, by_weight, price_kaspiysk, price_moscow, note
@@ -117,7 +120,7 @@ export async function loadZoneCatalog(companyId: string): Promise<ZoneCatalog> {
         ORDER BY sort_order, title`,
       [companyId],
     );
-    if (!zrows.length) return BUILTIN_ZONES;
+    if (!zrows.length) return strict ? new Map() : BUILTIN_ZONES;
 
     const { rows: srows } = await pool.query(
       `SELECT zone_key, max_weight, price_kaspiysk, price_moscow
@@ -157,10 +160,10 @@ export async function loadZoneCatalog(companyId: string): Promise<ZoneCatalog> {
         note: z.note ?? undefined,
       } as Zone);
     }
-    return catalog.size ? catalog : BUILTIN_ZONES;
+    return catalog.size || strict ? catalog : BUILTIN_ZONES;
   } catch (e) {
-    console.error('[AI][цена] прайс не прочитан, беру встроенный:', (e as Error).message);
-    return BUILTIN_ZONES;
+    console.error('[AI][цена] прайс не прочитан:', (e as Error).message);
+    return strict ? new Map() : BUILTIN_ZONES;
   }
 }
 
@@ -300,22 +303,26 @@ export async function loadState(
 }
 
 async function saveState(
-  companyId: string, channel: string, threadId: string, s: DialogState,
+  companyId: string, channel: string, threadId: string, s: DialogState, scenarioVersion?: string,
 ): Promise<void> {
-  await pool.query(
-    `INSERT INTO ai.price_dialog
+  const written = await pool.query(
+    `WITH scenario_fence AS (SELECT version,owner FROM ai.dialog_scenario
+       WHERE company_id=$1 AND channel=$2 AND thread_id=$3 FOR UPDATE)
+     INSERT INTO ai.price_dialog
        (company_id, channel, thread_id, city, weight, zones, armpits,
         pubis_belly, quoted_at, asked_at, confirm_asked_at,
         prior_city, prior_weight, prior_at, updated_at)
-     VALUES ($1,$2,$3,$4::text,$5::numeric,$6,$7,$8,$9,$10,$11,
+     SELECT $1,$2,$3,$4::text,$5::numeric,$6,$7,$8,$9,$10,$11,
              -- Те же $4/$5 идут и в снимок. Явные типы обязательны: один и
              -- тот же параметр в двух местах списка VALUES Postgres вывести
              -- не может и падает с «could not determine data type».
              $4::text, $5::numeric,
              CASE WHEN $4::text IS NOT NULL OR $5::numeric IS NOT NULL
                   THEN now() END,
-             now())
-     ON CONFLICT (company_id, channel, thread_id) DO UPDATE SET
+             now()
+             WHERE ($12::bigint IS NULL AND NOT EXISTS (SELECT 1 FROM scenario_fence WHERE owner <> 'legacy'))
+                OR EXISTS (SELECT 1 FROM scenario_fence WHERE version=$12::bigint AND owner='legacy')
+             ON CONFLICT (company_id, channel, thread_id) DO UPDATE SET
        -- Живое состояние пишем КАК ЕСТЬ, включая NULL: требование владельца
        -- «новый вопрос — уточнить город и вес заново» выполняется только
        -- если их реально можно очистить. COALESCE здесь молча возвращал
@@ -339,9 +346,11 @@ async function saveState(
        updated_at = now()`,
     [
       companyId, channel, threadId, s.city, s.weight, s.zones,
-      s.armpits, s.pubisBelly, s.quotedAt, s.askedAt, s.confirmAskedAt,
+      s.armpits, s.pubisBelly, s.quotedAt, s.askedAt, s.confirmAskedAt, scenarioVersion ?? null,
     ],
   );
+  // Нулевая запись — устаревший запрос, а не успешное сохранение опроса.
+  if (written.rowCount === 0) throw new Error('текущий сценарий изменился');
 }
 
 /** Забыть разговор — например, администратор вмешался вручную. */
@@ -486,6 +495,7 @@ export async function handleMessage(opts: {
   text: string;
   /** true — вопрос о цене распознан классификатором (первое сообщение). */
   fresh: boolean;
+  scenarioVersion?: string;
 }): Promise<PriceOutcome> {
   const { companyId, channel, threadId, text, fresh } = opts;
   let prev = await loadState(companyId, channel, threadId);
@@ -694,7 +704,7 @@ export async function handleMessage(opts: {
     next.confirmAskedAt = new Date();
     // askedAt не ставим: вопросы о городе и весе ещё не задавались, и при
     // ответе «нет» клиент должен получить их полным списком.
-    await saveState(companyId, channel, threadId, next);
+    await saveState(companyId, channel, threadId, next, opts.scenarioVersion);
     const parts: string[] = [];
     if (prev.priorCity) parts.push(`город — ${CITY_TITLE[prev.priorCity]}`);
     if (priorWeightUseful) {
@@ -718,7 +728,7 @@ export async function handleMessage(opts: {
     // Отмечаем, что вопросы заданы: следующее сообщение клиента («Москва»)
     // должно попасть в этот модуль, а не выглядеть новым разговором.
     next.askedAt = new Date();
-    await saveState(companyId, channel, threadId, next);
+    await saveState(companyId, channel, threadId, next, opts.scenarioVersion);
     // Ничего нового не узнали и вопросы уже задавали — не повторяем их по
     // кругу: клиент мог написать «ну так сколько?», и третий одинаковый
     // ответ выглядит как неисправный бот. Отдаём администратору.
@@ -785,7 +795,7 @@ export async function handleMessage(opts: {
   }
 
   next.quotedAt = new Date();
-  await saveState(companyId, channel, threadId, next);
+  await saveState(companyId, channel, threadId, next, opts.scenarioVersion);
   const zonesText = zones.map(z => zoneTitle(z, catalog)).join(', ');
   // Приветствие — первая строка шаблона вопросов («Здравствуйте 🌹»): его
   // правит владелец, и бот здоровается одинаково в обоих сценариях.
