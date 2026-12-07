@@ -20,6 +20,7 @@
 //    нельзя смешивать в одном статусе, иначе сервис будет бесконечно
 //    переподнимать браузер на экране «подтвердите, что это вы».
 import puppeteer from 'puppeteer-core';
+import { transportAllowed, isManualContext } from './auto-reply-policy.js';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -502,29 +503,42 @@ class InstagramManager {
    * к нему чувствителен сильнее, чем WhatsApp.
    */
   async sendToThread(threadId, text, opts = {}) {
+    const manual = isManualContext(opts.context, { kind: 'dm', id: threadId });
     if (TEST_MODE) {
       console.log(`[IG][ТЕСТ] не отправлено в ${threadId}: ${text}`);
       return { ok: true, test_mode: true };
     }
     if (!this.isReady || !this.page) throw new Error('Instagram не готов');
-    const id = String(threadId).replace(/[^0-9]/g, '');
+    const id = typeof threadId === 'string' && /^\d+$/.test(threadId) ? threadId : '';
     if (!id) throw new Error('неверный thread_id');
     const body = String(text || '').trim();
     if (!body) throw new Error('пустое сообщение');
 
     return this._enqueue(async () => {
       const page = this.page;
-      if (!this.page.url().includes(`/direct/t/${id}`)) {
-        await this.page.goto(`https://www.instagram.com/direct/t/${id}/`,
+      // Подстрока принимала 123456 за 123: политика проверяла одного клиента,
+      // а Enter уходил другому. Origin и pathname связывают браузер с target.
+      const matchesRecipient = () => {
+        try {
+          const url = new URL(page.url());
+          return url.origin === 'https://www.instagram.com'
+            && url.pathname === `/direct/t/${id}/`
+            && this.page === page;
+        } catch { return false; }
+      };
+      if (!matchesRecipient()) {
+        await page.goto(`https://www.instagram.com/direct/t/${id}/`,
           { waitUntil: 'domcontentloaded', timeout: 45_000 });
         await sleep(rnd(2500, 4000));
       }
+
+      if (!matchesRecipient()) return { ok: false, blocked: true };
 
       // Белый список проверяем по нику собеседника, прочитанному со страницы
       // уже открытого диалога: thread_id сам по себе ничего не говорит о том,
       // кому уйдёт сообщение.
       if (ALLOWLIST.length) {
-        const who = await this.page.evaluate(() => {
+        const who = await page.evaluate(() => {
           const h = document.querySelector('header') || document;
           const link = [...h.querySelectorAll('a[href^="/"]')]
             .map(a => a.getAttribute('href'))
@@ -536,22 +550,24 @@ class InstagramManager {
         }
       }
 
-      await this.page.waitForSelector(COMPOSE_SELECTOR, { timeout: 20_000 });
-      const input = await this.page.$(COMPOSE_SELECTOR);
+      await page.waitForSelector(COMPOSE_SELECTOR, { timeout: 20_000 });
+      if (!matchesRecipient()) return { ok: false, blocked: true };
+      const input = await page.$(COMPOSE_SELECTOR);
+      if (!matchesRecipient()) return { ok: false, blocked: true };
       if (!input) throw new Error('поле ввода не найдено');
       const readComposer = () => input.evaluate(el => {
         if (!el.isConnected) throw new Error('поле ввода заменено');
         return el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' ? el.value : el.textContent;
       });
       // Чужой ручной черновик не наш: автоответ не дописывает и не стирает его.
-      if (opts.beforeSend && (await readComposer()) !== '') return { ok: false, blocked: true };
+      if (!manual && (await readComposer()) !== '') return { ok: false, blocked: true };
       await input.click();
       await sleep(rnd(300, 700));
 
       // Переносы строк в Direct отправляют сообщение, поэтому многострочный
       // текст склеиваем в абзацы через пробел, а не шлём Enter внутри текста.
       const flat = body.replace(/\s*\n+\s*/g, ' ').trim();
-      let ownsComposer = !!opts.beforeSend;
+      let ownsComposer = !manual;
       let policyBlocked = false;
       try {
         for (const ch of flat) {
@@ -560,14 +576,22 @@ class InstagramManager {
         }
         await sleep(rnd(400, 900));
         // За очередь, навигацию и набор политика могла измениться: последний
-        // допуск нужен у самого Enter, а ручные вызовы остаются без callback.
-        if (opts.beforeSend && !(await opts.beforeSend())) {
+        // допуск нужен у самого Enter; исключение даёт только capability,
+        // а optional callback может лишь дополнительно запретить отправку.
+        if (!matchesRecipient()
+            || (opts.beforeSend && !(await opts.beforeSend()))
+            || !(await transportAllowed({ kind: 'dm', id: threadId }, { context: opts.context }))
+            // Await политики отдаёт управление: перед Enter снова связываем URL.
+            || !matchesRecipient()) {
           policyBlocked = true;
           return { ok: false, blocked: true };
         }
         await page.keyboard.press('Enter');
         ownsComposer = false;
       } finally {
+        // Ручной draft не принадлежит автоматике: при потере адресата его
+        // не стираем, но и не оставляем доступным следующему live Enter/клику.
+        if (manual && !matchesRecipient()) this._unsafeComposerPages.add(page);
         if (ownsComposer) {
           // Очистка — часть той же очереди, в том числе при исключении guard
           // или частичном наборе. До подтверждения пустоты страница закрыта.
@@ -601,7 +625,7 @@ class InstagramManager {
       // Подтверждение отправки: текст должен появиться последним исходящим.
       // Без проверки сервис отчитается об успехе даже когда Instagram молча
       // отклонил сообщение (лимит, ограничение аккаунта).
-      const confirmed = await this.page.evaluate((sent) => {
+      const confirmed = await page.evaluate((sent) => {
         const t = (document.body.innerText || '');
         return t.includes(sent.slice(0, Math.min(40, sent.length)));
       }, flat);
@@ -635,17 +659,19 @@ class InstagramManager {
     return this.page.screenshot({ encoding: 'base64', type: 'png' });
   }
 
-  async clickAt(x, y) {
+  async clickAt(x, y, opts = {}) {
     if (!this.page) throw new Error('страница не поднята');
     return this._enqueue(async () => {
+      if (!(await transportAllowed({ kind: 'live', id: 'page' }, opts))) return { ok: false, blocked: true };
       await this.page.mouse.click(x, y);
       return { ok: true, x, y };
     });
   }
 
-  async typeText(text, pressEnter = false) {
+  async typeText(text, pressEnter = false, opts = {}) {
     if (!this.page) throw new Error('страница не поднята');
     return this._enqueue(async () => {
+      if (!(await transportAllowed({ kind: 'live', id: 'page' }, opts))) return { ok: false, blocked: true };
       for (const ch of String(text)) {
         await this.page.keyboard.type(ch, { delay: 0 });
         await sleep(rnd(18, 60));

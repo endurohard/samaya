@@ -6,6 +6,7 @@
 // (флаг нужен для mock.module; в npm test он уже указан).
 import { test, mock, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+process.env.DEFAULT_COMPANY_ID = 'policy-fixture';
 
 process.env.INSTAGRAM_AUTOREPLY = 'true';
 process.env.INSTAGRAM_REPLY_DELAY_MS = '30';
@@ -28,7 +29,15 @@ mock.module('../src/store.js', {
     linkThreadToClient: async () => {},
     threadHasName: async () => true,
     threadUsername: async () => username,
-    channelSettings: async () => { if (policy instanceof Error) throw policy; return policy; },
+    pool: { query: async sql => {
+    if (sql.includes('ai.channel_settings')) {
+      if (policy instanceof Error) throw policy;
+      return { rows: [{ test_mode: policy.testMode, test_users: policy.testUsers }] };
+    }
+    if (username instanceof Error) throw username;
+    return { rows: [{ username }] };
+  } },
+  channelSettings: async () => { if (policy instanceof Error) throw policy; return policy; },
     markBot: async (threadId, body) => { calls.mark.push(body); return 1; },
   },
 });

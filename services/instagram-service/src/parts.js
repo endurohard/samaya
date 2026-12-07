@@ -10,14 +10,14 @@
 // только по публичной ссылке, поэтому файл копируется в outbox и
 // отдаётся подписанной ссылкой с коротким сроком — тем же механизмом,
 // что и вложение, отправленное администратором из админки.
-import { AUTO_REPLY_BLOCKED } from './auto-reply-policy.js';
+import { AUTO_REPLY_BLOCKED, transportAllowed } from './auto-reply-policy.js';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sendMessage, sendMediaMessage, uploadAttachment } from './graph.js';
 import {
-  saveOutgoingMedia, saveMessages, upsertThread,
+  pool, saveOutgoingMedia, saveMessages,
   cachedAttachment, rememberAttachment, forgetAttachment,
 } from './store.js';
 
@@ -97,7 +97,7 @@ async function assetBytes(name) {
  * mtime файла — заменили картинку, ключ сменился сам, и старый id не
  * подставится вместо новой схемы.
  */
-async function sendAsset(threadId, name, beforeSend) {
+async function sendAsset(threadId, name, opts) {
   const found = await assetBytes(name);
   if (!found) return { ok: false, error: `картинка «${name}» не найдена` };
 
@@ -113,8 +113,8 @@ async function sendAsset(threadId, name, beforeSend) {
     console.log(`[IG][части] картинка «${name}» загружена в Meta (id ${attachmentId})`);
   }
 
-  if (beforeSend && !(await beforeSend())) return AUTO_REPLY_BLOCKED;
-  let r = await sendMediaMessage(threadId, { attachmentId }, 'image', { beforeSend });
+  if (!(await transportAllowed({ kind: 'dm', id: threadId }, opts))) return AUTO_REPLY_BLOCKED;
+  let r = await sendMediaMessage(threadId, { attachmentId }, 'image', opts);
 
   // Закэшированный id Meta может перестать принимать (истёк на её
   // стороне). Это не повод терять сообщение: забываем id и отправляем
@@ -122,9 +122,9 @@ async function sendAsset(threadId, name, beforeSend) {
   if (!r.ok && /attachment|upload|invalid/i.test(r.error || '')) {
     console.warn(`[IG][части] id вложения «${name}» отвергнут (${r.error}) — отправляю файлом`);
     await forgetAttachment(key).catch(() => {});
-    if (beforeSend && !(await beforeSend())) return AUTO_REPLY_BLOCKED;
+    if (!(await transportAllowed({ kind: 'dm', id: threadId }, opts))) return AUTO_REPLY_BLOCKED;
     r = await sendMediaMessage(threadId,
-      { buf: found.buf, mime: found.mime, name: `${name}.jpg` }, 'image', { beforeSend });
+      { buf: found.buf, mime: found.mime, name: `${name}.jpg` }, 'image', opts);
   }
   if (!r.ok) return r;
 
@@ -141,15 +141,15 @@ async function sendAsset(threadId, name, beforeSend) {
  * продолжать после обрыва нельзя — клиент получит текст «выше показали 7
  * зон» без самих фотографий, то есть бессмыслицу.
  */
-// Guard передаёт только ассистент: ручные шаблоны менеджера не ограничиваем.
-export async function sendParts(threadId, parts, clientId, { beforeSend } = {}) {
+// Контекст ручного шаблона сохраняется на каждой части и fallback.
+export async function sendParts(threadId, parts, clientId, opts = {}) {
   let sent = 0;
   for (const p of parts) {
     if (sent) await sleep(rnd(1500, 3500));
-    if (beforeSend && !(await beforeSend())) return { ...AUTO_REPLY_BLOCKED, sent };
+    if (!(await transportAllowed({ kind: 'dm', id: threadId }, opts))) return { ...AUTO_REPLY_BLOCKED, sent };
 
     if (p.type === 'text') {
-      const r = await sendMessage(threadId, p.text, { beforeSend });
+      const r = await sendMessage(threadId, p.text, opts);
       if (!r.ok) return { ...r, sent };
       await saveMessages(threadId, [{
         from_me: true, body: p.text, stamp: new Date().toISOString(),
@@ -159,7 +159,7 @@ export async function sendParts(threadId, parts, clientId, { beforeSend } = {}) 
     }
 
     if (p.type === 'image') {
-      const r = await sendAsset(threadId, p.asset, beforeSend);
+      const r = await sendAsset(threadId, p.asset, opts);
       if (!r.ok) return { ...r, sent };
       await saveMessages(threadId, [{
         from_me: true, body: '', stamp: new Date().toISOString(),
@@ -174,9 +174,13 @@ export async function sendParts(threadId, parts, clientId, { beforeSend } = {}) 
   return { ok: true, sent };
 }
 
-/** Убедиться, что диалог есть в базе, и получить client_id для записи. */
+/** Только читаем привязку: подготовка отправки не должна менять превью и unread при отказе. */
 export async function threadClientId(threadId) {
-  return upsertThread({
-    thread_id: threadId, unread: 0, last_body: '[вложение]', last_at: new Date(),
-  });
+  const companyId = process.env.DEFAULT_COMPANY_ID || '';
+  if (!companyId) return null;
+  const { rows } = await pool.query(
+    'SELECT client_id FROM instagram.threads WHERE company_id = $1 AND thread_id = $2',
+    [companyId, threadId],
+  );
+  return rows[0]?.client_id || null;
 }

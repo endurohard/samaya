@@ -16,6 +16,7 @@
 // тем, кто сам обращался недавно; старым диалогам Meta может отказать. Это
 // нормально и не повод останавливать кампанию: такие получатели помечаются
 // отдельной причиной, а не считаются сбоем.
+import { autoReplyAllowed, AUTO_REPLY_BLOCKED } from './auto-reply-policy.js';
 import { upsertThread, saveMessages, alreadySent, sentSince, markAuthor, authorName } from './store.js';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -260,7 +261,15 @@ export class Campaign {
 
         let ok = false;
         let via = 'graph_api';
-        const api = await this.sendViaApi(r.thread_id, body);
+        // Даже JWT инициатора не превращает фоновую рассылку в ручной ответ.
+        const opts = { beforeSend: () => autoReplyAllowed(r.thread_id) };
+        const blocked = result => {
+          this.state.blocked.push({ thread_id: r.thread_id, username: r.username, error: result.reason || AUTO_REPLY_BLOCKED.reason });
+          this.state.skipped++;
+        };
+        if (!(await opts.beforeSend())) { blocked(AUTO_REPLY_BLOCKED); continue; }
+        const api = await this.sendViaApi(r.thread_id, body, opts);
+        if (api?.blocked) { blocked(api); continue; }
         if (api?.ok) {
           ok = true;
         } else {
@@ -281,7 +290,9 @@ export class Campaign {
             await this._waitAbortable(rnd(5000, 15_000));
             continue;
           }
-          const res = await this.ig.sendToThread(r.thread_id, body);
+          if (!(await opts.beforeSend())) { blocked(AUTO_REPLY_BLOCKED); continue; }
+          const res = await this.ig.sendToThread(r.thread_id, body, opts);
+          if (res?.blocked) { blocked(res); continue; }
           ok = !!res?.ok;
           via = 'browser';
         }

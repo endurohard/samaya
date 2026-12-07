@@ -1,15 +1,20 @@
 // Проверяем реальный Graph wrapper, fetch — только локальная фикстура.
 import { test, mock, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+process.env.DEFAULT_COMPANY_ID = 'graph-fixture';
 let allowed, requests, credentialRead, networkFailure;
 mock.module('../src/store.js', { namedExports: {
-  pool: { query: async () => { await credentialRead(); return { rows: [{ token: 'fixture', meta: { host: 'graph.instagram.com' } }] }; } },
+  pool: { query: async sql => {
+    if (sql.includes('integration_credentials')) { await credentialRead(); return { rows: [{ token: 'fixture', meta: { host: 'graph.instagram.com' } }] }; }
+    if (sql.includes('channel_settings')) return { rows: [{ test_mode: !allowed, test_users: [] }] };
+    return { rows: [{ username: 'client' }] };
+  } },
   channelSettings: async () => ({ testMode: !allowed, testUsers: [] }),
   threadUsername: async () => 'client',
 } });
 mock.module('undici', { namedExports: { Agent: class {}, ProxyAgent: class {} } });
 const { sendMessage, sendMediaMessage } = await import('../src/graph.js');
-const { autoReplyAllowed } = await import('../src/auto-reply-policy.js');
+const { autoReplyAllowed, createManualContext } = await import('../src/auto-reply-policy.js');
 const options = { beforeSend: () => autoReplyAllowed('fixture') };
 beforeEach(() => {
   allowed = true; requests = 0; credentialRead = async () => {}; networkFailure = false;
@@ -36,9 +41,10 @@ for (const [label, send] of [
     const r = await send(options);
     assert.equal(requests, 1); assert.equal(r.blocked, true);
   });
-  test(label + ': ручной транспорт без guard остаётся доступен', async () => {
+  test(label + ': ручной транспорт с capability остаётся доступен', async () => {
     allowed = false;
-    const r = await send();
+    const context = createManualContext({ companyId: process.env.DEFAULT_COMPANY_ID, actorId: 'staff', target: { kind: 'dm', id: 'fixture' } });
+    const r = await send({ context });
     assert.equal(requests, 1); assert.equal(r.ok, true);
   });
 }

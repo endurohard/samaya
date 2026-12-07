@@ -1,6 +1,7 @@
 // Транспорт и БД подменены: реальные части и guard, никаких запросов Meta.
 import { test, mock, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+process.env.DEFAULT_COMPANY_ID = 'policy-fixture';
 import { setTimeout as wait } from 'node:timers/promises';
 process.env.INSTAGRAM_AUTOREPLY = 'true';
 process.env.INSTAGRAM_REPLY_DELAY_MS = '1';
@@ -8,6 +9,14 @@ process.env.INSTAGRAM_REPLY_JITTER_MS = '0';
 let notices = [], marks = [], cleared = 0;
 let policy, username, calls, onText, onUpload, onMedia;
 mock.module('../src/store.js', { namedExports: {
+  pool: { query: async sql => {
+    if (sql.includes('ai.channel_settings')) {
+      if (policy instanceof Error) throw policy;
+      return { rows: [{ test_mode: policy.testMode, test_users: policy.testUsers }] };
+    }
+    if (username instanceof Error) throw username;
+    return { rows: [{ username }] };
+  } },
   channelSettings: async () => { if (policy instanceof Error) throw policy; return policy; },
   threadUsername: async () => { if (username instanceof Error) throw username; return username; },
   saveOutgoingMedia: async () => ({ rel: 'test.jpg', mime: 'image/jpeg', size: 1 }),
@@ -19,18 +28,18 @@ mock.module('../src/store.js', { namedExports: {
   cachedAttachment: async () => null, rememberAttachment: async () => {}, forgetAttachment: async () => {},
 } });
 mock.module('../src/graph.js', { namedExports: {
-  sendMessage: async (id, text) => { calls.text.push(text); await onText(); return { ok: true }; },
+  sendMessage: async (id, text, opts) => { calls.opts.push(opts); calls.text.push(text); await onText(); return { ok: true }; },
   fetchProfile: async () => null,
   uploadAttachment: async () => { await onUpload(); return { ok: true, attachmentId: 'fixture' }; },
-  sendMediaMessage: async () => { calls.media++; return onMedia(); },
+  sendMediaMessage: async (...args) => { calls.opts.push(args[3]); calls.media++; return onMedia(); },
 } });
 const { sendParts } = await import('../src/parts.js');
-const { autoReplyAllowed } = await import('../src/auto-reply-policy.js');
+const { autoReplyAllowed, createManualContext } = await import('../src/auto-reply-policy.js');
 const { handleMessages, replyQueueSize } = await import('../src/webhook.js');
 const options = { beforeSend: () => autoReplyAllowed('fixture') };
 beforeEach(() => {
   policy = { testMode: false, testUsers: [] }; username = 'client';
-  calls = { text: [], media: 0, saved: [] };
+  calls = { text: [], media: 0, saved: [], opts: [] };
   onText = async () => {}; onUpload = async () => {}; onMedia = () => ({ ok: true });
   mock.method(globalThis, 'setTimeout', fn => { queueMicrotask(fn); return 0; });
 });
@@ -53,9 +62,11 @@ test('fallback фото повторно проверяет политику п�
   const r = await sendParts('fixture', [{ type: 'image', asset: 'legs-zones-front' }], null, options);
   assert.equal(calls.media, 1); assert.equal(r.blocked, true); assert.equal(r.sent, 0);
 });
-test('ручной sendParts без guard не ограничивается обкаткой', async () => {
+test('ручной sendParts с capability передаёт контекст тексту и фото', async () => {
   policy = { testMode: true, testUsers: [] };
-  const r = await sendParts('fixture', [{ type: 'text', text: 'ручной' }, { type: 'image', asset: 'legs-zones-front' }]);
+  const context = createManualContext({ companyId: process.env.DEFAULT_COMPANY_ID, actorId: 'staff', target: { kind: 'dm', id: 'fixture' } });
+  const r = await sendParts('fixture', [{ type: 'text', text: 'ручной' }, { type: 'image', asset: 'legs-zones-front' }], null, { context });
+  assert.ok(calls.opts.every(opts => opts?.context === context));
   assert.equal(r.ok, true); assert.equal(r.sent, 2); assert.equal(calls.media, 1);
 });
 for (const [label, p, who, allowed] of [
@@ -95,4 +106,19 @@ test('после фото удаление аккаунта из списка о
   const r = await sendParts('fixture', [{ type: 'image', asset: 'legs-zones-front' }, { type: 'text', text: '2' }], null, options);
   assert.equal(r.blocked, true); assert.equal(r.sent, 1);
   assert.equal(calls.media, 1); assert.deepEqual(calls.text, []);
+});
+test('ручное фото: capability сохраняется при invalid attachment → multipart fallback', async () => {
+  policy = { testMode: true, testUsers: [] };
+  const context = createManualContext({ companyId: process.env.DEFAULT_COMPANY_ID, actorId: 'staff', target: { kind: 'dm', id: 'fixture' } });
+  onMedia = () => calls.media === 1 ? { ok: false, error: 'invalid attachment' } : { ok: true };
+  const result = await sendParts('fixture', [{ type: 'image', asset: 'legs-zones-front' }], null, { context });
+  assert.equal(result.ok, true); assert.equal(calls.media, 2);
+  assert.ok(calls.opts.every(opts => opts.context === context));
+});
+test('части без hook тоже auto: никакого text/image/upstream upload вне whitelist', async () => {
+  policy = { testMode: true, testUsers: [] };
+  let uploads = 0; onUpload = async () => { uploads++; };
+  const result = await sendParts('fixture', [{ type: 'text', text: 'denied' }, { type: 'image', asset: 'legs-zones-front' }]);
+  assert.equal(result.blocked, true); assert.equal(result.sent, 0);
+  assert.deepEqual(calls.text, []); assert.equal(calls.media, 0); assert.equal(uploads, 0);
 });

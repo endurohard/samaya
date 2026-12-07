@@ -14,7 +14,8 @@
  * читатель ровно один — этот цикл.
  */
 import { pool } from '../db';
-import { tgDispatcher } from './telegram';
+import { tgDispatcher, telegramTarget } from './telegram';
+import { telegramManualProof, type TelegramManualIntent } from './telegram-manual-proof';
 
 const COMPANY_ID = process.env.DEFAULT_COMPANY_ID || '';
 const IG_URL = process.env.INSTAGRAM_SERVICE_URL || 'http://instagram-service:3010';
@@ -24,6 +25,7 @@ const WA_TOKEN = process.env.WHATSAPP_INTERNAL_TOKEN || process.env.INTERNAL_TOK
 
 /** Код быстрого шаблона: ответ менеджера из одних цифр. */
 const SHORTCUT_RE = /^[0-9]{1,8}$/;
+type ManualProof = (operation: string, body: string | Buffer) => Promise<string>;
 
 let timer: NodeJS.Timeout | null = null;
 
@@ -78,6 +80,7 @@ async function setCursor(id: number): Promise<void> {
  */
 async function deliverMedia(
   tok: string, channel: string, threadKey: string, fileId: string, mime: string,
+  proof: ManualProof,
 ): Promise<string | null> {
   if (channel !== 'instagram') return 'канал пока не поддержан';
   try {
@@ -96,26 +99,28 @@ async function deliverMedia(
       `${IG_URL}/api/instagram/send-media?thread_id=${encodeURIComponent(threadKey)}`,
       {
         method: 'POST',
-        headers: { 'Content-Type': mime, 'X-Internal-Token': IG_TOKEN },
+        headers: { 'Content-Type': mime, 'X-Internal-Token': IG_TOKEN,
+          'X-Instagram-Manual-Proof': await proof('/api/instagram/send-media', buf) },
         body: buf,
         signal: AbortSignal.timeout(90_000),
       },
     );
     if (!r.ok) {
-      const b = await r.text().catch(() => '');
-      return `сервис Instagram ответил ${r.status}: ${b.slice(0, 160)}`;
+      return `сервис Instagram ответил ${r.status}`;
     }
     return null;
   } catch (e) {
-    return (e as Error).message;
+    return 'Не удалось отправить ответ: ошибка транспорта или подписи';
   }
 }
 
 /** Отправить ответ менеджера в канал клиента. */
-async function deliver(channel: string, threadKey: string, text: string): Promise<string | null> {
+async function deliver(channel: string, threadKey: string, text: string, proof: ManualProof): Promise<string | null> {
   const wa = channel === 'whatsapp';
   if (channel !== 'instagram' && !wa) return 'канал пока не поддержан';
   try {
+    const body = JSON.stringify(wa ? { phone: threadKey, message: text } : { thread_id: threadKey, message: text });
+    const proofHeaders: Record<string, string> = wa ? {} : { 'X-Instagram-Manual-Proof': await proof('/api/instagram/send', body) };
     const r = await fetch(
       wa ? `${WA_URL}/api/whatsapp/send` : `${IG_URL}/api/instagram/send`,
       {
@@ -126,20 +131,18 @@ async function deliver(channel: string, threadKey: string, text: string): Promis
           // внутренний токен в этом заголовке, а Bearer разбирает как JWT
           // пользователя и отвечает 401 unauthorized.
           'X-Internal-Token': wa ? WA_TOKEN : IG_TOKEN,
+          ...proofHeaders,
         },
-        body: JSON.stringify(wa
-          ? { phone: threadKey, message: text }
-          : { thread_id: threadKey, message: text }),
+        body,
         signal: AbortSignal.timeout(25_000),
       },
     );
     if (!r.ok) {
-      const b = await r.text().catch(() => '');
-      return `сервис ${wa ? 'WhatsApp' : 'Instagram'} ответил ${r.status}: ${b.slice(0, 120)}`;
+      return `сервис ${wa ? 'WhatsApp' : 'Instagram'} ответил ${r.status}`;
     }
     return null;
   } catch (e) {
-    return (e as Error).message;
+    return 'Не удалось отправить ответ: ошибка транспорта или подписи';
   }
 }
 
@@ -152,10 +155,13 @@ async function deliver(channel: string, threadKey: string, text: string): Promis
  */
 async function deliverShortcut(
   channel: string, threadKey: string, code: string,
+  proof: ManualProof,
 ): Promise<{ why: string | null; title?: string; sent?: number }> {
   const wa = channel === 'whatsapp';
   if (channel !== 'instagram' && !wa) return { why: 'канал пока не поддержан' };
   try {
+    const body = JSON.stringify(wa ? { phone: threadKey, code } : { thread_id: threadKey, code });
+    const proofHeaders: Record<string, string> = wa ? {} : { 'X-Instagram-Manual-Proof': await proof('/api/instagram/send-shortcut', body) };
     const r = await fetch(
       wa ? `${WA_URL}/api/whatsapp/send-shortcut` : `${IG_URL}/api/instagram/send-shortcut`,
       {
@@ -163,18 +169,17 @@ async function deliverShortcut(
         headers: {
           'Content-Type': 'application/json',
           'X-Internal-Token': wa ? WA_TOKEN : IG_TOKEN,
+          ...proofHeaders,
         },
-        body: JSON.stringify(wa
-          ? { phone: threadKey, code }
-          : { thread_id: threadKey, code }),
+        body,
         signal: AbortSignal.timeout(90_000), // шаблон с фото уходит дольше
       },
     );
     const b = await r.json().catch(() => ({})) as { error?: string; title?: string; sent?: number };
-    if (!r.ok) return { why: b.error || `сервис ответил ${r.status}` };
+    if (!r.ok) return { why: `сервис ответил ${r.status}` };
     return { why: null, title: b.title, sent: b.sent };
   } catch (e) {
-    return { why: (e as Error).message };
+    return { why: 'Не удалось отправить шаблон: ошибка транспорта или подписи' };
   }
 }
 
@@ -276,13 +281,39 @@ async function tick(): Promise<void> {
 
     const r = await pool.query<{ channel: string; thread_key: string; who: string | null }>(
       `SELECT channel, thread_key, who FROM ai.telegram_outbox
-        WHERE chat_id = $1 AND message_id = $2`,
-      [String(m.chat.id), Number(m.reply_to_message.message_id)],
+        WHERE company_id = $1::uuid AND chat_id = $2 AND message_id = $3`,
+      [COMPANY_ID, String(m.chat.id), Number(m.reply_to_message.message_id)],
     );
     const link = r.rows[0];
     // Реплай на обычное сообщение в теме — не наше дело: сотрудники
     // переписываются между собой, и вмешиваться туда нельзя.
     if (!link) continue;
+    if (link.channel === 'instagram') {
+      // Доверяем только человеку из текущей настроенной группы/темы,
+      // а не source/manual из сервисного запроса или старой записи outbox.
+      if (!COMPANY_ID || !Number.isSafeInteger(m.from?.id) || m.from.id <= 0
+        || m.from.is_bot !== false || m.sender_chat
+        || !Number.isSafeInteger(m.message_id) || m.message_id <= 0
+        || !link.thread_key) continue;
+      const target = await telegramTarget(link.channel);
+      if (!target || target.token !== tok || String(target.chatId) !== String(m.chat.id)
+        || (target.threadId ?? 0) !== (m.message_thread_id ?? 0)) continue;
+    }
+    const intent: TelegramManualIntent = {
+      companyId: COMPANY_ID, actorId: m.from?.id, chatId: String(m.chat.id),
+      messageId: m.message_id, targetId: link.thread_key,
+    };
+    const telegramThreadId = m.message_thread_id ?? 0;
+    const proof: ManualProof = async (operation, bytes) => {
+      // Загрузка фото может длиться минуту; отключённая за это время группа
+      // не должна оставаться источником новой подписи, в том числе для caption.
+      const current = await telegramTarget('instagram');
+      if (!current || current.token !== tok || String(current.chatId) !== intent.chatId
+        || (current.threadId ?? 0) !== telegramThreadId) {
+        throw new Error('Группа ручных ответов отключена или изменена');
+      }
+      return telegramManualProof(intent, operation, bytes);
+    };
 
     let why: string | null = null;
     let shortcutNote: string | null = null;
@@ -294,21 +325,21 @@ async function tick(): Promise<void> {
       const mime = photo
         ? 'image/jpeg'
         : (m.video?.mime_type || m.document?.mime_type || 'application/octet-stream');
-      why = await deliverMedia(tok, link.channel, link.thread_key, fileId, mime);
+      why = await deliverMedia(tok, link.channel, link.thread_key, fileId, mime, proof);
       // Подпись к фото уходит отдельным сообщением: Instagram не принимает
       // текст и вложение одним запросом.
       const caption = m.caption?.trim();
-      if (!why && caption) why = await deliver(link.channel, link.thread_key, caption);
+      if (!why && caption) why = await deliver(link.channel, link.thread_key, caption, proof);
     } else if (SHORTCUT_RE.test(m.text.trim())) {
       // Ответ из одних цифр — это код быстрого шаблона, а не текст клиенту.
       // Обычное сообщение клиенту из одних цифр не состоит, поэтому
       // распознаём смело; промах виден по ответу бота в теме.
       const code = m.text.trim();
-      const out = await deliverShortcut(link.channel, link.thread_key, code);
+      const out = await deliverShortcut(link.channel, link.thread_key, code, proof);
       why = out.why;
       if (!why) shortcutNote = `шаблон «${out.title ?? code}»`;
     } else {
-      why = await deliver(link.channel, link.thread_key, m.text);
+      why = await deliver(link.channel, link.thread_key, m.text, proof);
     }
 
     await react(tok, String(m.chat.id), Number(m.message_id), !why, why ?? undefined);

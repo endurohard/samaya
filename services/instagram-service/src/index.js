@@ -3,6 +3,7 @@ import path from 'node:path';
 import ig from './instagram.js';
 import { Monitor } from './monitor.js';
 import { authenticate, requireSend } from './auth.js';
+import { manualDM, manualMedia, manualDraft, manualComment, manualLive, rejectUnsupportedManualProof } from './manual-request.js';
 import { aiStatus, prepareReply } from './assistant.js';
 import { verifySignature, verifyChallenge, parseWebhook, webhookStatus, sendMessage, fetchProfile, sendMediaMessage } from './graph.js';
 import { handleMessages, autoreplyEnabled } from './webhook.js';
@@ -31,7 +32,7 @@ const monitor = new Monitor(ig);
 // Кампания отправляет через официальный API, а браузер держит запасным путём —
 // тот же порядок, что в одиночной отправке /api/instagram/send.
 const campaign = new Campaign(ig, sendMessage);
-const app = express();
+export const app = express();
 
 // Webhook Meta ДО express.json(): подпись считается по сырым байтам тела,
 // а распарсенный и заново сериализованный JSON даёт другую строку (порядок
@@ -150,11 +151,24 @@ app.get('/api/instagram/live', (_req, res) => {
 <script>
   const img = document.getElementById('screen');
   const st = document.getElementById('st');
+  function authHeaders() {
+    const token = localStorage.getItem('access_token');
+    if (!token) throw new Error('Войдите в CRM, чтобы открыть экран Instagram');
+    return { Authorization: 'Bearer ' + token };
+  }
+  async function action(path, body) {
+    const r = await fetch('/api/instagram/live/' + path, {
+      method: 'POST', headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) throw new Error('Действие запрещено (' + r.status + '): требуется право отправки сообщений');
+    return r;
+  }
   // Поток кадров опросом, а не видеострим: этого достаточно, чтобы видеть
   // происходящее и кликать, и не тянет лишних зависимостей.
   async function tick() {
     try {
-      const r = await fetch('/api/instagram/live/frame?t=' + Date.now());
+      const r = await fetch('/api/instagram/live/frame?t=' + Date.now(), { headers: authHeaders() });
       if (r.ok) {
         const b = await r.blob();
         const old = img.src;
@@ -169,25 +183,23 @@ app.get('/api/instagram/live', (_req, res) => {
     const r = img.getBoundingClientRect();
     const x = Math.round((e.clientX - r.left) * (1280 / r.width));
     const y = Math.round((e.clientY - r.top) * (900 / r.height));
-    await fetch('/api/instagram/live/click', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ x, y }),
-    });
+    try { await action('click', { x, y }); }
+    catch (e) { st.textContent = e.message; }
   });
   async function send(enter) {
     const el = document.getElementById('msg');
     if (!el.value) return;
-    await fetch('/api/instagram/live/type', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: el.value, enter }),
-    });
-    el.value = '';
+    const text = el.value;
+    try {
+      await action('type', { text, enter });
+      if (el.value === text) el.value = '';
+    } catch (e) { st.textContent = e.message; }
   }
   tick();
 </script></body></html>`);
 });
 
-app.get('/api/instagram/live/frame', async (_req, res) => {
+app.get('/api/instagram/live/frame', authenticate, async (_req, res) => {
   try {
     const b64 = await ig.screenshot();
     res.set('Content-Type', 'image/png');
@@ -198,27 +210,30 @@ app.get('/api/instagram/live/frame', async (_req, res) => {
   }
 });
 
-app.post('/api/instagram/live/click', async (req, res) => {
+app.post('/api/instagram/live/click', authenticate, requireSend, manualLive, async (req, res) => {
   try {
     const { x, y } = req.body || {};
-    return res.json(await ig.clickAt(Number(x), Number(y)));
+    const result = await ig.clickAt(Number(x), Number(y), { context: req.manualContext });
+    return res.status(result?.ok === false ? 409 : 200).json(result);
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/instagram/live/type', async (req, res) => {
+app.post('/api/instagram/live/type', authenticate, requireSend, manualLive, async (req, res) => {
   try {
     const { text, enter } = req.body || {};
-    return res.json(await ig.typeText(String(text || ''), !!enter));
+    const result = await ig.typeText(String(text || ''), !!enter, { context: req.manualContext });
+    return res.status(result?.ok === false ? 409 : 200).json(result);
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/instagram/live/goto', async (req, res) => {
+app.post('/api/instagram/live/goto', authenticate, requireSend, manualLive, async (req, res) => {
   try {
-    return res.json(await ig.gotoUrl(String(req.body?.url || '')));
+    const result = await ig.gotoUrl(String(req.body?.url || ''), { context: req.manualContext });
+    return res.status(result?.ok === false ? 409 : 200).json(result);
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }
@@ -236,7 +251,7 @@ app.get('/api/instagram/public/:token', (req, res) => {
 });
 
 // Всё остальное — только по внутреннему токену или JWT админа.
-app.use('/api/instagram', authenticate);
+app.use('/api/instagram', authenticate, rejectUnsupportedManualProof);
 
 // ── Состояние сеанса ──
 app.get('/api/instagram/status', (_req, res) => res.json({
@@ -318,7 +333,7 @@ app.get('/api/instagram/incoming', async (req, res) => {
 });
 
 // ── Отправка ──
-app.post('/api/instagram/send', requireSend, async (req, res) => {
+app.post('/api/instagram/send', requireSend, manualDM, async (req, res) => {
   const { thread_id: threadId, message } = req.body || {};
   if (!threadId || !message) {
     return res.status(400).json({ error: 'нужны thread_id и message' });
@@ -327,7 +342,7 @@ app.post('/api/instagram/send', requireSend, async (req, res) => {
   // Официальный API предпочтительнее браузера: мгновенно, без риска
   // чекпоинта и не требует живой сессии Chromium. Браузерный путь остаётся
   // запасным — он работает, пока Meta не одобрила Advanced Access.
-  const viaApi = await sendMessage(threadId, message);
+  const viaApi = await sendMessage(threadId, message, { context: req.manualContext });
   if (viaApi.ok) {
     try {
       const clientId = await upsertThread({
@@ -358,7 +373,10 @@ app.post('/api/instagram/send', requireSend, async (req, res) => {
   }
 
   try {
-    const result = await ig.sendToThread(threadId, message);
+    const result = await ig.sendToThread(threadId, message, { context: req.manualContext });
+    if (!result?.ok || result.test_mode) {
+      return res.status(502).json({ ...result, ok: false, error: result?.error || result?.reason || 'Сообщение не отправлено' });
+    }
     // Сразу дочитываем диалог: иначе отправленное появится в карточке только
     // со следующим обходом (до 15 минут), и администратор решит, что
     // сообщение не ушло.
@@ -405,7 +423,7 @@ app.post('/api/instagram/send', requireSend, async (req, res) => {
 app.post('/api/instagram/send-media', requireSend, express.raw({
   type: ['image/*', 'video/*', 'audio/*', 'application/octet-stream'],
   limit: '25mb', // предел Instagram на вложение в Direct
-}), async (req, res) => {
+}), manualMedia, async (req, res) => {
   try {
     const threadId = String(req.query.thread_id || '').trim();
     if (!threadId) return res.status(400).json({ error: 'нужен thread_id' });
@@ -435,7 +453,7 @@ app.post('/api/instagram/send-media', requireSend, express.raw({
     // отвечает «Upload failed», не присылая ни одного запроса за файлом.
     // Кэш id здесь не нужен: вложение администратора отправляется однажды.
     const r = await sendMediaMessage(threadId,
-      { buf, mime: ct, name: path.basename(saved.rel) }, kind);
+      { buf, mime: ct, name: path.basename(saved.rel) }, kind, { context: req.manualContext });
     if (!r.ok) return res.status(502).json({ error: r.error });
 
     // В историю пишем сразу: иначе администратор не увидит отправленное до
@@ -471,7 +489,7 @@ app.post('/api/instagram/send-media', requireSend, express.raw({
 // Отправка идёт ЗДЕСЬ, а не подстановкой текста во фронте, потому что у
 // части шаблонов в теле есть фотографии (схемы зон): текстом их не
 // подставишь, а отправлять приходится несколькими сообщениями подряд.
-app.post('/api/instagram/send-shortcut', requireSend, async (req, res) => {
+app.post('/api/instagram/send-shortcut', requireSend, manualDM, async (req, res) => {
   try {
     const threadId = String(req.body?.thread_id || '').trim();
     const code = String(req.body?.code || '').trim();
@@ -500,7 +518,7 @@ app.post('/api/instagram/send-shortcut', requireSend, async (req, res) => {
     }
 
     const clientId = await threadClientId(threadId);
-    const sent = await sendParts(threadId, tpl.parts, clientId);
+    const sent = await sendParts(threadId, tpl.parts, clientId, { context: req.manualContext });
     if (!sent.ok) {
       return res.status(502).json({ error: sent.error, sent: sent.sent, title: tpl.title });
     }
@@ -660,12 +678,12 @@ app.post('/api/instagram/comments/sync', async (_req, res) => {
   try { return res.json(await syncRecentComments()); }
   catch (e) { return res.status(500).json({ error: e.message }); }
 });
-app.post('/api/instagram/comments/:id/reply', requireSend, async (req, res) => {
-  const r = await replyPublic(req.params.id, req.body?.text, await who(req)).catch(e => ({ ok: false, error: e.message }));
+app.post('/api/instagram/comments/:id/reply', requireSend, manualComment, async (req, res) => {
+  const r = await replyPublic(req.params.id, req.body?.text, await who(req), { context: req.manualContext }).catch(e => ({ ok: false, error: e.message }));
   return res.status(r.ok ? 200 : 502).json(r);
 });
-app.post('/api/instagram/comments/:id/private', requireSend, async (req, res) => {
-  const r = await replyPrivate(req.params.id, req.body?.text, await who(req)).catch(e => ({ ok: false, error: e.message }));
+app.post('/api/instagram/comments/:id/private', requireSend, manualComment, async (req, res) => {
+  const r = await replyPrivate(req.params.id, req.body?.text, await who(req), { context: req.manualContext }).catch(e => ({ ok: false, error: e.message }));
   return res.status(r.ok ? 200 : 502).json(r);
 });
 app.post('/api/instagram/comments/:id/hide', requireSend, async (req, res) => {
@@ -716,7 +734,7 @@ app.delete('/api/instagram/threads/:id/draft', async (req, res) => {
 });
 
 // Отправить черновик (возможно отредактированный администратором).
-app.post('/api/instagram/threads/:id/draft/send', requireSend, async (req, res) => {
+app.post('/api/instagram/threads/:id/draft/send', requireSend, manualDraft, async (req, res) => {
   try {
     const threadId = req.params.id;
     const stored = await getDraft(threadId);
@@ -727,7 +745,7 @@ app.post('/api/instagram/threads/:id/draft/send', requireSend, async (req, res) 
     // был миной: при INSTAGRAM_TEST_MODE=true его заглушка возвращает
     // {ok:true} НЕ отправив ничего, а дальше черновик стирался — ответ
     // пропадал молча, и в базе не оставалось следа, что он вообще был.
-    const viaApi = await sendMessage(threadId, text);
+    const viaApi = await sendMessage(threadId, text, { context: req.manualContext });
     const noToken = /токен Instagram не сохранён|не записан id аккаунта/.test(viaApi.error || '');
     let result;
     if (viaApi.ok) {
@@ -738,11 +756,11 @@ app.post('/api/instagram/threads/:id/draft/send', requireSend, async (req, res) 
       console.warn(`[IG][черновик] отправка не удалась в ${threadId}: ${viaApi.error} — черновик сохранён`);
       return res.status(502).json({ error: viaApi.error, via: 'graph_api' });
     } else {
-      result = await ig.sendToThread(threadId, text);
-      if (result?.test_mode) {
-        console.warn(`[IG][черновик] ТЕСТОВЫЙ РЕЖИМ: в ${threadId} ничего не отправлено, черновик сохранён`);
-        return res.status(503).json({
-          error: 'сервис в тестовом режиме (INSTAGRAM_TEST_MODE=true) — сообщение не отправлено',
+      result = await ig.sendToThread(threadId, text, { context: req.manualContext });
+      if (!result?.ok || result.test_mode) {
+        console.warn(`[IG][черновик] браузер не подтвердил отправку в ${threadId}, черновик сохранён`);
+        return res.status(result?.test_mode ? 503 : 502).json({
+          error: result?.error || result?.reason || 'Сообщение не отправлено — черновик сохранён',
         });
       }
     }

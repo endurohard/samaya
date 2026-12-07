@@ -1,12 +1,21 @@
 // Браузер и LLM — фикстуры, монитор не запускает свои фоновые циклы.
 import { test, mock, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+process.env.DEFAULT_COMPANY_ID = 'policy-fixture';
 let policy, username, afterPrepare, afterWait, sent, cleared;
 mock.module('../src/store.js', { namedExports: {
   upsertThread: async () => null, saveMessages: async () => ({ saved: 1 }),
   findClientByPhone: async () => null, linkThreadToClient: async () => {},
   listThreadMessages: async () => [], saveDraft: async () => {},
   clearDraft: async () => { cleared++; },
+  pool: { query: async sql => {
+    if (sql.includes('ai.channel_settings')) {
+      if (policy instanceof Error) throw policy;
+      return { rows: [{ test_mode: policy.testMode, test_users: policy.testUsers }] };
+    }
+    if (username instanceof Error) throw username;
+    return { rows: [{ username }] };
+  } },
   channelSettings: async () => { if (policy instanceof Error) throw policy; return policy; },
   threadUsername: async () => username,
 } });

@@ -28,6 +28,10 @@ if (NODE_ENV === 'production') {
 
 const secret = JWT_SECRET ? new TextEncoder().encode(JWT_SECRET) : null;
 const ADMIN_ROLES = ['owner', 'admin'];
+const staffRequests = new WeakSet();
+const internalRequests = new WeakSet();
+export const isVerifiedStaff = req => staffRequests.has(req);
+export const isVerifiedInternal = req => internalRequests.has(req);
 
 // Доступ: либо внутренний токен (service-to-service), либо Bearer JWT
 // пользователя с правом на переписку.
@@ -35,16 +39,23 @@ const ADMIN_ROLES = ['owner', 'admin'];
 // Проверяем ПРАВО, а не только роль: раньше здесь стоял жёсткий список
 // ['owner','admin'], и сотруднику с ролью master переписку нельзя было
 // открыть никакой настройкой — раздел молча отдавал пустой список.
-// Роли owner/admin проходят всегда: у них право есть по умолчанию, а
-// старые токены, выданные до появления права, не должны отваливаться.
+// Роли owner/admin своей компании имеют права по умолчанию: отсутствие
+// permissions у старого access JWT не снимает проверку tenant.
 export async function authenticate(req, res, next) {
-  if (tokenMatches(req.headers['x-internal-token'])) return next();
+  if (tokenMatches(req.headers['x-internal-token'])) {
+    internalRequests.add(req);
+    return next();
+  }
 
   const h = req.headers.authorization;
   if (h?.startsWith('Bearer ') && secret) {
     try {
-      const { payload } = await jwtVerify(h.slice(7), secret);
-      if (payload.type === 'access') {
+      const { payload } = await jwtVerify(h.slice(7), secret, { algorithms: ['HS256'] });
+      if (payload.type === 'access' && typeof payload.sub === 'string' && payload.sub) {
+        // Сервис обслуживает одну компанию: даже настоящий JWT другого tenant не даёт доступ.
+        if (!process.env.DEFAULT_COMPANY_ID || payload.company_id !== process.env.DEFAULT_COMPANY_ID) {
+          return res.status(403).json({ error: 'forbidden', message: 'Нет доступа к этой компании' });
+        }
         const perms = payload.permissions || {};
         const isAdmin = ADMIN_ROLES.includes(payload.role);
         const canRead = isAdmin || perms['messages.view'] === true;
@@ -52,11 +63,13 @@ export async function authenticate(req, res, next) {
           // Кто вошёл — нужно роуту отправки, чтобы подписать сообщение автором.
           req.user = {
             id: payload.sub,
+            companyId: payload.company_id,
             role: payload.role,
             // Отправка — отдельное право: читать переписку может больше людей,
             // чем писать клиенту от имени клиники.
             canSend: isAdmin || perms['messages.send'] === true,
           };
+          staffRequests.add(req);
           return next();
         }
         return res.status(403).json({
@@ -78,8 +91,8 @@ export async function authenticate(req, res, next) {
  */
 export function requireSend(req, res, next) {
   // Внутренний токен: req.user не заполняется, это сервис-к-сервису.
-  if (!req.user) return next();
-  if (req.user.canSend) return next();
+  if (isVerifiedInternal(req)) return next();
+  if (isVerifiedStaff(req) && req.user?.canSend) return next();
   return res.status(403).json({
     error: 'forbidden',
     message: 'Нет права отправлять сообщения клиентам',

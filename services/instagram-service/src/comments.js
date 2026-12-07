@@ -158,14 +158,14 @@ async function getComment(id) {
 }
 
 /** Публичный ответ под комментарием. */
-export async function replyPublic(id, text, who) {
+export async function replyPublic(id, text, who, opts = {}) {
   const c = await getComment(id);
   if (!c) return { ok: false, error: 'комментарий не найден' };
   const msg = String(text || '').trim().slice(0, 2000);
   if (!msg) return { ok: false, error: 'пустой ответ' };
   // Ответ на ответ Instagram не поддерживает — отвечаем в ветку родителя.
   const target = c.parent_id || c.comment_id;
-  const r = await graphCall('POST', `${target}/replies`, { query: { message: msg } });
+  const r = await graphCall('POST', `${target}/replies`, { ...opts, commentId: c.comment_id, query: { message: msg } });
   if (!r.ok) return r;
   await upsertComment({ comment_id: r.data?.id || `local-${Date.now()}`, media_id: c.media_id, parent_id: target,
     text: msg, from_me: true, timestamp: new Date() });
@@ -179,7 +179,7 @@ export async function replyPublic(id, text, who) {
 }
 
 /** Приватный ответ автору в директ — один раз, в течение 7 дней. */
-export async function replyPrivate(id, text, who) {
+export async function replyPrivate(id, text, who, opts = {}) {
   const c = await getComment(id);
   if (!c) return { ok: false, error: 'комментарий не найден' };
   if (c.private_sent_at) return { ok: false, error: 'в директ по этому комментарию уже писали — Instagram разрешает только одно сообщение' };
@@ -189,6 +189,7 @@ export async function replyPrivate(id, text, who) {
   const msg = String(text || '').trim().slice(0, 1000);
   if (!msg) return { ok: false, error: 'пустое сообщение' };
   const r = await graphCall('POST', 'me/messages', {
+    ...opts,
     body: { recipient: { comment_id: c.comment_id }, message: { text: msg } },
   });
   if (!r.ok) return r;
