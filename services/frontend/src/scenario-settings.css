@@ -1,0 +1,81 @@
+/* Общие боевые токены; длинная форма прокручивается между неподвижными краями. */
+.scenario-backdrop {
+  position: fixed; inset: 0; z-index: 3000; padding: 20px;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(42, 32, 32, .48);
+}
+.scenario-backdrop [data-scenario-modal] {
+  width: 100%; max-width: 1180px; max-height: calc(100dvh - 40px);
+  display: flex; flex-direction: column; overflow: hidden;
+  background: var(--card); border-radius: 16px; box-shadow: var(--shadow-lg);
+}
+.scenario-backdrop header, .scenario-backdrop footer {
+  display: flex; align-items: center; gap: 12px; padding: 16px 24px;
+  flex-shrink: 0; background: var(--card);
+}
+.scenario-backdrop header { border-bottom: 1px solid var(--border); }
+.scenario-backdrop header > div { flex: 1; min-width: 0; }
+.scenario-backdrop header h2 { flex: 1; margin: 0; font-size: 22px; overflow-wrap: anywhere; }
+.scenario-backdrop footer { border-top: 1px solid var(--border); }
+.scenario-backdrop [data-message] { flex: 1; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+.scenario-backdrop main { overflow: auto; overscroll-behavior: contain; min-height: 0; padding: 24px; }
+.scenario-backdrop button { cursor: pointer; margin-top: 0; }
+.scenario-backdrop .btn-danger-outline { padding: 9px 16px; border-radius: var(--radius-sm); font: inherit; font-size: var(--fs-md); }
+.scenario-backdrop button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.scenario-backdrop [disabled] { cursor: not-allowed; opacity: .65; }
+.scenario-backdrop [data-confirm] { padding: 12px 24px; background: var(--warn-soft); flex-shrink: 0; max-height: 45dvh; overflow: auto; }
+.scenario-backdrop [data-confirm][hidden] { display: none; }
+.scenario-backdrop input, .scenario-backdrop textarea, .scenario-backdrop select {
+  max-width: 100%; font: inherit; color: var(--text);
+}
+.scenario-editor { border: 0; padding: 0; min-width: 0; }
+.scenario-editor legend { font-weight: 600; margin-bottom: 12px; }
+.scenario-editor label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 12px; }
+.scenario-editor textarea, .scenario-editor input, .scenario-editor select {
+  display: block; width: 100%; margin-top: 5px; padding: 10px 12px;
+  border: 1px solid var(--border-strong); border-radius: 10px; background: var(--card);
+  font-size: 14px; font-weight: 400; line-height: 1.5;
+}
+.scenario-editor textarea { resize: vertical; min-height: 72px; }
+.scenario-editor input[type=file] { padding: 8px; font-size: 12px; }
+.scenario-grid { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(240px, 1fr); gap: 24px; }
+.scenario-preview { position: sticky; top: 80px; align-self: start; border: 1px solid var(--border); background: var(--bg-soft); padding: 16px; border-radius: 16px; overflow-wrap: anywhere; min-width: 0; }
+.scenario-preview h3 { margin: 0; }
+.scenario-preview-condition { border-radius: 12px 12px 12px 0; background: var(--card); padding: 12px; margin: 12px 0; font-size: 13px; }
+.scenario-preview-part { padding: 12px; background: var(--primary-soft); border-radius: 12px 12px 0 12px; margin: 10px 0; font-size: 13px; white-space: pre-wrap; }
+.scenario-preview-part > span, .scenario-preview-part small { display: block; font-size: 11px; }
+.scenario-tools { display: flex; flex-wrap: wrap; gap: 12px; border-top: 1px solid var(--border); padding-top: 16px; margin-top: 24px; }
+.scenario-tabs { position: sticky; top: -24px; z-index: 2; background: var(--card); padding: 10px 0; display: flex; gap: 6px; flex-wrap: wrap; margin: 12px 0 20px; }
+.scenario-tabs button { border: 1px solid var(--border); background: var(--bg-soft); border-radius: 999px; padding: 8px 14px; color: var(--text); font: inherit; font-size: 13px; }
+.scenario-tabs [aria-selected=true], .scenario-mode-actions [aria-pressed=true] { background: var(--primary); color: white; }
+.scenario-gates { background: var(--bg-soft); border: 1px solid var(--border); border-radius: 12px; padding: 12px 16px; }
+.scenario-gates p { margin: 6px 0; }
+.scenario-mode { font-weight: 600; margin: 12px 0; }
+.scenario-mode-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.scenario-step { border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin: 12px 0; background: var(--bg-soft); }
+.scenario-step-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+.scenario-step-head strong { margin-right: auto; }
+.scenario-media img { display: block; width: 120px; height: 100px; object-fit: cover; border-radius: 8px; margin: 12px 0; }
+.scenario-media span { overflow-wrap: anywhere; }
+.scenario-empty pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-soft); padding: 16px; border-radius: 12px; font-family: inherit; }
+.scenario-list-row { display: flex; align-items: center; gap: 12px; padding: 12px 16px !important; margin: 0 !important; border-radius: 0 !important; border-width: 0 0 1px !important; }
+.scenario-list-row .ai-tpl-card-title { flex: 1; text-align: left; white-space: normal; }
+.scenario-list-row > .hint { font-size: 12px; }
+.scenario-list-row .ai-tpl-edit { flex-shrink: 0; }
+@media (max-width: 850px) {
+  .scenario-grid { grid-template-columns: minmax(0, 1fr); }
+  .scenario-preview { position: static; }
+}
+@media (max-width: 600px) {
+  .scenario-backdrop { padding: 8px; }
+  .scenario-backdrop [data-scenario-modal] { max-height: calc(100dvh - 16px); border-radius: 12px; }
+  .scenario-backdrop header, .scenario-backdrop footer, .scenario-backdrop main { padding: 12px; }
+  .scenario-backdrop header h2 { font-size: 18px; }
+  .scenario-backdrop footer { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .scenario-backdrop footer [data-message] { grid-column: 1 / -1; }
+  .scenario-backdrop footer button { margin: 0; }
+  .scenario-tabs { top: -12px; }
+  .scenario-list-row { flex-wrap: wrap; gap: 4px; padding: 10px !important; }
+  .scenario-list-row .ai-tpl-card-title { flex-basis: 65%; }
+  .scenario-list-row > .hint { order: 3; flex-basis: 100%; }
+}

@@ -11,7 +11,7 @@ const OUT = 'dist';
 
 // Точки входа, которые бандлятся и хешируются
 const JS_ENTRIES = ['app.js', 'widget.js'];
-const CSS_ENTRIES = ['tokens.css', 'style.css', 'patch.css', 'widget.css', 'journal.css'];
+const CSS_ENTRIES = ['scenario-settings.css', 'tokens.css', 'style.css', 'patch.css', 'widget.css', 'journal.css'];
 
 // Внутренние файлы, которые НЕ должны попадать в публичный dist (раздаётся nginx
 // без авторизации): макет журнала записей preview.html и т.п.

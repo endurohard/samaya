@@ -7,6 +7,8 @@ import {
   escapeHtml, formatPrice, fmtMoney, todayLocalISO, dateToISO, addDaysISO,
 } from './modules/utils.js';
 import QRCode from 'qrcode';
+import { openScenarioSettings } from './scenario-settings.js';
+import { openTemplateEditor } from './template-editor.js';
 import { bookingDuration, bookingSlotTimes, sortJournalBookings, bookingServiceRows } from './modules/booking-ui.js';
 import { toast } from './modules/toast.js';
 import { trapFocus } from './modules/focus-trap.js';
@@ -500,6 +502,10 @@ import {
 
   // ===== View switching =====
   function setView(view, opts = {}) {
+    if (view === 'aiassistant') {
+      const claims = decodeJwt(store.access) || {};
+      if (claims.role !== 'owner' && claims.permissions?.['ai.view'] !== true) view = 'today';
+    }
     // Профиль остаётся запасным вариантом только для неавторизованного экрана;
     // вошедший сотрудник по умолчанию попадает на «Сегодня» — рабочую сводку
     // дня, а не в настройки своей учётки.
@@ -8711,120 +8717,32 @@ import {
   function renderAiTemplates() {
     const list = document.getElementById('aiTplList');
     const counter = document.getElementById('aiTplCounter');
+    const claims = decodeJwt(store.access) || {};
+    const manage = claims.role === 'owner' || claims.permissions?.['ai.manage'] === true;
+    const view = claims.role === 'owner' || (claims.permissions?.['ai.view'] === true);
+    document.getElementById('aiTplAddBtn').hidden = !manage;
     if (counter) counter.textContent = String(aiTemplates.length);
     if (!list) return;
-
-    if (!aiTemplates.length) {
-      list.innerHTML = '<div class="empty">Шаблонов пока нет. Нажмите «+ Шаблон».</div>';
-      return;
-    }
-
-    list.innerHTML = aiTemplates.map((t) => {
-      // Режим — одной меткой с цветной точкой, как в форме. У выключенной
-      // темы «отвечает сам» не показываем: рядом с «не отвечает» это читалось
-      // как противоречие.
-      const mode = aiTplMode(t);
-      const modeLbl = { auto: 'отвечает сам', draft: 'черновик админу', off: 'не отвечает' }[mode];
-      const confirming = aiPendingDelete === t.id;
-      const matcher = (t.matcher || '').length > 160 ? t.matcher.slice(0, 160) + '…' : (t.matcher || '');
-      return `
-        <div class="ai-tpl-card${mode === 'off' ? ' is-off' : ''}">
-          <div class="ai-tpl-card-head">
-            <span class="ai-tpl-card-title">${escapeHtml(t.title)}</span>
-            ${t.shortcut ? `<span class="pill pill-mute" title="Код для быстрой отправки из переписки">код ${escapeHtml(String(t.shortcut))}</span>` : ''}
-            <span class="ai-mode-tag is-${mode}"><span class="ai-mode-dot is-${mode}" aria-hidden="true"></span>${modeLbl}</span>
-            <span class="ai-tpl-card-actions">
-            ${confirming ? `
-              <span class="hint" style="color:#991b1b;">Удалить шаблон?</span>
-              <button type="button" class="btn-danger-outline btn-xs ai-del-yes" data-id="${escapeHtml(t.id)}">Да</button>
-              <button type="button" class="btn-ghost btn-xs ai-del-no">Нет</button>
-            ` : `
-              <button type="button" class="btn-ghost btn-xs ai-tpl-toggle"
-                      data-id="${escapeHtml(t.id)}" data-on="${t.enabled === false ? '0' : '1'}"
-                      title="${t.enabled === false ? 'Включить ответы по этой теме' : 'Перестать отвечать на эту тему'}">${t.enabled === false ? 'Включить' : 'Выключить'}</button>
-              <button type="button" class="btn-ghost btn-xs ai-tpl-edit" data-id="${escapeHtml(t.id)}">Изменить</button>
-              <button type="button" class="fin-del-btn ai-tpl-del" data-id="${escapeHtml(t.id)}" aria-label="Удалить шаблон «${escapeHtml(t.title)}»">×</button>
-            `}
-            </span>
-          </div>
-          <div class="ai-tpl-card-grid">
-            <div><div class="ai-tpl-card-lbl">Когда клиент пишет</div><div class="ai-tpl-card-when">${escapeHtml(matcher)}</div></div>
-            <div><div class="ai-tpl-card-lbl">Ассистент отвечает</div><div class="ai-bubble ai-bubble--out">${escapeHtml(t.body)}</div></div>
-          </div>
-        </div>`;
-    }).join('');
-
-    list.querySelectorAll('.ai-tpl-edit').forEach((b) => {
-      b.addEventListener('click', () => openAiTplForm(b.dataset.id));
-    });
-    list.querySelectorAll('.ai-tpl-toggle').forEach((b) => {
-      b.addEventListener('click', async () => {
-        const turnOn = b.dataset.on === '0';
-        b.disabled = true;
-        b.textContent = '…';
-        const r = await apiCall('PUT', `/api/salons/ai/templates/${b.dataset.id}`, { enabled: turnOn });
-        if (r.ok) {
-          await loadAiTemplates();
-          toast(turnOn ? 'Тема включена — ассистент снова отвечает' : 'Тема выключена — ассистент не отвечает на неё');
-        } else {
-          b.disabled = false;
-          renderAiTemplates();
-          toast(r.data?.error || 'Не удалось изменить', true);
-        }
-      });
-    });
-    list.querySelectorAll('.ai-tpl-del').forEach((b) => {
-      b.addEventListener('click', () => { aiPendingDelete = b.dataset.id; renderAiTemplates(); });
-    });
-    list.querySelectorAll('.ai-del-no').forEach((b) => {
-      b.addEventListener('click', () => { aiPendingDelete = null; renderAiTemplates(); });
-    });
-    list.querySelectorAll('.ai-del-yes').forEach((b) => {
-      b.addEventListener('click', async () => {
-        const r = await apiCall('DELETE', `/api/salons/ai/templates/${b.dataset.id}`);
-        aiPendingDelete = null;
-        if (!r.ok) { toast('Не удалось удалить'); renderAiTemplates(); return; }
-        toast('Шаблон удалён');
-        await loadAiTemplates();
-        void loadAiStatus();
-      });
-    });
+    if (!view) { list.textContent = 'Нет доступа к настройкам ассистента'; return; }
+    list.innerHTML = aiTemplates.length ? aiTemplates.map(t => `
+      <div class="ai-tpl-card scenario-list-row">
+        <button type="button" class="ai-tpl-card-title btn-ghost" data-open="${escapeHtml(t.id)}">${escapeHtml(t.title)}</button>
+        <span class="hint">${t.shortcut ? 'Код ' + escapeHtml(String(t.shortcut)) + ' · ' : ''}${t.enabled ? 'Включён' : 'Выключен'} · ${t.autosend ? 'Авто' : 'Без авто'}</span>
+        <button type="button" class="btn-ghost btn-sm ai-tpl-edit" data-id="${escapeHtml(t.id)}">Настроить</button>
+      </div>`).join('') : '<div class="empty">Шаблонов пока нет. Создайте свой шаблон.</div>';
+    list.querySelectorAll('[data-open],.ai-tpl-edit').forEach(b => b.onclick = () => openAiTplForm(b.dataset.id || b.dataset.open));
   }
 
   function openAiTplForm(id) {
-    const form = document.getElementById('aiTplForm');
-    if (!form) return;
-    const t = id ? aiTemplates.find(x => x.id === id) : null;
-
-    document.getElementById('aiTplId').value = t?.id || '';
-    document.getElementById('aiTplTitle').value = t?.title || '';
-    document.getElementById('aiTplMatcher').value = t?.matcher || '';
-    document.getElementById('aiTplBody').value = t?.body || '';
-    document.getElementById('aiTplAutosend').checked = !!t?.autosend;
-    document.getElementById('aiTplEnabled').checked = t ? !!t.enabled : true;
-    document.getElementById('aiTplOrder').value = t?.sort_order ?? 100;
-    const sc = document.getElementById('aiTplShortcut');
-    if (sc) sc.value = t?.shortcut || '';
-    const mode = t ? aiTplMode(t) : 'draft';
-    document.querySelectorAll('input[name="aiTplMode"]').forEach((r) => { r.checked = r.value === mode; });
-    const ft = document.getElementById('aiTplFormTitle');
-    if (ft) ft.textContent = t ? `Шаблон «${t.title}»` : 'Новый шаблон';
-    aiTplSyncMode();
-    aiTplPreview();
-    aiTplRenderImages();
-    // Ключ темы показываем только для справки у существующего шаблона: по нему
-    // связан журнал решений, и смена ключа оторвала бы историю от шаблона.
-    // У нового его ещё нет — сервер сделает ключ из названия.
-    const topicHint = document.getElementById('aiTplTopicHint');
-    if (topicHint) {
-      topicHint.hidden = !t;
-      topicHint.textContent = t ? `Ключ темы: ${t.topic} (задан при создании, не меняется)` : '';
-    }
-    aiTplSetMsg('');
-
-    form.hidden = false;
-    form.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    document.getElementById('aiTplTitle').focus({ preventScroll: true });
+    const claims = decodeJwt(store.access) || {};
+    const canManage = claims.role === 'owner' || claims.permissions?.['ai.manage'] === true;
+    if (claims.role !== 'owner' && !(claims.permissions?.['ai.view'] === true)) return;
+    if (!id) { openTemplateEditor({ api: apiCall, canManage, reload: loadAiTemplates }); return; }
+    const template = aiTemplates.find(t => t.id === id);
+    if (!template) return;
+    void openScenarioSettings({ template, api: apiCall, upload: apiUpload, thumb: aiTplThumb,
+      canManage, isOwner: claims.role === 'owner', reload: loadAiTemplates,
+      editTemplate: () => openTemplateEditor({ template, api: apiCall, canManage, reload: loadAiTemplates }) });
   }
 
   // Режим ответа одним значением вместо двух флажков: «включён» и

@@ -1,0 +1,160 @@
+import { escapeHtml as esc } from './modules/utils.js';
+const CITIES={moscow:'Москва',kaspiysk:'Каспийск',unknown:'Город неизвестен',common:'Общий'};
+const clone=x=>JSON.parse(JSON.stringify(x));
+// Источник прав — сервер; клиентское ограничение только убирает недоступные действия.
+export async function openScenarioSettings({template,api,canManage,isOwner=false,upload,thumb,reload,editTemplate}) {
+ const opener=document.activeElement,overlay=document.createElement('div');
+ const path=`/api/salons/ai/templates/${encodeURIComponent(template.id)}/scenario`;
+ let snapshot=null,variants=[],city='common',busy=false,pending=null,prices=[],uncertain=false;
+ const options=(values,selected)=>Object.entries(values).map(([key,title])=>`<option value="${esc(key)}"${key===selected?' selected':''}>${esc(title)}</option>`).join('');
+ function stepMarkup(s,i){
+  return `<article class="scenario-step" data-index="${i}"><div class="scenario-step-head"><strong>Шаг ${i+1}</strong><button type="button" class="btn-ghost btn-xs" data-move="-1"${i===0?' disabled':''}>Выше</button><button type="button" class="btn-ghost btn-xs" data-move="1"${i===current().steps.length-1?' disabled':''}>Ниже</button><button type="button" class="btn-ghost btn-xs" data-remove>Удалить шаг</button></div><label>Тип шага<select data-step-field="type">${options({text:'Текст',question:'Вопрос',photo:'Фото',price:'Цена из прайса',handoff:'Передать администратору'},s.type)}</select></label>${s.type==='photo'?`<div class="scenario-media"><span>${esc(s.asset||'Фото не выбрано')}</span>${s.asset?`<img alt="Фото шага" data-asset="${esc(s.asset)}">`:''}<label>Загрузить фото<input type="file" accept="image/jpeg,image/png,image/webp" data-upload></label><p class="hint">JPG, PNG, WEBP до 25 МБ. Загрузка не меняет ответ до сохранения.</p></div>`:s.type==='price'?`<label>Зона из действующего прайса<select data-step-field="zone_key"><option value="">Выберите зону</option>${prices.map(z=>`<option value="${esc(z.zone_key)}"${z.zone_key===s.zone_key?' selected':''}>${esc(z.title)}</option>`).join('')}</select></label><p class="hint">Сумма берётся сервером из актуального включённого прайса. При неизвестном городе сначала нужен доставленный вопрос о городе.</p><label>Обёртка ответа (необязательно, {price})<textarea maxlength="1000" data-step-field="text" rows="2">${esc(s.text||'')}</textarea></label>`:`<label>Текст<textarea maxlength="1000" rows="3" data-step-field="text">${esc(s.text||'')}</textarea></label>`}${s.type==='question'?`<label>Ожидаемое поле<select data-step-field="expected">${options({none:'Не задано',city:'Город',zone:'Зона',weight:'Вес'},s.expected||'none')}</select></label>`:''}<label>После шага<select data-step-field="after"${s.type==='handoff'?' disabled':''}>${options({auto:'Следующий сразу',reply:'Дождаться ответа',city:'Дождаться города',stop:'Завершить'},s.after)}</select></label></article>`;
+ }
+ const dirty=()=>snapshot&&JSON.stringify(snapshot.variants)!==JSON.stringify(variants);
+ const current=()=>variants.find(v=>v.city===city);
+ overlay.className='scenario-backdrop';
+ overlay.innerHTML='<section data-scenario-modal role="dialog" aria-modal="true" aria-labelledby="scenarioTitle" tabindex="-1"><header><div><span class="hint">Настройки ответа</span><h2 id="scenarioTitle"></h2></div><button type="button" class="btn-ghost" data-close aria-label="Закрыть">×</button></header><main data-content>Загрузка…</main><div data-confirm role="region" aria-label="Подтверждение" hidden></div><footer><span data-message role="status" aria-live="polite"></span><button type="button" class="btn-ghost" data-close>Закрыть</button><button type="button" class="btn-primary" data-save disabled>Сохранить</button></footer></section>';
+ const modal=overlay.firstElementChild,content=overlay.querySelector('[data-content]'),message=overlay.querySelector('[data-message]'),confirmBox=overlay.querySelector('[data-confirm]'),save=overlay.querySelector('[data-save]');
+ overlay.querySelector('h2').textContent=template.title;
+ document.body.append(overlay);
+ const previousOverflow=document.body.style.overflow;
+ document.body.style.overflow='hidden';
+ const status=text=>{message.textContent=text;};
+ function setBusy(value){busy=value;content.inert=value||uncertain;save.disabled=value||uncertain||!canManage||!dirty();if(value)modal.focus();}
+ const close=()=>{overlay.remove();document.body.style.overflow=previousOverflow;const target=opener?.isConnected?opener:[...document.querySelectorAll('.ai-tpl-edit')].find(e=>e.dataset.id===template.id);target?.focus({preventScroll:true});};
+ function ask(text,label,action){
+  pending=action;confirmBox.hidden=false;content.inert=true;save.disabled=true;
+  confirmBox.innerHTML=`<p>${esc(text)}</p><button class="btn-danger-outline" type="button" data-yes>${esc(label)}</button> <button class="btn-ghost" type="button" data-no>Продолжить редактирование</button>`;
+  confirmBox.querySelector('[data-yes]').onclick=()=>{const fn=pending;dismiss();fn();};
+  confirmBox.querySelector('[data-no]').onclick=dismiss;
+  confirmBox.querySelector('[data-no]').focus();
+ }
+ function dismiss(){pending=null;confirmBox.hidden=true;setBusy(busy);modal.focus();}
+ function requestClose(){if(busy)return;if(uncertain){close();return;}if(dirty())ask('Есть несохранённые изменения. Отбросить их?','Отбросить изменения',close);else close();}
+ overlay.querySelectorAll('[data-close]').forEach(b=>b.onclick=requestClose);
+ overlay.onclick=e=>{if(e.target===overlay)requestClose();};
+ overlay.onkeydown=e=>{
+  if(e.key==='Escape'){e.preventDefault();e.stopPropagation();if(pending)dismiss();else requestClose();}
+  if(e.key==='Tab'){
+   const els=[...modal.querySelectorAll('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled)')].filter(e=>e.getClientRects().length&&!e.closest('[inert]'));
+   const first=els[0],last=els.at(-1);
+   if(e.shiftKey&&(document.activeElement===first||document.activeElement===modal)){e.preventDefault();last?.focus();}
+   else if(!e.shiftKey&&(document.activeElement===last||document.activeElement===modal)){e.preventDefault();first?.focus();}
+  }
+ };
+ modal.focus();
+ function updatePreview(){
+  const box=content.querySelector('[data-preview]'),v=current();if(!box||!v)return;
+  box.innerHTML=`<h3>Как выглядит ответ</h3><p class="hint">Предпросмотр структуры, не решение ассистента. Тему определяет Jev.</p><div class="scenario-preview-condition">${esc(v.matcher||'Задайте условия ответа')}</div>${v.steps.map((s,i)=>`<div class="scenario-preview-part"><span class="hint">${i+1} · ${esc({text:'Текст',question:'Вопрос',photo:'Фото',price:'Цена из актуальной БД',handoff:'Администратор'}[s.type]||s.type)}</span>${s.type==='photo'?`<div>Фото: ${esc(s.asset||'не выбрано')}</div>`:s.type==='price'?`<div>Сумма из актуального включённого прайса: ${esc(prices.find(p=>p.zone_key===s.zone_key)?.title||s.zone_key||'зона не выбрана')}</div>`:`<div>${esc(s.text||'Текст не задан')}</div>`}<small class="hint">${esc({auto:'Далее сразу',reply:'Ожидание ответа',city:'Ожидание города',stop:'Завершение'}[s.after]||'')}</small></div>`).join('')}<p class="hint">${!v.enabled||!v.autosend?'Черновик — не отправляется автоматически.':v.test_exempt?'Одобрен для всех; общие ограничения по-прежнему обязательны.':'Обкатка — только белый список.'}</p>`;
+ }
+ function updateMode(){
+  const v=current();if(!v)return;const mode=!v.enabled||!v.autosend?'draft':v.test_exempt?'all':'test';
+  const display=content.querySelector('[data-mode-display]');if(display)display.textContent='Режим: '+{draft:'черновик',test:'обкатка',all:'всем'}[mode];
+  content.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.mode===mode)));
+ }
+ function changed(){status('Не сохранено');save.disabled=!canManage||busy||!dirty();updatePreview();updateMode();}
+ function demote(){
+  const v=current(),old=snapshot.variants.find(x=>x.city===city);
+  if(old?.test_exempt){v.enabled=false;v.autosend=false;v.test_exempt=false;status('Изменённый выпущенный вариант возвращён в черновик. Нужно повторное одобрение.');}
+ }
+ function render(){
+  save.disabled=!canManage||busy||!dirty();
+  const v=current(),locked=!canManage||busy?' disabled':'';
+  content.innerHTML=`<div class="scenario-gates"><strong>Общие ограничения шаблона</strong><p>Включён: ${template.enabled?'да':'нет'} · Автоотправка: ${template.autosend?'да':'нет'}</p><p class="hint">Оба ограничения обязательны для любого города. Обкатка и белый список остаются включёнными; исключение снимает только белый список выбранного варианта.</p>${isOwner?`<div class="scenario-mode-actions"><button type="button" class="btn-ghost btn-sm" data-gate="enabled">${template.enabled?'Выключить шаблон':'Включить шаблон'}</button><button type="button" class="btn-ghost btn-sm" data-gate="autosend">${template.autosend?'Запретить автоотправку':'Разрешить автоотправку'}</button></div>`:''}</div><div class="scenario-tabs" role="tablist" aria-label="Город" title="Общий применяется только как единственный вариант. Раздельные города его не наследуют.">${Object.entries(CITIES).map(([key,title])=>`<button type="button" role="tab" aria-selected="${key===city}" data-city="${key}">${title}${variants.some(v=>v.city===key)?' •':''}</button>`).join('')}</div>${!v?`<section class="scenario-empty"><h3>${CITIES[city]}</h3>${city==='common'&&!variants.length?`<p>Общий (legacy) — работает без новой конфигурации.</p><pre>${esc(template.body||'')}</pre><p class="hint">Условия: ${esc(template.matcher||'')}</p>`:'<p>Вариант не настроен. Ответ другого города не подставляется.</p>'}<p class="hint">Создаётся пустой выключенный черновик. Для Москвы нет нового утверждённого текста.</p><button class="btn-ghost" type="button" data-create${locked}>Создать пустой черновик</button></section>`:`<div class="scenario-grid"><fieldset class="scenario-editor"${locked}><legend>${CITIES[city]}</legend><label>Независимые условия ответа<textarea data-field="matcher" rows="3" maxlength="4000">${esc(v.matcher)}</textarea></label><div class="scenario-mode" data-mode-display>Режим: ${!v.enabled||!v.autosend?'черновик':v.test_exempt?'всем':'обкатка'}</div><div class="scenario-mode-actions"><button type="button" class="btn-ghost" data-mode="draft">Черновик</button><button type="button" class="btn-ghost" data-mode="test">Обкатка</button><button type="button" class="btn-ghost" data-mode="all"${isOwner?'':' disabled title="Одобрение доступно только владельцу"'}>Всем</button></div><div data-steps>${v.steps.map(stepMarkup).join('')}</div><button class="btn-ghost" type="button" data-add>+ Шаг</button><button class="btn-ghost" type="button" data-delete-variant>Удалить вариант</button></fieldset><aside class="scenario-preview" data-preview></aside></div>`}`;
+  updatePreview();updateMode();
+  content.insertAdjacentHTML('beforeend',`<div class="scenario-tools"><button type="button" class="btn-ghost" data-edit-template${locked}>Общие поля и legacy-текст</button><button type="button" class="btn-danger-outline" data-delete-template${locked}>Удалить шаблон</button></div>`);
+  content.querySelector('[data-edit-template]').onclick=()=>{
+   if(!canManage||busy)return;
+   const go=()=>{close();editTemplate?.();};if(dirty())ask('Отбросить изменения сценария и открыть общие поля?','Открыть без сохранения',go);else go();
+  };
+  content.querySelector('[data-delete-template]').onclick=()=>{
+   if(!canManage||busy)return;
+   ask('Удалить весь шаблон со всеми городскими вариантами? Это действие нельзя отменить.','Удалить весь шаблон',async()=>{
+    setBusy(true);render();status('Удаляю…');
+    try{
+     const r=await api('DELETE',path.replace(/\/scenario$/,''));if(!r.ok)throw new Error(r.data?.error||'Не удалось удалить');
+     const fresh=await api('GET','/api/salons/ai/templates');if(!fresh.ok||!Array.isArray(fresh.data?.items)||fresh.data.items.some(t=>t.id===template.id))throw new Error('Удаление не подтверждено повторным чтением');
+     await reload?.();setBusy(false);close();document.getElementById('aiTplAddBtn')?.focus();
+    }catch(e){setBusy(false);render();modal.focus();status(e.message);}
+   });
+  };
+  content.querySelectorAll('[data-city]').forEach(b=>b.onclick=()=>{city=b.dataset.city;render();modal.focus();});
+  content.querySelector('[data-create]')?.addEventListener('click',()=>{
+   if(!canManage)return;variants.push({city,matcher:'',enabled:false,autosend:false,test_exempt:false,steps:[]});changed();render();
+  });
+  content.querySelector('[data-delete-variant]')?.addEventListener('click',()=>{
+   if(!canManage||busy)return;
+   ask(variants.length===1?'Удалить последний вариант? После сохранения снова начнёт действовать общий legacy-ответ с прежними ограничениями.':'Удалить вариант? Другие города останутся без изменений.','Удалить этот вариант',()=>{variants=variants.filter(x=>x.city!==city);changed();render();modal.focus();});
+  });
+  content.querySelectorAll('[data-gate]').forEach(b=>b.onclick=()=>{
+   if(!isOwner||busy)return;if(dirty()){status('Сначала сохраните или отбросьте изменения сценария.');return;}
+   const field=b.dataset.gate,value=!template[field];
+   ask(`Изменить общее ограничение «${field==='enabled'?'Включён':'Автоотправка'}» на «${value?'да':'нет'}»? Оно действует на все города; обкатка и одобрения не изменяются.`,'Изменить общее ограничение',async()=>{
+    setBusy(true);render();status('Сохраняю общее ограничение…');
+    try{
+     const r=await api('PUT',path.replace(/\/scenario$/,''),{[field]:value});if(!r.ok)throw new Error(r.data?.error||'Не удалось изменить');
+     const fresh=await api('GET','/api/salons/ai/templates');const t=fresh.ok&&fresh.data?.items?.find(t=>t.id===template.id);
+     if(!t||t[field]!==value)throw new Error('Не удалось подтвердить ограничение повторным чтением');
+     Object.assign(template,t);await reload?.();setBusy(false);render();modal.focus();status('Общее ограничение сохранено');
+    }catch(e){setBusy(false);render();modal.focus();status(e.message);}
+   });
+  });
+  content.querySelector('[data-add]')?.addEventListener('click',()=>{if(!canManage)return;demote();v.steps.push({type:'text',text:'',after:'auto'});changed();render();});
+  content.querySelector('[data-field="matcher"]')?.addEventListener('input',e=>{if(!canManage)return;demote();v.matcher=e.target.value;changed();});
+  content.querySelectorAll('[data-step-field]').forEach(el=>el.addEventListener(el.tagName==='SELECT'?'change':'input',()=>{
+   if(!canManage||busy)return;demote();const i=Number(el.closest('[data-index]').dataset.index),field=el.dataset.stepField;
+   if(field==='type'){
+    const type=el.value;v.steps[i]={type,after:type==='handoff'?'stop':'auto',...(type==='question'?{text:'',expected:'none'}:type==='photo'?{}:type==='price'?{zone_key:''}:{text:''})};
+    if(type==='handoff'){v.enabled=false;v.autosend=false;v.test_exempt=false;}
+    changed();render();modal.focus();
+   }else{v.steps[i][field]=el.value;changed();}
+  }));
+  content.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{
+   if(!canManage||busy)return;
+   const mode=b.dataset.mode;
+   if(mode!=='draft'&&v.steps.some(s=>s.type==='handoff')){status('Передача администратору работает только в черновике, без автоотправки.');return;}
+   const apply=()=>{v.enabled=mode!=='draft';v.autosend=mode!=='draft';v.test_exempt=mode==='all';changed();render();modal.focus();};
+   if(mode==='all'){
+    if(!isOwner){status('Одобрение доступно только владельцу.');return;}
+    const old=snapshot.variants.find(x=>x.city===city);
+    if(!old||JSON.stringify({...old,enabled:false,autosend:false,test_exempt:false})!==JSON.stringify({...v,enabled:false,autosend:false,test_exempt:false})){status('Сначала сохраните изменённый вариант в черновике или обкатке, затем одобрите отдельно.');return;}
+    ask(`Разрешить вариант «${CITIES[city]}» вне белого списка? Общие ограничения шаблона, уверенность и пауза сотрудника сохраняются. Другие города не изменятся.`,'Одобрить этот вариант',apply);
+   }else apply();
+  });
+  content.querySelectorAll('[data-move]').forEach(b=>b.onclick=()=>{
+   if(!canManage||busy)return;const i=Number(b.closest('[data-index]').dataset.index),j=i+Number(b.dataset.move);if(j<0||j>=v.steps.length)return;
+   demote();[v.steps[i],v.steps[j]]=[v.steps[j],v.steps[i]];changed();render();modal.focus();
+  });
+  content.querySelectorAll('[data-remove]').forEach(b=>b.onclick=()=>{
+   if(!canManage||busy)return;const i=Number(b.closest('[data-index]').dataset.index);
+   ask('Удалить шаг из этого варианта? Изменение вступит в силу после сохранения.','Удалить',()=>{demote();v.steps.splice(i,1);changed();render();modal.focus();});
+  });
+  content.querySelectorAll('[data-upload]').forEach(input=>input.onchange=async()=>{
+   if(!canManage||busy)return;const file=input.files?.[0],step=v.steps[Number(input.closest('[data-index]').dataset.index)];if(!file)return;
+   if(!/^image\/(jpeg|png|webp)$/.test(file.type)||file.size>25*1024*1024){status('Нужен JPG, PNG или WEBP до 25 МБ.');input.value='';return;}
+   setBusy(true);save.disabled=true;content.querySelector('fieldset').disabled=true;status('Загружаю фото…');
+   try{
+    const result=await upload(path+'/image',file);
+    if(!result.ok||!result.data?.asset)throw new Error(result.data?.message||result.data?.error||'Фото не загружено');
+    demote();step.asset=result.data.asset;setBusy(false);changed();render();modal.focus();
+   }catch(e){setBusy(false);render();status(e.message);modal.focus();}
+  });
+  content.querySelectorAll('[data-asset]').forEach(async img=>{const url=await thumb?.(img.dataset.asset);if(url&&img.isConnected)img.src=url;});
+ }
+ async function read(){
+  const r=await api('GET',path);
+  if(!r.ok||!Number.isInteger(r.data?.version)||!Array.isArray(r.data?.variants))throw new Error(r.data?.message||'Не удалось прочитать сценарий. Настройки не изменены.');
+  return r.data;
+ }
+ save.onclick=async()=>{
+  if(!canManage||busy||uncertain||!dirty())return;
+  if(variants.some(v=>!v.steps.length||v.steps.some(s=>['text','question'].includes(s.type)&&!s.text?.trim()))){status('Добавьте хотя бы один непустой шаг в каждом варианте.');return;}
+  setBusy(true);save.disabled=true;status('Сохраняю…');
+  const r=await api('PUT',path,{expected_version:snapshot.version,variants:clone(variants)});
+  if(!r.ok){setBusy(false);save.disabled=false;modal.focus();status(r.status===409?'Конфликт: сценарий изменён другим сотрудником. Ваш черновик сохранён в окне. Закройте без сохранения и откройте заново.':r.data?.message||r.data?.error||'Не удалось сохранить');return;}
+  try {snapshot=await read();variants=clone(snapshot.variants);setBusy(false);render();modal.focus();status('Сохранено');await reload?.();}
+  catch(e){uncertain=true;setBusy(false);modal.focus();status('Запись принята, но повторное чтение не удалось. Не повторяйте сохранение: закройте и откройте окно заново.');}
+ };
+ try {const results=await Promise.all([read(),api('GET','/api/salons/ai/price')]);snapshot=results[0];prices=(results[1].ok?results[1].data?.items||[]:[]).filter(z=>z.enabled);if(!overlay.isConnected)return;variants=clone(snapshot.variants);city=variants.find(v=>v.city==='common')?'common':variants[0]?.city||'common';render();}
+ catch(e){if(overlay.isConnected){content.textContent=e.message;status('Ошибка чтения');}}
+}
