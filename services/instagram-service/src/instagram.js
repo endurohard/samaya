@@ -504,6 +504,9 @@ class InstagramManager {
    */
   async sendToThread(threadId, text, opts = {}) {
     const manual = isManualContext(opts.context, { kind: 'dm', id: threadId });
+    // Graph IGSID is not a browser thread id. No verified cross-namespace
+    // mapping exists; never consume a Graph permit for an unrelated page.
+    if (opts.scenario && !manual) return { ok: false, blocked: true };
     if (TEST_MODE) {
       console.log(`[IG][ТЕСТ] не отправлено в ${threadId}: ${text}`);
       return { ok: true, test_mode: true };

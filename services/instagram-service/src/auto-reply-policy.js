@@ -1,5 +1,6 @@
 // Любая доставка без проверенного human intent считается автоматической.
 import { pool } from './store.js';
+import { authorizeScenario } from './scenario-permit.js';
 
 export const AUTO_REPLY_BLOCKED = Object.freeze({
   ok: false, blocked: true, reason: 'автоответ остановлен политикой обкатки',
@@ -43,7 +44,7 @@ async function currentPolicy() {
 }
 
 // Читаем фактического получателя строго в компании процесса, не supplied username.
-export async function transportAllowed(target, { context, beforeSend } = {}) {
+export async function transportAllowed(target, { context, beforeSend, scenario, payload, consumeScenario = false } = {}) {
   try {
     if (!validId(companyId()) || !target || !validId(target.id)) return false;
     if (beforeSend && !(await beforeSend())) return false;
@@ -70,6 +71,8 @@ export async function transportAllowed(target, { context, beforeSend } = {}) {
     if (isManualContext(context, target)) return true;
     const policy = await currentPolicy();
     if (!policy) return false;
+    // Scenario dispatch stays bound even for whitelisted recipients / OFF.
+    if (scenario) return authorizeScenario(target, scenario, consumeScenario ? payload : (payload || scenario.payload), consumeScenario);
     if (!policy.test_mode) return true;
     const username = normalizeUsername(row.username);
     return !!username && policy.test_users.some(user => normalizeUsername(user) === username);

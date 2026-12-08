@@ -11,6 +11,7 @@
 import { upsertThread, saveMessages, saveDraft, clearDraft, findClientByPhone, linkThreadToClient, threadHasName, threadUsername, markBot } from './store.js';
 import { sendMessage, fetchProfile } from './graph.js';
 import { autoReplyAllowed } from './auto-reply-policy.js';
+import { confirmScenarioDelivery } from './scenario-delivery.js';
 import { sendParts } from './parts.js';
 import { createThreadQueue, joinTexts } from './queue.js';
 
@@ -97,7 +98,7 @@ async function notifyUndelivered(threadId, clientName, reason, draft) {
 }
 
 /** Спросить у ассистента, что ответить. */
-async function askAssistant(text, threadId, clientName) {
+async function askAssistant(text, threadId, clientName, scenarioOnly = false) {
   try {
     const r = await fetch(`${SALON_URL}/api/salons/ai/reply`, {
       method: 'POST',
@@ -107,7 +108,8 @@ async function askAssistant(text, threadId, clientName) {
         // здесь нет и быть не может.
         Authorization: `Bearer ${INTERNAL_TOKEN}`,
       },
-      body: JSON.stringify({ text, thread_id: threadId, channel: 'instagram', client_name: clientName }),
+      body: JSON.stringify({ text, thread_id: threadId, channel: 'instagram', client_name: clientName,
+        ...(scenarioOnly ? { scenario_only: true } : {}) }),
       // 60 с, а не 25: классификатор при сетевом сбое делает до трёх
       // попыток (мост до TypeSafe моргает), и на это у него свой бюджет
       // в 50 с. Прежние 25 с обрывали запрос снаружи посреди второй
@@ -210,13 +212,14 @@ export async function handleMessages(items) {
     // Режим обкатки: отвечаем только аккаунтам из белого списка.
     // Сообщение уже сохранено выше — администратор увидит переписку
     // целиком, просто ассистент в неё не вмешивается.
-    if (!(await autoReplyAllowed(it.threadId))) {
+    const scenarioOnly = !(await autoReplyAllowed(it.threadId));
+    if (scenarioOnly && !it.text) {
       stats.skipped += 1;
       continue;
     }
 
     // Связывание по номеру из текста.
-    if (!clientId && it.text) {
+    if (!scenarioOnly && !clientId && it.text) {
       const digits = phoneFrom(it.text);
       if (digits) {
         const c = await findClientByPhone(digits);
@@ -246,7 +249,7 @@ export async function handleMessages(items) {
     // Ответ готовится не сразу, а по пачке: клиент часто пишет несколькими
     // сообщениями подряд, и отвечать надо на всё написанное, а не на первую
     // реплику (см. queue.js).
-    replyQueue.push(it.threadId, { text: it.text, who: who ? '@' + who : null, clientId });
+    replyQueue.push(it.threadId, { text: it.text, who: who ? '@' + who : null, clientId, scenarioOnly });
     stats.queued++;
   }
 
@@ -286,13 +289,31 @@ async function answerBatch(threadId, batch) {
   const { who, clientId } = last;
   if (batch.length > 1) console.log(`[IG][ии] ${threadId}: пачка из ${batch.length} сообщ.`);
 
-  const d = await askAssistant(text, threadId, who);
+  const scenarioOnly = batch.some(b => b.scenarioOnly) || !(await autoReplyAllowed(threadId));
+  const d = await askAssistant(text, threadId, who, scenarioOnly);
   if (!d.ok) {
     console.warn(`[IG][ии] ${threadId}: ${d.reason}`);
     return;
   }
 
   if (d.action === 'skipped') return;
+
+  if (d.scenario_delivery) {
+    // Dedicated configured flow: no legacy intro/state write, and no success
+    // callback until every accepted part is persisted with a provider id.
+    if (!AUTOREPLY || d.action !== 'sent' || !d.reply_in_parts
+        || !Array.isArray(d.reply_parts) || !d.reply_parts.length) return;
+    const result = await sendParts(threadId, d.reply_parts, clientId,
+      { scenario: { permit: d.scenario_delivery.permit } });
+    if (result.ok && result.sent === d.reply_parts.length) {
+      const confirmed = await confirmScenarioDelivery(threadId, d.scenario_delivery.permit,
+        d.reply_parts, result.provider_ids);
+      if (confirmed) await clearDraft(threadId);
+    }
+    return;
+  }
+  // A restricted compute response never promotes legacy action:'sent'.
+  if (scenarioOnly) return;
 
   // Вступление с фотографиями зон (круговая липосакция ног). Ассистент отдаёт
   // его только вместе с отправляемым ответом и только при autosend шаблона,

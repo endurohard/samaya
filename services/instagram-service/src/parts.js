@@ -11,6 +11,8 @@
 // отдаётся подписанной ссылкой с коротким сроком — тем же механизмом,
 // что и вложение, отправленное администратором из админки.
 import { AUTO_REPLY_BLOCKED, transportAllowed } from './auto-reply-policy.js';
+import { persistScenarioPart } from './scenario-delivery.js';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -101,6 +103,19 @@ async function sendAsset(threadId, name, opts) {
   const found = await assetBytes(name);
   if (!found) return { ok: false, error: `картинка «${name}» не найдена` };
 
+  if (opts.scenario) {
+    const scoped = { ...opts, scenario: { ...opts.scenario,
+      payload: { type: 'photo', asset: name, sha256: crypto.createHash('sha256').update(found.buf).digest('hex') } } };
+    if (!(await transportAllowed({ kind: 'dm', id: threadId }, scoped))) return AUTO_REPLY_BLOCKED;
+    // A legacy cached attachment id is not cryptographic evidence of bytes.
+    // Scenario photos always send the exact authorized bytes, never a cache.
+    const r = await sendMediaMessage(threadId, { buf: found.buf, mime: found.mime,
+      name: `${name}.jpg`, asset: name }, 'image', scoped);
+    if (!r.ok) return r;
+    const saved = await saveOutgoingMedia(found.buf, found.mime);
+    return { ok: true, messageId: r.messageId, saved };
+  }
+
   const key = `${name}|${found.buf.length}|${found.stamp || 0}`;
   let attachmentId = await cachedAttachment(key).catch(() => null);
 
@@ -144,14 +159,22 @@ async function sendAsset(threadId, name, opts) {
 // Контекст ручного шаблона сохраняется на каждой части и fallback.
 export async function sendParts(threadId, parts, clientId, opts = {}) {
   let sent = 0;
+  const providerIds = [];
   for (const p of parts) {
     if (sent) await sleep(rnd(1500, 3500));
-    if (!(await transportAllowed({ kind: 'dm', id: threadId }, opts))) return { ...AUTO_REPLY_BLOCKED, sent };
+    const partOpts = opts.scenario ? { ...opts, scenario: { permit: opts.scenario.permit, part_index: sent,
+      payload: p.type === 'text' ? { type: 'text', text: p.text } : null } } : opts;
+    if (!(opts.scenario && p.type === 'image')
+        && !(await transportAllowed({ kind: 'dm', id: threadId }, partOpts))) return { ...AUTO_REPLY_BLOCKED, sent };
 
     if (p.type === 'text') {
-      const r = await sendMessage(threadId, p.text, opts);
+      const r = await sendMessage(threadId, p.text, partOpts);
       if (!r.ok) return { ...r, sent };
-      await saveMessages(threadId, [{
+      if (opts.scenario) {
+        try { await persistScenarioPart(threadId, p, r.messageId, clientId); }
+        catch (e) { return { ok: false, sent: sent + 1, error: e.message }; }
+        providerIds.push(r.messageId);
+      } else await saveMessages(threadId, [{
         from_me: true, body: p.text, stamp: new Date().toISOString(),
       }], clientId).catch(e => console.warn('[IG][части] запись текста:', e.message));
       sent++;
@@ -159,9 +182,13 @@ export async function sendParts(threadId, parts, clientId, opts = {}) {
     }
 
     if (p.type === 'image') {
-      const r = await sendAsset(threadId, p.asset, opts);
+      const r = await sendAsset(threadId, p.asset, partOpts);
       if (!r.ok) return { ...r, sent };
-      await saveMessages(threadId, [{
+      if (opts.scenario) {
+        try { await persistScenarioPart(threadId, p, r.messageId, clientId, r.saved); }
+        catch (e) { return { ok: false, sent: sent + 1, error: e.message }; }
+        providerIds.push(r.messageId);
+      } else await saveMessages(threadId, [{
         from_me: true, body: '', stamp: new Date().toISOString(),
         has_media: true, media_kind: 'image',
         // Файл уже у нас — перекачивать его из Meta незачем.
@@ -171,7 +198,7 @@ export async function sendParts(threadId, parts, clientId, opts = {}) {
       continue;
     }
   }
-  return { ok: true, sent };
+  return { ok: true, sent, ...(opts.scenario ? { provider_ids: providerIds } : {}) };
 }
 
 /** Только читаем привязку: подготовка отправки не должна менять превью и unread при отказе. */

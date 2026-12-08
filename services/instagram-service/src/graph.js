@@ -197,10 +197,14 @@ async function sendMediaMessageOnce(recipientIgsid, file, kind = 'image', opts) 
   const target = viaInstagramLogin ? 'me' : cred.igId;
   const type = kind === 'video' ? 'video' : (kind === 'audio' ? 'audio' : 'image');
 
+  const mediaOpts = { ...opts, consumeScenario: true,
+    payload: type === 'image' && Buffer.isBuffer(file?.buf) && file.buf.length
+      ? { type: 'photo', asset: file.asset, sha256: crypto.createHash('sha256').update(file.buf).digest('hex') } : null };
+
   // Уже загруженное вложение отправляется по attachment_id — это и есть
   // причина кэша: схемы зон одни и те же, а загрузка 100 КБ на каждое
   // сообщение связки заметно её замедляет.
-  const body = file?.attachmentId
+  const body = file?.attachmentId && !opts?.scenario
     ? JSON.stringify({
         recipient: { id: String(recipientIgsid) },
         message: { attachment: { type, payload: { attachment_id: String(file.attachmentId) } } },
@@ -210,7 +214,7 @@ async function sendMediaMessageOnce(recipientIgsid, file, kind = 'image', opts) 
   try {
     let r;
     if (body) {
-      if (!(await transportAllowed({ kind: 'dm', id: recipientIgsid }, opts))) return AUTO_REPLY_BLOCKED;
+      if (!(await transportAllowed({ kind: 'dm', id: recipientIgsid }, mediaOpts))) return AUTO_REPLY_BLOCKED;
       r = await fetch(`https://${cred.host}/${cred.version}/${target}/messages`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${cred.token}`, 'Content-Type': 'application/json' },
@@ -227,7 +231,7 @@ async function sendMediaMessageOnce(recipientIgsid, file, kind = 'image', opts) 
       fd.append('message', JSON.stringify({ attachment: { type, payload: { is_reusable: false } } }));
       fd.append('filedata', new Blob([file.buf], { type: file.mime || 'image/jpeg' }),
         file.name || 'file.jpg');
-      if (!(await transportAllowed({ kind: 'dm', id: recipientIgsid }, opts))) return AUTO_REPLY_BLOCKED;
+      if (!(await transportAllowed({ kind: 'dm', id: recipientIgsid }, mediaOpts))) return AUTO_REPLY_BLOCKED;
       r = await fetch(`https://${cred.host}/${cred.version}/${target}/messages`, {
         method: 'POST',
         // Content-Type не ставим руками: FormData сам добавит boundary,
@@ -298,6 +302,7 @@ export async function uploadAttachment(buf, mime = 'image/jpeg', name = 'file.jp
 }
 
 async function sendMessageOnce(recipientIgsid, text, opts) {
+  const wireText = String(text).slice(0, 1000);
   const cred = await credentials();
   if (!cred) return { ok: false, error: 'токен Instagram не сохранён (Настройки → Интеграции)' };
   // Для Instagram Login id не нужен — он зашит в токен (путь /me/messages).
@@ -314,7 +319,9 @@ async function sendMessageOnce(recipientIgsid, text, opts) {
   const target = viaInstagramLogin ? 'me' : cred.igId;
   const url = `https://${cred.host}/${cred.version}/${target}/messages`;
   try {
-    if (!(await transportAllowed({ kind: 'dm', id: recipientIgsid }, opts))) return AUTO_REPLY_BLOCKED;
+    if (!(await transportAllowed({ kind: 'dm', id: recipientIgsid }, {
+      ...opts, payload: { type: 'text', text: wireText }, consumeScenario: true,
+    }))) return AUTO_REPLY_BLOCKED;
     const r = await fetch(url, {
       method: 'POST',
       headers: {
@@ -323,7 +330,7 @@ async function sendMessageOnce(recipientIgsid, text, opts) {
       },
       body: JSON.stringify({
         recipient: { id: String(recipientIgsid) },
-        message: { text: String(text).slice(0, 1000) },
+        message: { text: wireText },
       }),
       signal: AbortSignal.timeout(20_000),
       dispatcher,
@@ -383,10 +390,12 @@ async function withRetry(what, attempt) {
 // Проверка стоит внутри попытки, после credentials и прямо перед fetch:
 // повтор после сетевой паузы тоже не должен обходить новую обкатку.
 export async function sendMessage(recipientIgsid, text, opts = {}) {
+  if (opts.scenario) return sendMessageOnce(recipientIgsid, text, opts);
   return withRetry('отправка текста', () => sendMessageOnce(recipientIgsid, text, opts));
 }
 
 export async function sendMediaMessage(recipientIgsid, file, kind = 'image', opts = {}) {
+  if (opts.scenario) return sendMediaMessageOnce(recipientIgsid, file, kind, opts);
   return withRetry('отправка вложения', () => sendMediaMessageOnce(recipientIgsid, file, kind, opts));
 }
 
@@ -397,7 +406,11 @@ export async function sendMediaMessage(recipientIgsid, file, kind = 'image', opt
  * Токен идёт заголовком, а не в адресе: адрес попадает в логи прокси и в
  * тексты ошибок. Сетевые сбои повторяются тем же порядком, что отправка.
  */
-export async function graphCall(method, relPath, { query = {}, body = null, context, beforeSend, commentId } = {}) {
+export async function graphCall(method, relPath, { query = {}, body = null, context, beforeSend, commentId, scenario } = {}) {
+  // Snapshot before any await: the policy and wire must see identical bytes.
+  const wireBody = body ? JSON.stringify(body) : null;
+  body = wireBody ? JSON.parse(wireBody) : null;
+  query = { ...query };
   // Универсальный wrapper тоже sink: caller не может забыть guard или
   // подменить subject разрешённым комментарием для произвольного parent.
   const verb = String(method).toUpperCase();
@@ -431,14 +444,19 @@ export async function graphCall(method, relPath, { query = {}, body = null, cont
   const url = `https://${cred.host}/${cred.version}/${p}${qs ? `?${qs}` : ''}`;
   const once = async () => {
     try {
-      if (deliveryTarget && !(await transportAllowed(deliveryTarget, { context, beforeSend }))) return AUTO_REPLY_BLOCKED;
+      const payload = deliveryTarget?.kind === 'dm' && body?.message
+        && Object.keys(body).length === 2 && Object.keys(body.message).length === 1
+        && typeof body.message.text === 'string' && !Object.keys(query).length
+        ? { type: 'text', text: body.message.text } : null;
+      if (deliveryTarget && !(await transportAllowed(deliveryTarget,
+        { context, beforeSend, scenario, payload, consumeScenario: true }))) return AUTO_REPLY_BLOCKED;
       const r = await fetch(url, {
         method,
         headers: {
           Authorization: `Bearer ${cred.token}`,
           ...(body ? { 'Content-Type': 'application/json' } : {}),
         },
-        ...(body ? { body: JSON.stringify(body) } : {}),
+        ...(wireBody ? { body: wireBody } : {}),
         signal: AbortSignal.timeout(20_000),
         dispatcher,
       });
@@ -454,7 +472,7 @@ export async function graphCall(method, relPath, { query = {}, body = null, cont
       return { ok: false, error: `сеть: ${e.cause?.code || e.message}` };
     }
   };
-  return withRetry(`Graph ${method} ${p.split('?')[0]}`, once);
+  return scenario ? once() : withRetry(`Graph ${method} ${p.split('?')[0]}`, once);
 }
 
 /**

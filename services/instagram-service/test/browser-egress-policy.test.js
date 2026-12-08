@@ -38,6 +38,20 @@ const { createManualContext } = await import('../src/auto-reply-policy.js');
 const manual = id => ({ context: createManualContext({ companyId: process.env.DEFAULT_COMPANY_ID, actorId: 'staff', target: { kind: 'dm', id } }) });
 const live = () => ({ context: createManualContext({ companyId: process.env.DEFAULT_COMPANY_ID, actorId: 'staff', target: { kind: 'live', id: 'page' } }) });
 
+test('scenario browser: Graph IGSID permit never authorizes browser thread namespace', async () => {
+  process.env.INTERNAL_TOKEN = 'fixture-service';
+  policy = {testMode:true,testUsers:[]};
+  const checks=[];
+  mock.method(globalThis,'fetch',async(_url,opts)=>{
+    checks.push(JSON.parse(opts.body)); return {ok:true,json:async()=>({ok:true})};
+  });
+  const r=await ig.sendToThread('123','approved\ntext',{scenario:{permit:'a'.repeat(64),part_index:0,payload:{type:'text',text:'approved text'}}});
+  assert.equal(r.blocked,true);
+  assert.deepEqual(page.sent,[]);
+  assert.deepEqual(checks,[],'no cross-namespace permit consumption');
+  assert.equal(page.composer,'');
+});
+
 test('recipient binding: prefix 123456 не является проверенным target 123', async () => {
   policy = { testMode: true, testUsers: ['Client'] };
   page.setUrl('https://www.instagram.com/direct/t/123456/');
