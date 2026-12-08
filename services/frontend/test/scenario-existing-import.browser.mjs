@@ -16,6 +16,7 @@ async function fixture(width,config={}){
   if(u.pathname.startsWith('/api/')){
    if(['POST','PUT','PATCH','DELETE'].includes(req.method()))writes.push({method:req.method(),path:u.pathname,body:req.postDataJSON()});else if(req.method()==='GET')reads.push(u.pathname);
    let data={items:[]};
+   if(u.pathname==='/api/salons/ai/channel')data={test_mode:true,test_users:['tester']};
    if(u.pathname==='/api/salons/ai/templates')data={items:[template]};
    if(u.pathname.endsWith('/legacy-import')){
     if(req.method()==='GET'){

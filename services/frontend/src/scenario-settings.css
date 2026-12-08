@@ -50,6 +50,11 @@
 .scenario-tabs [aria-selected=true], .scenario-mode-actions [aria-pressed=true] { background: var(--primary); color: white; }
 .scenario-gates { background: var(--bg-soft); border: 1px solid var(--border); border-radius: 12px; padding: 12px 16px; }
 .scenario-gates p { margin: 6px 0; }
+.scenario-audience { min-width: 0; margin: 0 0 16px; padding: 12px 16px; border: 2px solid var(--primary); border-radius: 12px; overflow-wrap: anywhere; }
+.scenario-audience legend { font-weight: 600; padding: 0 6px; }
+.scenario-audience label { display: flex; align-items: center; gap: 10px; min-height: 44px; cursor: pointer; font-weight: 600; }
+.scenario-audience input[type=radio] { flex: 0 0 18px; width: 18px; height: 18px; margin: 0; accent-color: var(--primary); }
+.scenario-audience p { margin: 6px 0; }
 .scenario-mode { font-weight: 600; margin: 12px 0; }
 .scenario-mode-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .scenario-step { border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin: 12px 0; background: var(--bg-soft); }
@@ -118,6 +123,6 @@
   .scenario-backdrop header h2 { font-size: 18px; }
   .scenario-backdrop footer { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .scenario-backdrop footer [data-message] { grid-column: 1 / -1; }
-  .scenario-backdrop footer button { margin: 0; }
+  .scenario-backdrop footer button { margin: 0; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
   .scenario-tabs { top: -12px; }
 }

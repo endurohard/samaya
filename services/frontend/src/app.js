@@ -8617,11 +8617,15 @@ import {
     });
   }
 
+  let aiChannelTestMode=null,aiChannelRead=null;
   async function loadAiChannel() {
     const chk = document.getElementById('aiTestMode');
     if (!chk) return;
-    const r = await apiCall('GET', '/api/salons/ai/channel');
+    aiChannelTestMode=null;
+    aiChannelRead=apiCall('GET', '/api/salons/ai/channel');
+    const r = await aiChannelRead;
     if (!r.ok) return;
+    aiChannelTestMode=typeof r.data?.test_mode==='boolean'?r.data.test_mode:null;
     const on = !!r.data?.test_mode;
     chk.checked = on;
     const box = document.getElementById('aiTestBox');
@@ -8778,7 +8782,8 @@ import {
     if (!template) return;
     void openScenarioSettings({ template, api: apiCall, upload: apiUpload, thumb: aiTplThumb,
       canManage, isOwner: claims.role === 'owner', reload: loadAiTemplates,
-      editTemplate: () => openTemplateEditor({ template, api: apiCall, canManage, reload: loadAiTemplates }) });
+      getTestMode: async()=>{await aiChannelRead;return aiChannelTestMode;},
+      editTemplate: (options={}) => openTemplateEditor({ template, api: apiCall, canManage, reload: loadAiTemplates, ...options }) });
   }
 
   // Режим ответа одним значением вместо двух флажков: «включён» и

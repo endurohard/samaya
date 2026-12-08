@@ -207,7 +207,7 @@ try {
   assert.equal(created.enabled,false);
   assert.equal(created.autosend,false);
   await page.locator('.ai-tpl-edit[data-id="t1"]').click();
-  await modal.getByRole('button',{name:'Общие поля и legacy-текст'}).click();
+  await modal.getByRole('button',{name:'Название, условия и общий текст'}).click();
   await creator.waitFor();
   await creator.locator('[name="body"]').fill('Новая общая редакция');
   await creator.getByRole('button',{name:'Сохранить общие поля',exact:true}).click();
