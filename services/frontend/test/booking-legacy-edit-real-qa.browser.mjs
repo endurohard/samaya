@@ -11,6 +11,10 @@ assert.equal(target.pathname, '/postgres');
 const { Pool } = createRequire(import.meta.url)('../../salon-service/node_modules/pg');
 const pool = new Pool({ connectionString: target.href });
 const auth = JSON.parse(await readFile(process.env.SAMAYA_QA_AUTH_FILE, 'utf8'));
+const { SignJWT } = await import('../../salon-service/node_modules/jose/dist/node/esm/index.js');
+auth.token = await new SignJWT({ company_id: auth.user.company_id, role: auth.user.role, type: 'access' })
+  .setProtectedHeader({ alg: 'HS256' }).setSubject(auth.user.id).setIssuedAt().setExpirationTime('1h')
+  .sign(new TextEncoder().encode(auth.secret));
 const { chromium } = await import(process.env.SAMAYA_PLAYWRIGHT_PATH || 'playwright');
 const browser = await chromium.launch({ channel: 'chrome', headless: true });
 const headers = { Authorization: `Bearer ${auth.token}` };
@@ -51,6 +55,8 @@ try {
       await page.locator('#bDate').dispatchEvent('change');
       await page.locator('.bk-schedule-setup').waitFor({state:'visible'});
       await page.locator('#bNotes').fill('QA legacy updated');
+      await page.locator('[name="shift_start"]').fill('09:01');
+      assert.equal(await page.locator('[name="shift_start"]').evaluate(el => el.form), null);
       assert.equal(await page.locator('#bCity').inputValue(), '');
       assert.equal(await page.locator('#addBookingForm').evaluate(form => form.checkValidity()), true);
       const responsePromise = page.waitForResponse(r => r.url().endsWith('/api/bookings/' + id) && r.request().method() === 'PATCH');

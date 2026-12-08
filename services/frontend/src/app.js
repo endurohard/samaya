@@ -3893,8 +3893,10 @@ import {
       return;
     }
     const shift = result.data.items.find(item => item.work_date === date);
-    if (shift && !shift.is_day_off) {
-      bkSlotsMessage(`На эту дату уже задана смена${shift.city ? `: ${shift.city}` : ''}. Проверьте город записи и график — существующая смена не изменена.`);
+    if (shift) {
+      bkSlotsMessage(shift.is_day_off
+        ? `На эту дату в графике отмечен выходной${shift.city ? `: ${shift.city}` : ''}. Выходной сохранён. Для изменения откройте график.`
+        : `На эту дату уже задана смена${shift.city ? `: ${shift.city}` : ''}. Проверьте город записи и график — существующая смена не изменена.`);
       linkToSchedule();
       return;
     }
@@ -3903,20 +3905,48 @@ import {
     const who = cachedMasters.find(item => item.id === masterId)?.display_name || 'Сотрудник';
     // Поля отдельного действия не участвуют в проверке/отправке основной записи.
     panel.innerHTML = `<strong>Задать смену на выбранную дату</strong>
-      <p>${escapeHtml(who)} · ${escapeHtml(date)}. ${shift?.is_day_off
-        ? 'В графике отмечен выходной. Кнопка «Заменить выходной сменой» явно заменит его рабочей сменой только на эту дату.'
-        : 'Изменится только этот день выбранного сотрудника. Запись станет доступна после получения свободных окон.'}</p>
+      <p>${escapeHtml(who)} · ${escapeHtml(date)}. Изменится только этот день выбранного сотрудника. Выберите город и проверьте часы организации перед созданием смены.</p>
       <div class="bk-shift-fields">
         <label>Начало смены<input name="shift_start" form="" type="time" step="300" /></label>
         <label>Конец смены<input name="shift_end" form="" type="time" step="300" /></label>
         <label>Город смены<select name="shift_city" form=""><option value="">Выберите город</option><option>Москва</option><option>Каспийск</option></select></label>
       </div>
+      <p class="bk-shift-hours" role="status">Выберите город — подставим часы организации на эту дату.</p>
       <p class="bk-shift-error" role="status" aria-live="polite"></p>
-      <button type="button" class="btn-secondary">${shift?.is_day_off ? 'Заменить выходной сменой' : 'Создать смену'}</button>`;
+      <button type="button" class="btn-secondary">Создать смену</button>`;
     const cityInput = panel.querySelector('[name="shift_city"]');
-    cityInput.value = shift?.city || document.getElementById('bCity').value || '';
+    const startInput = panel.querySelector('[name="shift_start"]');
+    const endInput = panel.querySelector('[name="shift_end"]');
+    const hoursHint = panel.querySelector('.bk-shift-hours');
+    // Не наследуем город из записи: создание отсутствующего дня требует явного выбора.
+    cityInput.value = '';
     const button = panel.querySelector('button');
     const error = panel.querySelector('.bk-shift-error');
+    let hoursRequest = 0;
+    cityInput.addEventListener('change', async () => {
+      const request = ++hoursRequest;
+      const city = cityInput.value;
+      startInput.value = endInput.value = '';
+      error.textContent = '';
+      button.disabled = startInput.disabled = endInput.disabled = !!city;
+      hoursHint.textContent = city ? 'Получаем часы организации…' : 'Выберите город — подставим часы организации на эту дату.';
+      if (!city) return;
+      const response = await apiCall('GET', `/api/salons/schedule/organization-hours?date=${encodeURIComponent(date)}&city=${encodeURIComponent(city)}`);
+      if (!current() || request !== hoursRequest) return;
+      const hours = response.data;
+      const time = value => typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+      if (response.ok && hours?.date === date && hours.city === city && hours.status === 'open'
+        && time(hours.start_time) && time(hours.end_time) && hours.start_time < hours.end_time) {
+        startInput.value = hours.start_time;
+        endInput.value = hours.end_time;
+        hoursHint.textContent = `Часы организации на ${date}: ${hours.start_time}–${hours.end_time}. При необходимости измените вручную.`;
+      } else {
+        hoursHint.textContent = response.ok && hours?.status === 'closed'
+          ? 'По графику организация закрыта. Для согласованного выхода укажите часы вручную.'
+          : 'Часы организации не заданы или недоступны. Укажите согласованные часы вручную — интервал не подставлен.';
+      }
+      button.disabled = startInput.disabled = endInput.disabled = false;
+    });
     button.addEventListener('click', async () => {
       if (!current() || !canSetBookingShift() || button.disabled) return;
       const start = panel.querySelector('[name="shift_start"]').value;
@@ -3926,7 +3956,7 @@ import {
         error.textContent = 'Укажите город и начало/конец смены в пределах одного дня; конец должен быть позже начала.';
         return;
       }
-      button.disabled = true;
+      button.disabled = cityInput.disabled = true;
       error.textContent = 'Проверяем и сохраняем смену…';
       try {
         // Повторный GET нужен для раннего сообщения; атомарную защиту обеспечивает expected в PUT.
@@ -3959,10 +3989,12 @@ import {
           error.textContent = 'Не удалось подтвердить сохранение смены. Проверьте график перед записью.';
           return;
         }
+        // Город явно согласован при создании смены; переносим его в запись только после readback.
+        document.getElementById('bCity').value = city;
         // Не сбрасываем форму: клиент и svcRows остаются, обновляются только свободные окна.
         await loadBookingSlots();
       } finally {
-        button.disabled = false;
+        button.disabled = cityInput.disabled = false;
       }
     });
     bkSlotsBox()?.replaceChildren(panel);
