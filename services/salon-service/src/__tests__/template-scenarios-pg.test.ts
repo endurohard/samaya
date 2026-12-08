@@ -19,6 +19,7 @@ import router from '../routes/ai';
 import { errorHandler } from '../middleware';
 import { notifyNeedsReply } from '../ai/telegram';
 import { rememberNotification } from '../ai/telegram-replies';
+import * as priceDialog from '../ai/price-dialog';
 let server:Server, base:string;
 const realFetch=globalThis.fetch;
 async function jwt(role='owner',tenant=company,permissions?:Record<string,boolean>) {
@@ -418,6 +419,78 @@ describe.skipIf(!enabled)('Городские сценарии: реальные
       const flows=(await pool.query('SELECT version::text FROM ai.scenario_flows WHERE company_id=$1',[company])).rows;
       expect(flows).toEqual(mode==='context_error'?[{version:'1'}]:[]);
     } finally {spy?.mockRestore();vi.unstubAllGlobals();}
+  });
+  it.each(['configured','no_variants'])('HTTP mixed legacy fence %s: A paused → B complete → A не вызывает legacy handler',async mode=>{
+    await pool.query(`INSERT INTO instagram.threads(thread_id,company_id,username) VALUES('scenario-fixture',$1,'tester')`,[company]);
+    await pool.query(`INSERT INTO ai.channel_settings(company_id,channel,test_mode,test_users) VALUES($1,'instagram',true,ARRAY['tester'])`,[company]);
+    await pool.query(`INSERT INTO ai.reply_templates(company_id,topic,title,matcher,body,enabled,autosend) VALUES($1,'liposakciya_ruk','Цена рук','Цена рук','Цена',true,true)`,[company]);
+    await pool.query(`INSERT INTO ai.price_zones(company_id,zone_key,title,by_weight,price_moscow,price_kaspiysk,enabled) VALUES($1,'arms','Руки',false,222000,111000,true)`,[company]);
+    if(mode==='configured') await request('put','/templates/:id/scenario',{expected_version:0,variants:[variant()]});
+    let entered!:()=>void, release!:()=>void;
+    const waiting=new Promise<void>(r=>{entered=r;}),gate=new Promise<void>(r=>{release=r;});
+    let calls=0;
+    const jevApp=express();jevApp.use(express.json());
+    jevApp.post('/',async(_req,res)=>{const first=++calls===1;if(first){entered();await gate;}res.json({answers:{theme:{choice:first?'liposakciya_ruk':'scenario_fixture',confidence:0.99}}});});
+    const jevServer=jevApp.listen(0,'127.0.0.1');await new Promise<void>(r=>jevServer.once('listening',r));
+    const jevUrl=`http://127.0.0.1:${(jevServer.address() as any).port}/`;
+    vi.stubGlobal('fetch',vi.fn((_url,options)=>realFetch(jevUrl,options)));
+    const handler=vi.spyOn(priceDialog,'handleMessage');
+    let old:Promise<any>|undefined;
+    try {
+      old=http('POST','/reply',process.env.INTERNAL_TOKEN,{text:'Сколько стоит липосакция рук в Москве, вес 65 кг',channel:'instagram',thread_id:'scenario-fixture'});
+      await waiting;
+      expect((await pool.query('SELECT owner,version::text FROM ai.dialog_scenario WHERE company_id=$1',[company])).rows).toEqual([{owner:'legacy',version:'1'}]);
+      if(mode==='no_variants') await request('put','/templates/:id/scenario',{expected_version:0,variants:[variant()]});
+      const newer=await http('POST','/reply',process.env.INTERNAL_TOKEN,{text:'Услуга Москва новый запрос',channel:'instagram',thread_id:'scenario-fixture'});
+      expect(newer.body.action).toBe('sent');expect((await deliver(newer.body,'mixed-newer-complete',true)).status).toBe(200);
+      const snapshot=async()=>Promise.all(['ai.dialog_scenario','ai.scenario_flows','ai.scenario_deliveries','ai.price_dialog'].map(async table=>(await pool.query(`SELECT * FROM ${table} WHERE company_id=$1`,[company])).rows));
+      const before=await snapshot();expect(before[0][0]).toMatchObject({owner:'other'});expect(before[1]).toHaveLength(1);
+      release();const older=await old;
+      expect(older).toMatchObject({status:200,body:{topic:'liposakciya_ruk',action:'draft',reply:null,confidence:0.99,reply_parts:[]}});
+      expect(older.body.scenario_delivery).toBeUndefined();expect(calls).toBe(2);expect(handler).not.toHaveBeenCalled();
+      expect(await snapshot()).toEqual(before);
+    } finally {release();await old;handler.mockRestore();vi.unstubAllGlobals();await new Promise<void>(r=>jevServer.close(()=>r()));}
+  });
+  it.each(['existing','absent'])('HTTP legacy flow CAS %s: owner тот же, новый flow запрещает handler и DELETE старого price state',async mode=>{
+    await pool.query(`INSERT INTO instagram.threads(thread_id,company_id,username) VALUES('scenario-fixture',$1,'tester')`,[company]);
+    await pool.query(`INSERT INTO ai.channel_settings(company_id,channel,test_mode,test_users) VALUES($1,'instagram',true,ARRAY['tester'])`,[company]);
+    await pool.query(`INSERT INTO ai.reply_templates(company_id,topic,title,matcher,body,enabled,autosend) VALUES($1,'liposakciya_ruk','Цена рук','Цена рук','Цена',true,true)`,[company]);
+    await pool.query(`INSERT INTO ai.price_zones(company_id,zone_key,title,by_weight,price_moscow,price_kaspiysk,enabled) VALUES($1,'arms','Руки',false,222000,111000,true)`,[company]);
+    await request('put','/templates/:id/scenario',{expected_version:0,variants:[variant()]});
+    vi.stubGlobal('fetch',vi.fn(async()=>({ok:true,json:async()=>({answers:{theme:{choice:'scenario_fixture',confidence:0.99}}})})));
+    let entered!:()=>void, release!:()=>void;
+    const waiting=new Promise<void>(r=>{entered=r;}),gate=new Promise<void>(r=>{release=r;});
+    const handler=vi.spyOn(priceDialog,'handleMessage');let pending:Promise<any>|undefined;
+    try {
+      const first=(await http('POST','/reply',process.env.INTERNAL_TOKEN,{text:'Услуга Москва',channel:'instagram',thread_id:'scenario-fixture'})).body;
+      if(mode==='existing') expect((await deliver(first,'legacy-flow-initial',true)).status).toBe(200);
+      await pool.query(`INSERT INTO ai.price_dialog(company_id,channel,thread_id,zones,asked_at,weight) VALUES($1,'instagram','scenario-fixture',ARRAY['arms'],clock_timestamp(),65)`,[company]);
+      vi.stubGlobal('fetch',vi.fn(async()=>{entered();await gate;return {ok:true,json:async()=>({answers:{theme:{choice:'liposakciya_ruk',confidence:0.99}}})};}));
+      pending=http('POST','/reply',process.env.INTERNAL_TOKEN,{text:'Сколько стоит липосакция рук в Москве, вес 65 кг',channel:'instagram',thread_id:'scenario-fixture'});
+      await waiting;
+      if(mode==='existing') await pool.query('UPDATE ai.scenario_flows SET version=version+1 WHERE company_id=$1',[company]);
+      else expect((await deliver(first,'legacy-flow-late',true)).status).toBe(200);
+      const snapshot=async()=>Promise.all(['ai.dialog_scenario','ai.scenario_flows','ai.scenario_deliveries','ai.price_dialog'].map(async table=>(await pool.query(`SELECT * FROM ${table} WHERE company_id=$1`,[company])).rows));
+      const before=await snapshot();expect(before[0][0]).toMatchObject({owner:'other'});expect(before[3]).toHaveLength(1);
+      release();expect(await pending).toMatchObject({status:200,body:{topic:'liposakciya_ruk',confidence:0.99,action:'draft',reply:null}});
+      expect(handler).not.toHaveBeenCalled();expect(await snapshot()).toEqual(before);
+    } finally {release();await pending;handler.mockRestore();vi.unstubAllGlobals();}
+  });
+  it.each(['configured','no_variants'])('HTTP unchanged legacy fallback %s: настоящий priced handler разрешён без нового owner',async mode=>{
+    await pool.query(`INSERT INTO instagram.threads(thread_id,company_id,username) VALUES('scenario-fixture',$1,'tester')`,[company]);
+    await pool.query(`INSERT INTO ai.channel_settings(company_id,channel,test_mode,test_users) VALUES($1,'instagram',true,ARRAY['tester'])`,[company]);
+    await pool.query(`INSERT INTO ai.reply_templates(company_id,topic,title,matcher,body,enabled,autosend) VALUES($1,'liposakciya_ruk','Цена рук','Цена рук','Цена',true,true)`,[company]);
+    await pool.query(`INSERT INTO ai.price_zones(company_id,zone_key,title,by_weight,price_moscow,price_kaspiysk,enabled) VALUES($1,'arms','Руки',false,222000,111000,true)`,[company]);
+    if(mode==='configured') await request('put','/templates/:id/scenario',{expected_version:0,variants:[variant()]});
+    const jev=vi.fn(async()=>({ok:true,json:async()=>({answers:{theme:{choice:'liposakciya_ruk',confidence:0.99}}})}));vi.stubGlobal('fetch',jev);
+    const handler=vi.spyOn(priceDialog,'handleMessage');
+    try {
+      const d=await http('POST','/reply',process.env.INTERNAL_TOKEN,{text:'Сколько стоит липосакция рук в Москве, вес 65 кг',channel:'instagram',thread_id:'scenario-fixture'});
+      expect(d).toMatchObject({status:200,body:{topic:'liposakciya_ruk',action:'sent',confidence:0.99}});expect(d.body.reply).toContain('222 000');
+      expect(handler).toHaveBeenCalledTimes(1);expect(jev).toHaveBeenCalledTimes(1);
+      expect((await pool.query('SELECT owner,version::text FROM ai.dialog_scenario WHERE company_id=$1',[company])).rows).toEqual([{owner:'legacy',version:'2'}]);
+      expect((await pool.query('SELECT zones FROM ai.price_dialog WHERE company_id=$1',[company])).rows).toEqual([{zones:['arms']}]);
+    } finally {handler.mockRestore();vi.unstubAllGlobals();}
   });
   it('HTTP delayed A → B delivered → release A: поздний Jev не захватывает нового owner',async()=>{
     await pool.query(`INSERT INTO instagram.threads(thread_id,company_id,username) VALUES('scenario-fixture',$1,'tester')`,[company]);

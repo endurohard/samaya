@@ -225,6 +225,21 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
     const ch = channel ?? 'instagram';
     const scenarioOnly = req.body?.scenario_only === true;
     if (scenarioOnly && req.auth?.role !== 'service') throw new HttpError(403, 'Только сервис канала');
+    // Ожидаемые версии принадлежат входящему запросу, а не позднему результату Jev.
+    // Снимок нужен и при пустых variants: настройки могут появиться, пока Jev ждёт.
+    let scenario: Scenario | null = null;
+    let scenarioUnavailable = !thread_id;
+    let legacyFlowVersion: string | undefined;
+    if (thread_id) {
+      try {
+        scenario = await loadScenario(companyId, ch, thread_id);
+        const flow = (await pool.query('SELECT version::text FROM ai.scenario_flows WHERE company_id=$1 AND channel=$2 AND thread_id=$3',[companyId,ch,thread_id])).rows[0];
+        legacyFlowVersion = String(flow?.version ?? '0');
+      } catch (e) {
+        scenarioUnavailable = true;
+        console.warn('[ai] текущий сценарий недоступен:', (e as Error).message);
+      }
+    }
     const configured = await configuredReply({company:companyId,channel:ch,thread:thread_id,text,name:client_name,only:scenarioOnly})
       .catch((e): ScenarioResult => {
         console.warn('[ai] конфигурация сценария не подтверждена:',(e as Error).message);
@@ -334,15 +349,6 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
       || greetingOnly;
     const leavesPriceSurvey = /(^|[^а-яё])(?:записаться|запишите|запись)(?=$|[^а-яё])/i.test(text);
     const lipoInterest = isLipoInterest(text);
-    let scenario: Scenario | null = null;
-    let scenarioUnavailable = !thread_id;
-    if (thread_id) {
-      try { scenario = await loadScenario(companyId, ch, thread_id); }
-      catch (e) {
-        scenarioUnavailable = true;
-        console.warn('[ai] текущий сценарий недоступен:', (e as Error).message);
-      }
-    }
     const protectedScenario = !!scenario && scenario.owner !== 'legacy';
     const collecting = !scenarioUnavailable && !protectedScenario && !!thread_id && pricePolicy.enabled && !leavesPriceSurvey && (
       await isCollecting(companyId, ch, thread_id)
@@ -392,11 +398,11 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
     const quarantineLegacy = retiredBarrier && scenario?.owner === 'legacy';
     const llTransition = explicitIntent && LL_PRICE_TOPICS.has(d.topic!);
     const scenarioBlocksPrice = scenarioUnavailable || (protectedScenario && !llTransition);
-    if (scenario) {
+    if (scenario && !scenarioUnavailable) {
       const target = explicitIntent
         ? d.topic === 'contour_lift' ? 'contour' : llTransition ? 'legacy' : 'other'
         : quarantineLegacy ? 'other' : scenario.owner;
-      try { scenario = await advanceScenario(scenario, target, explicitIntent || quarantineLegacy); }
+      try { scenario = await advanceScenario(scenario, target, explicitIntent || quarantineLegacy, undefined, legacyFlowVersion); }
       catch (e) {
         scenarioUnavailable = true;
         console.warn('[ai] сценарий изменился параллельно:', (e as Error).message);
