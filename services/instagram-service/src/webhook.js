@@ -309,6 +309,19 @@ async function answerBatch(threadId, batch) {
       const confirmed = await confirmScenarioDelivery(threadId, d.scenario_delivery.permit,
         d.reply_parts, result.provider_ids);
       if (confirmed) await clearDraft(threadId);
+    } else {
+      // Квитанция не должна исчезнуть вместе с ответом очереди при отказе БД.
+      // Только разрешённые поля: raw error/part могут содержать текст и секреты.
+      const receipts = (result.receipts || []).map(r => ({
+        messageId: r.messageId, part_index: r.part_index, persisted: r.persisted === true,
+      }));
+      console.error(JSON.stringify({
+        event: 'instagram_scenario_delivery_failed',
+        company_id: process.env.DEFAULT_COMPANY_ID || null, thread_id: threadId,
+        provider_ids: result.provider_ids || [], receipts,
+        reason: receipts.some(r => !r.persisted) ? 'message_persistence_failed'
+          : result.blocked ? 'transport_blocked' : 'scenario_send_incomplete',
+      }));
     }
     return;
   }

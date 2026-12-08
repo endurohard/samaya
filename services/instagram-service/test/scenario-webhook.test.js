@@ -15,7 +15,7 @@ mock.module('../src/store.js',{namedExports:{
   pool:{query:async(sql,params)=>{
     if(sql.includes('integration_credentials'))return {rows:[{token:'fixture',meta:{host:'graph.instagram.com'}}]};
     if(sql.includes('ai.channel_settings'))return {rows:[{test_mode:true,test_users:[]}]};
-    if(sql.includes('INSERT INTO instagram.messages')){if(persistFails)throw new Error('fixture persistence unavailable');persisted.push(params);return {rows:[{ig_id:params[0]}],rowCount:1};}
+    if(sql.includes('INSERT INTO instagram.messages')){if(persistFails)throw persistFails instanceof Error?persistFails:new Error('fixture persistence unavailable');persisted.push(params);return {rows:[{ig_id:params[0]}],rowCount:1};}
     if(sql.includes('instagram.threads'))return {rows:[{company_id:'company-a',thread_id:'123',username:'outside'}]};
     throw new Error('unexpected SQL '+sql);
   }},
@@ -74,6 +74,36 @@ test('photo DB persistence failure never ACKs or clears draft after provider acc
     assert.equal(cleared,0);
   } finally {persistFails=false;}
 });
+for (const part of [{type:'image',asset:'approved-asset'},{type:'text',text:'private approved message'}]) {
+  test(`${part.type}: real answerBatch emits safe operator receipt diagnostic after provider accepts and INSERT fails`,async t=>{
+    posts.length=0;requests.length=0;persisted.length=0;cleared=0;
+    const permit='a'.repeat(64), diagnostics=[];
+    // Текст ошибки SQL может содержать параметры: его нельзя выводить как reason.
+    persistFails=new Error(`private DB error ${permit} fixture-service fixture private approved message real image bytes`);
+    decision={ok:true,action:'sent',reply_in_parts:true,reply_parts:[part],scenario_delivery:{permit}};
+    mock.method(console,'error',(...args)=>{diagnostics.push(args);});
+    try {
+      await handleMessages([msg()]); await settle();
+      assert.equal(posts.length,1);
+      assert.equal(persisted.length,0);
+      assert.equal(requests.filter(r=>r.url.endsWith('/scenario-authorize')&&r.body.consume).length,1);
+      assert.equal(requests.filter(r=>r.url.endsWith('/scenario-delivered')).length,0);
+      assert.equal(cleared,0);
+      t.diagnostic(JSON.stringify({accepted:posts.length,persisted:persisted.length,operator_events:diagnostics.length}));
+      assert.equal(diagnostics.length,1,'real answerBatch must emit the returned unpersisted provider receipt to its operator log sink');
+      assert.equal(diagnostics[0].length,1,'diagnostic is one structured JSON record, not a raw error/receipt dump');
+      assert.deepEqual(JSON.parse(diagnostics[0][0]),{
+        event:'instagram_scenario_delivery_failed',company_id:'company-a',thread_id:'123',
+        provider_ids:['provider-1'],receipts:[{messageId:'provider-1',part_index:0,persisted:false}],
+        reason:'message_persistence_failed',
+      });
+      const output=JSON.stringify(diagnostics);
+      for(const secret of [permit,'fixture-service','fixture','private approved message','private DB error','real image bytes']) {
+        assert.equal(output.includes(secret),false,`operator output leaked ${secret}`);
+      }
+    } finally {persistFails=false;mock.restoreAll();}
+  });
+}
 test('partial provider acceptance never ACKs or retries the consumed parts',async()=>{
   posts.length=0;requests.length=0;persisted.length=0;cleared=0;
   const originalFetch=globalThis.fetch, originalTimeout=globalThis.setTimeout;
