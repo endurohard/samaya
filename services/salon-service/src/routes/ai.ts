@@ -27,6 +27,7 @@ import type { ReplyPart } from '../ai/parts';
 import { configuredReply, type ScenarioResult } from '../ai/scenario-runtime';
 import { authorizeScenario, acknowledgeScenario } from '../ai/scenario-delivery';
 import { readSettings, saveSettings, uploadScenarioAsset } from '../ai/template-scenarios';
+import { previewLegacyImport, importLegacyTemplate } from '../ai/legacy-template-import';
 
 /**
  * Ключ темы, по которой запускается сбор города, веса и зоны.
@@ -850,6 +851,14 @@ router.post('/templates/:id/scenario/image', manage,
     try {return res.json(await uploadScenarioAsset(req.auth!.company_id,req.params.id,req.body,String(req.headers['content-type']||'')));}
     catch(e) {return next(e);}
   });
+router.post('/templates/:id/scenario/legacy-import', manage, async (req: ExpressRequest,res,next) => {
+  try {return res.json(await importLegacyTemplate(req.auth!.company_id,req.params.id,req.body));}
+  catch(e) {return next(e);}
+});
+router.get('/templates/:id/scenario/legacy-import', view, async (req: ExpressRequest,res,next) => {
+  try {return res.json(await previewLegacyImport(req.auth!.company_id,req.params.id));}
+  catch(e) {return next(e);}
+});
 router.get('/templates/:id/scenario', view, async (req: ExpressRequest, res, next) => {
   try { return res.json(await readSettings(req.auth!.company_id, req.params.id)); }
   catch(e) { return next(e); }
