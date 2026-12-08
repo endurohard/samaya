@@ -41,6 +41,7 @@ describe.skipIf(!enabled)('Города графика: PostgreSQL + HTTP', () =
       await pool.query(readFileSync(`../../database/migrations/${filename}`, 'utf8'));
     }
     await pool.query(`CREATE TABLE salons.schedule_templates (company_id uuid, start_time time, end_time time, is_default boolean, created_at timestamptz)`);
+    await pool.query(`CREATE TABLE salons.company_profile (company_id uuid PRIMARY KEY, default_open time, default_close time)`);
     const migration = '../../database/migrations/085_schedule_booking_cities.sql';
     await pool.query(readFileSync(migration, 'utf8'));
     const { default: router } = await import('../routes/schedule');
@@ -57,6 +58,32 @@ describe.skipIf(!enabled)('Города графика: PostgreSQL + HTTP', () =
     if (server) await new Promise<void>(resolve => server.close(() => resolve()));
     if (pool) await pool.end();
     const db = await import('../db'); await db.pool.end();
+  });
+
+  it('часы организации для даты берёт из профиля компании, не из смены или шаблона', async () => {
+    await pool.query(`INSERT INTO salons.company_profile VALUES ($1,'09:15','19:45') ON CONFLICT (company_id) DO UPDATE SET default_open='09:15', default_close='19:45'`, [company]);
+    await pool.query(`INSERT INTO salons.company_profile VALUES ('10000000-0000-4000-8000-000000000099','07:00','23:00') ON CONFLICT DO NOTHING`);
+    for (const work_date of ['2027-02-04', '2027-02-07']) {
+      for (const city of ['Москва', 'Каспийск']) {
+        expect(await call(`/organization-hours?date=${work_date}&city=${encodeURIComponent(city)}`)).toMatchObject({
+          status: 200, body: { date: work_date, city, status: 'open', start_time: '09:15', end_time: '19:45', source: 'company_profile.daily' },
+        });
+      }
+    }
+    expect((await call('/organization-hours?date=2027-02-04&city=Самара')).status).toBe(400);
+    expect((await call('/organization-hours?date=2027-02-30&city=Москва')).status).toBe(400);
+    expect((await call('/organization-hours?date=2027-02-04')).status).toBe(400);
+  });
+
+  it('часы организации: отсутствующий профиль/часы и закрытый день не получают придуманный интервал', async () => {
+    await pool.query('DELETE FROM salons.company_profile WHERE company_id=$1', [company]);
+    const url = '/organization-hours?date=2027-02-04&city=Москва';
+    expect(await call(url)).toMatchObject({ status: 200, body: { status: 'missing', start_time: null, end_time: null } });
+    expect((await pool.query('SELECT count(*)::int AS n FROM salons.company_profile WHERE company_id=$1', [company])).rows[0].n).toBe(0);
+    await pool.query(`INSERT INTO salons.company_profile VALUES ($1,null,'19:00')`, [company]);
+    expect((await call(url)).body).toMatchObject({ status: 'missing', start_time: null, end_time: null });
+    await pool.query(`UPDATE salons.company_profile SET default_open='00:00', default_close='00:00' WHERE company_id=$1`, [company]);
+    expect((await call(url)).body).toMatchObject({ status: 'closed', start_time: null, end_time: null });
   });
 
   it('CAS: две одновременные смены одного города с expected=null не теряют первую', async () => {

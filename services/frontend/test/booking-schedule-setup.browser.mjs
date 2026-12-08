@@ -9,7 +9,7 @@ const masters=[{id:'m1',display_name:'Тестовый врач',position:'Вр�
 const legacyBooking={id:'legacy',master_id:'m1',starts_at:'2027-02-04T07:00:00Z',ends_at:'2027-02-04T08:23:00Z',status:'confirmed',city:null,client_name:'Старый клиент',client_phone:'+79001234567',total_price:1000,notes:'Старая заметка',services:[{service_id:'s1',service_name:service.name,duration_minutes:83,price:1000}]};
 const failures=[];
 try {
- for(const scenario of [{width:393,legacyEdit:true},{width:1280,legacyEdit:true},{width:393,emptyBlock:true},{width:1280,emptyBlock:true},{width:393,dayOff:false},{width:1280,dayOff:true},{width:393,role:'admin',denied:true},{width:1280,role:'master',denied:true},{width:393,existing:true},{width:1280,readFail:true},{width:393,saveFail:true},{width:1280,race:true},{width:393,casRace:true},{width:393,city:'Каспийск'}]) {
+ for(const scenario of [{width:393,legacyEdit:true},{width:1280,legacyEdit:true},{width:393,emptyBlock:true},{width:1280,emptyBlock:true},{width:393,dayOff:false},{width:1280,dayOff:true},{width:393,dayOff:true,city:'Москва'},{width:393,role:'admin',denied:true},{width:1280,role:'master',denied:true},{width:393,existing:true},{width:1280,readFail:true},{width:393,saveFail:true},{width:1280,race:true},{width:393,casRace:true},{width:393,city:'Каспийск'},{width:1280,closed:true},{width:393,noHours:true},{width:1280,hoursFail:true},{width:393,pendingSave:true},{width:1280,dateRefresh:true}]) {
   const {width,dayOff}=scenario;let saved=false,reads=0;
   const page=await browser.newPage({viewport:{width,height:852},timezoneId:'Europe/Moscow',hasTouch:true,isMobile:width<768});
   const errors=[],slots=[],writes=[];
@@ -25,12 +25,15 @@ try {
      if(u.pathname==='/api/salons/schedule/m1'){
       if(scenario.saveFail)return route.fulfill({status:403,json:{message:'Недостаточно прав для изменения графика'}});
       if(scenario.casRace)return route.fulfill({status:409,json:{code:'SCHEDULE_CHANGED',message:'График изменился. Повторите выбор даты.'}});
+      if(scenario.pendingSave)await new Promise(resolve=>setTimeout(resolve,300));
       saved=true;
      }
     }
     if(u.pathname==='/api/salons/schedule/m1'&&scenario.readFail)return route.fulfill({status:500,json:{error:'test failure'}});
     if(u.pathname==='/api/bookings/slots')slots.push(JSON.parse(u.searchParams.get('duration_overrides')||'{}'));
-    const data=scenario.legacyEdit&&u.pathname==='/api/bookings'?{items:[legacyBooking]}:scenario.legacyEdit&&u.pathname==='/api/bookings/legacy'?legacyBooking:u.pathname==='/api/salons/schedule/m1'?{items:(saved||scenario.existing||(scenario.race&&reads>1))?[{work_date:'2027-02-04',is_day_off:false,start_time:'09:00:00',end_time:'18:00:00',city:'Каспийск'}]:dayOff?[{work_date:'2027-02-04',is_day_off:true,start_time:null,end_time:null,city:null}]:[]}
+    if(u.pathname==='/api/salons/schedule/organization-hours'&&scenario.hoursFail)return route.fulfill({status:503,json:{error:'hours unavailable'}});
+    if(u.pathname==='/api/salons/schedule/organization-hours')return route.fulfill({json:{date:u.searchParams.get('date'),city:u.searchParams.get('city'),status:scenario.closed?'closed':scenario.noHours?'missing':'open',start_time:scenario.closed||scenario.noHours?null:u.searchParams.get('date')==='2027-02-05'?'11:25':'09:15',end_time:scenario.closed||scenario.noHours?null:'19:45',source:'company_profile.daily'}});
+    const data=scenario.legacyEdit&&u.pathname==='/api/bookings'?{items:[legacyBooking]}:scenario.legacyEdit&&u.pathname==='/api/bookings/legacy'?legacyBooking:u.pathname==='/api/salons/schedule/m1'?{items:(saved||scenario.existing||(scenario.race&&reads>1))?[{work_date:'2027-02-04',is_day_off:false,start_time:'09:00:00',end_time:'18:00:00',city:'Каспийск'}]:dayOff?[{work_date:'2027-02-04',is_day_off:true,start_time:null,end_time:null,city:scenario.city?'Каспийск':null}]:[]}
      :u.pathname==='/api/salons/masters'?{items:masters}
      :u.pathname==='/api/salons/services'?{items:[service]}
      :u.pathname==='/api/bookings/slots'?{items:[{starts_at:'2027-02-04T07:00:00Z'}],meta:{timezone:'Europe/Moscow',...(!saved?{schedule:'day_off_or_missing'}:{})}}:{items:[]};
@@ -88,8 +91,8 @@ try {
    await page.locator('#bPhone').fill('+79001234567');
    await page.locator('#bFirstName').fill('Тестовый клиент');
    await page.locator('.bk-svc-price').fill('1234');
-   if(scenario.denied||scenario.existing||scenario.readFail){
-    const expected=scenario.denied?'Обратитесь к администратору':scenario.existing?'уже задана смена':'Не удалось проверить график';
+   if(scenario.denied||scenario.existing||scenario.readFail||dayOff){
+    const expected=scenario.denied?'Обратитесь к администратору':scenario.existing?'уже задана смена':dayOff?'отмечен выходной':'Не удалось проверить график';
     await page.waitForFunction(text=>document.getElementById('bSlots').textContent.includes(text),expected);
     assert.equal(await page.locator('.bk-schedule-setup').count(),0,'Нет опасной кнопки при запрете/ошибке/существующей смене');
     assert.equal(await page.locator('#addBookingSubmit').isDisabled(),true);
@@ -103,11 +106,38 @@ try {
    assert.match(await panel.innerText(),dayOff?/отмечен выходной/i:/Задать смену на выбранную дату/);
    assert.equal(await page.locator('#addBookingSubmit').isDisabled(),true,'Нет слотов — явное блокирование, не native validation');
    assert.match(await page.locator('#bAvailabilityHint').innerText(),/недоступно/i);
-   assert.equal(await panel.locator('[name="shift_city"]').inputValue(),scenario.city||'','Город только из карточки, Москва не подставляется');
+   assert.equal(await panel.locator('[name="shift_city"]').inputValue(),'','Город требуется выбрать явно, даже если в карточке есть город');
+   await panel.locator('button').tap();
+   assert.equal(writes.filter(x=>x.path.startsWith('/api/salons/schedule/')).length,0,'До выбора города никаких записей');
+   if(scenario.dateRefresh){
+    await panel.locator('[name="shift_city"]').selectOption('Москва');
+    await page.waitForFunction(()=>document.querySelector('[name="shift_start"]')?.value==='09:15');
+    await panel.locator('[name="shift_start"]').fill('06:00');
+    await page.locator('#bDate').fill('2027-02-05');await page.locator('#bDate').dispatchEvent('change');
+    await page.waitForFunction(()=>document.querySelector('.bk-schedule-setup')?.textContent.includes('2027-02-05'));
+    assert.equal(await panel.locator('[name="shift_city"]').inputValue(),'');
+    assert.equal(await panel.locator('[name="shift_start"]').inputValue(),'','Часы предыдущей даты очищены');
+    await panel.locator('[name="shift_city"]').selectOption('Москва');
+    await page.waitForFunction(()=>document.querySelector('[name="shift_start"]')?.value==='11:25');
+    await page.locator('#bDate').fill('2027-02-04');await page.locator('#bDate').dispatchEvent('change');
+    await page.waitForFunction(()=>document.querySelector('.bk-schedule-setup')?.textContent.includes('2027-02-04'));
+    assert.equal(await panel.locator('[name="shift_city"]').inputValue(),'');
+   }
+   await panel.locator('[name="shift_city"]').selectOption('Каспийск');
+   if(scenario.closed||scenario.noHours||scenario.hoursFail){
+    await page.waitForFunction(()=>/закрыта|не заданы/.test(document.querySelector('.bk-shift-hours')?.textContent||''));
+    assert.equal(await panel.locator('[name="shift_start"]').inputValue(),'');
+    assert.equal(await panel.locator('[name="shift_end"]').inputValue(),'');
+    await panel.locator('button').tap();
+    assert.equal(writes.filter(x=>x.path.startsWith('/api/salons/schedule/')).length,0,'Нет выдуманных часов и автосмены');
+   }else{
+    await page.waitForFunction(()=>document.querySelector('[name="shift_start"]')?.value==='09:15',null,{timeout:1500});
+    assert.equal(await panel.locator('[name="shift_end"]').inputValue(),'19:45','Предзаполнены часы организации, не literal и не чужая смена');
+   }
    await panel.locator('[name="shift_start"]').fill('09:00');
    await panel.locator('[name="shift_end"]').fill('18:00');
-   await panel.locator('[name="shift_city"]').selectOption('Каспийск');
    await panel.getByRole('button',{name:dayOff?'Заменить выходной сменой':'Создать смену',exact:true}).tap();
+   if(scenario.pendingSave)assert.equal(await panel.locator('[name="shift_city"]').isDisabled(),true,'Во время PUT нельзя сменой города разблокировать повторное создание');
    if(scenario.saveFail||scenario.race||scenario.casRace){
     await page.waitForFunction(()=>/Недостаточно прав|График изменился/.test(document.querySelector('.bk-shift-error')?.textContent||''));
     assert.equal(await page.locator('#addBookingSubmit').isDisabled(),true);
@@ -127,7 +157,7 @@ try {
    assert.equal(await page.locator('#bPhone').inputValue(),'+79001234567');
    assert.equal(await page.locator('#bFirstName').inputValue(),'Тестовый клиент');
    assert.equal(await page.locator('.bk-svc-price').inputValue(),'1234');
-   assert.equal(await page.locator('#bCity').inputValue(),scenario.city||'');
+   assert.equal(await page.locator('#bCity').inputValue(),'Каспийск','Город согласованной смены перенесён в запись');
    assert.ok(reads>=3,'Смена проверена до кнопки, перед записью и после PUT');
    await page.locator('#addBookingTabs [data-mode="block"]').tap();
    assert.equal(await page.locator('#bTime option[value]:not([value=""])').count(),288,'Занять время можно без рабочей смены');

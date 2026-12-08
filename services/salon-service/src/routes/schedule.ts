@@ -179,6 +179,26 @@ router.get('/services', async (req, res, next) => {
   } catch (e) { return next(e); }
 });
 
+// Часы профиля заданы ежедневно для всей компании, не шаблоном графика сотрудника.
+// Отдельных исключений по датам/городам в текущей модели организации нет.
+router.get('/organization-hours', async (req, res, next) => {
+  try {
+    const q = z.object({ date: isoDate(), city: z.enum(['Москва', 'Каспийск']) }).parse(req.query);
+    const { rows } = await pool.query(
+      `SELECT to_char(default_open, 'HH24:MI') AS start_time,
+              to_char(default_close, 'HH24:MI') AS end_time
+         FROM salons.company_profile WHERE company_id = $1`,
+      [req.auth!.company_id],
+    );
+    const hours = rows[0];
+    const status = !hours?.start_time || !hours?.end_time ? 'missing'
+      : hours.start_time >= hours.end_time ? 'closed' : 'open';
+    return res.json({ date: q.date, city: q.city, status, source: 'company_profile.daily',
+      start_time: status === 'open' ? hours.start_time : null,
+      end_time: status === 'open' ? hours.end_time : null });
+  } catch (e) { return next(e); }
+});
+
 router.get('/:masterId', async (req, res, next) => {
   try {
     const q = querySchema.parse(req.query);
