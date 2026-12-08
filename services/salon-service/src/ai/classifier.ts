@@ -66,9 +66,9 @@ export interface Template {
 
 /** Только подтверждённый доставкой вопрос; не решение вместо Jev. */
 export interface DeliveredQuestionContext {
-  topic: 'contour_lift';
+  topic: string;
   previousQuestion: string;
-  expectedField: 'city';
+  expectedField: 'none' | 'city' | 'zone' | 'weight';
 }
 
 export interface Decision {
@@ -149,6 +149,7 @@ export async function classify(
   text: string,
   clientName?: string | null,
   context?: DeliveredQuestionContext,
+  scenarioMatchers?: Record<string,string>,
 ): Promise<Decision> {
   const fail = (reason: string): Decision => ({
     ok: false, topic: null, template: null, confidence: 0,
@@ -174,10 +175,15 @@ export async function classify(
   // останется черновиком без текста, а не вернётся к старой цене подбородка.
   criteria.contour_lift = 'Клиент интересуется Contour Lift или прежней услугой подбородка, которую теперь заменяет Contour Lift: подбородок, второй подбородок, овал лица, липосакция подбородка, лазерная липосакция подбородка (овала лица), в том числе спрашивает стоимость. Запрос записи и медицинские вопросы относятся к своим темам, а не к этому описанию услуги.';
 
-  const validDeliveredQuestionContext = context?.topic === 'contour_lift'
-    && context.expectedField === 'city' && typeof context.previousQuestion === 'string'
+  for (const [topic,matcher] of Object.entries(scenarioMatchers??{})) {
+    if (topic in criteria) criteria[topic] += `\nУтверждённые описания городских вариантов этой же темы: ${matcher}`;
+  }
+  const validDeliveredQuestionContext = !!context && context.topic in criteria
+    && ((context.topic==='contour_lift' && context.expectedField==='city') || Object.hasOwn(scenarioMatchers??{},context.topic))
+    && ['none','city','zone','weight'].includes(context.expectedField) && typeof context.previousQuestion === 'string'
     && context.previousQuestion.trim().length > 0;
-  if (validDeliveredQuestionContext) {
+  if (validDeliveredQuestionContext && Object.hasOwn(scenarioMatchers??{},context!.topic)) criteria[context!.topic] += ` Также учитывай доставленный вопрос в state: короткий ответ поля ${context!.expectedField} может продолжать эту тему. Это не предписанный выбор: новое намерение, запись и медицина относятся к своим темам, сомнение — manual_review.`;
+  if (validDeliveredQuestionContext && context?.topic==='contour_lift' && context.expectedField==='city') {
     // Без разведения критериев служебный matcher города перетягивал ответ
     // на Contour-вопрос даже при корректном контексте в state.
     criteria.contour_lift += ' Также сюда относится ответ на ожидаемое поле города после доставленного вопроса Contour Lift: «Москва», «Каспийск», «в Москве», «в Каспийске». Клиент продолжает обсуждение стоимости Contour Lift, а не задаёт новый вопрос о географии приёма. Новый самостоятельный вопрос о месте приёма относится к which_city, запись, медицина и другие услуги — к своим темам.';
@@ -349,13 +355,13 @@ export async function logDecision(
   companyId: string,
   d: Decision,
   opts: { channel?: string; threadId?: string | null; incoming: string },
-): Promise<void> {
+): Promise<string|null> {
   try {
-    await pool.query(
+    const {rows}=await pool.query(
       `INSERT INTO ai.reply_log
          (company_id, channel, thread_id, incoming, topic, template_id,
           confidence, action, reply, reason)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id::text`,
       [
         companyId, opts.channel ?? 'instagram', opts.threadId ?? null,
         opts.incoming.slice(0, 4000), d.topic, d.template?.id ?? null,
@@ -363,7 +369,9 @@ export async function logDecision(
         d.action, d.reply, d.reason,
       ],
     );
+    return rows[0]?.id??null;
   } catch (e) {
     console.error('[ai] не удалось записать журнал:', (e as Error).message);
+    return null;
   }
 }

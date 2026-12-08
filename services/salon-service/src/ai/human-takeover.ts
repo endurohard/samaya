@@ -19,9 +19,9 @@ function normalizedUsername(value: unknown): string | null {
   return /^(?!.*\.\.)[a-z0-9_](?:[a-z0-9._]{0,28}[a-z0-9_])?$/.test(username) ? username : null;
 }
 
-async function testAccountPauseExempt(companyId: string, threadId: string): Promise<boolean> {
+async function testAccountPauseExempt(companyId: string, threadId: string, db: Pick<typeof pool,'query'>): Promise<boolean> {
   try {
-    const { rows } = await pool.query(
+    const { rows } = await db.query(
       `SELECT company_id, channel, test_mode, test_users FROM ai.channel_settings
         WHERE company_id = $1 AND channel = $2`,
       [companyId, 'instagram'],
@@ -32,7 +32,7 @@ async function testAccountPauseExempt(companyId: string, threadId: string): Prom
         || !settings.test_users.length) return false;
     const users = settings.test_users.map(normalizedUsername);
     if (users.some((username: string | null) => username === null)) return false;
-    const result = await pool.query(
+    const result = await db.query(
       `SELECT company_id, thread_id, username FROM instagram.threads
         WHERE company_id = $1 AND thread_id = $2`,
       [companyId, threadId],
@@ -65,8 +65,10 @@ async function testAccountPauseExempt(companyId: string, threadId: string): Prom
  */
 export async function humanTakeoverReason(
   companyId: string, threadId: string, hours = HUMAN_PAUSE_HOURS,
+  // Транзакционный авторизатор уже держит клиент: второй checkout исчерпывал pool.
+  db: Pick<typeof pool,'query'> = pool,
 ): Promise<string | null> {
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `WITH msgs AS (
        SELECT m.from_me, m.sent_at,
               m.from_me AND (
@@ -104,7 +106,7 @@ export async function humanTakeoverReason(
   // Согласованное исключение действует только для текущего DB-whitelist обкатки.
   // Второй stop тоже различает сотрудника и мгновенный автоответ Instagram:
   // разрешение тестировать после сотрудника не разрешает дублировать автоответ.
-  const exempt = (r?.human || r?.answered) && await testAccountPauseExempt(companyId, threadId);
+  const exempt = (r?.human || r?.answered) && await testAccountPauseExempt(companyId, threadId, db);
   if (r?.human && !exempt) return `диалог ведёт администратор — бот не отвечает сам ${hours} ч после его сообщения`;
   if (r?.answered && (!exempt || r.answered_instant !== false)) return 'клиенту уже ответили после его сообщения — нужен администратор';
   return null;

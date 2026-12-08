@@ -24,6 +24,9 @@ import { legsIntroFor, markIntroSent, LEGS_INTRO_TOPIC } from '../ai/intro';
 import { humanTakeoverReason } from '../ai/human-takeover';
 import { parseParts } from '../ai/parts';
 import type { ReplyPart } from '../ai/parts';
+import { configuredReply, type ScenarioResult } from '../ai/scenario-runtime';
+import { authorizeScenario, acknowledgeScenario } from '../ai/scenario-delivery';
+import { readSettings, saveSettings, uploadScenarioAsset } from '../ai/template-scenarios';
 
 /**
  * Ключ темы, по которой запускается сбор города, веса и зоны.
@@ -194,6 +197,18 @@ async function serviceOrUser(req: ExpressRequest, res: any, next: any) {
   return authenticate(req as any, res, next);
 }
 
+router.post('/scenario-authorize', serviceOrUser, async (req: ExpressRequest,res,next) => {
+  try {
+    if(req.auth?.role!=='service') throw new HttpError(403,'Только сервис канала');
+    return res.json(await authorizeScenario(req.auth.company_id,req.body));
+  } catch(e) {return next(e);}
+});
+router.post('/scenario-delivered', serviceOrUser, async (req: ExpressRequest,res,next) => {
+  try {
+    if(req.auth?.role!=='service') throw new HttpError(403,'Только сервис канала');
+    return res.json(await acknowledgeScenario(req.auth.company_id,req.body));
+  } catch(e) {return next(e);}
+});
 router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
   try {
     const { text, thread_id, channel, client_name } = z.object({
@@ -208,6 +223,31 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
 
     const companyId = req.auth!.company_id;
     const ch = channel ?? 'instagram';
+    const scenarioOnly = req.body?.scenario_only === true;
+    if (scenarioOnly && req.auth?.role !== 'service') throw new HttpError(403, 'Только сервис канала');
+    const configured = await configuredReply({company:companyId,channel:ch,thread:thread_id,text,name:client_name,only:scenarioOnly})
+      .catch((e): ScenarioResult => {
+        console.warn('[ai] конфигурация сценария не подтверждена:',(e as Error).message);
+        return {decision:{ok:true,topic:null,template:null,confidence:0,action:'draft' as const,reply:null,reason:'сценарий недоступен — нужен администратор'},parts:[]};
+      });
+    const classifiedDecision=configured?.legacy?configured.decision:undefined;
+    if (configured && !configured.legacy) {
+      let d=configured.decision;
+      const logId=await logDecision(companyId,d,{channel:ch,threadId:thread_id??null,incoming:text});
+      if(configured.delivery) {
+        if(!logId) {d={...d,action:'draft',reply:null,reason:'решение сценария не сохранено'};configured.delivery=undefined;}
+        else await pool.query('UPDATE ai.scenario_deliveries SET decision_log_id=$3 WHERE company_id=$1 AND permit=$2',[companyId,configured.delivery.permit,logId]);
+      }
+      if (d.action==='draft'||d.action==='failed') {
+        const who=client_name||thread_id||'неизвестный';
+        void notifyNeedsReply({channel:ch,who,question:text,reason:d.reason,draft:d.reply}).then(async r=>{
+          if(r.ok&&r.messageId&&r.chatId&&thread_id) await rememberNotification({chatId:r.chatId,messageId:r.messageId,channel:ch,threadKey:thread_id,who});
+        }).catch(e=>console.warn('[ai] передача сценария администратору не завершена:',(e as Error).message));
+      }
+      return res.json({ok:d.ok,topic:d.topic,confidence:d.confidence,action:d.action,reply:d.reply,reason:d.reason,
+        reply_parts:d.action==='sent'?configured.parts:[],reply_in_parts:d.action==='sent',intro_key:null,
+        ...(configured.delivery?{scenario_delivery:configured.delivery}:{})});
+    }
 
     /**
      * Ответ каналу. Единая точка, чтобы вступление с фотографиями зон
@@ -334,7 +374,7 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
       d = { ok: true, topic: PRICE_TOPIC, template: null, confidence: 1,
         action: 'sent', reply: null, reason: null };
     } else {
-      d = await classify(companyId, text, client_name, contourContext ?? undefined);
+      d = classifiedDecision ?? await classify(companyId, text, client_name, contourContext ?? undefined);
     }
     // Слот не является новым намерением даже при уверенном LL-решении Jev.
     // Явная новая услуга проходит выбор Jev, а не переименовывается кодом.
@@ -796,6 +836,21 @@ router.put('/price/:zone', manage, async (req: ExpressRequest, res, next) => {
   } finally {
     client.release();
   }
+});
+
+router.post('/templates/:id/scenario/image', manage,
+  express.raw({type:['image/jpeg','image/png','image/webp'],limit:'25mb'}),
+  async (req: ExpressRequest,res,next) => {
+    try {return res.json(await uploadScenarioAsset(req.auth!.company_id,req.params.id,req.body,String(req.headers['content-type']||'')));}
+    catch(e) {return next(e);}
+  });
+router.get('/templates/:id/scenario', view, async (req: ExpressRequest, res, next) => {
+  try { return res.json(await readSettings(req.auth!.company_id, req.params.id)); }
+  catch(e) { return next(e); }
+});
+router.put('/templates/:id/scenario', manage, async (req: ExpressRequest, res, next) => {
+  try { return res.json(await saveSettings(req.auth!.company_id, req.params.id, req.body, req.auth?.role==='owner')); }
+  catch(e) { return next(e); }
 });
 
 /** GET /api/salons/ai/templates — все шаблоны компании. */
