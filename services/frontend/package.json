@@ -6,7 +6,7 @@
   "scripts": {
     "build": "node build.mjs",
     "test": "node --test test/*.test.mjs",
-    "test:scenario": "npm run build && node test/scenario-settings.browser.mjs && node test/scenario-permissions.browser.mjs"
+    "test:scenario": "npm run build && node test/scenario-settings.browser.mjs && node test/scenario-permissions.browser.mjs && node test/scenario-reviewfix.browser.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.24.0"

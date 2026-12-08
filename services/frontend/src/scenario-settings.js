@@ -55,7 +55,7 @@ export async function openScenarioSettings({template,api,canManage,isOwner=false
  function changed(){status('Не сохранено');save.disabled=!canManage||busy||!dirty();updatePreview();updateMode();}
  function demote(){
   const v=current(),old=snapshot.variants.find(x=>x.city===city);
-  if(old?.test_exempt){v.enabled=false;v.autosend=false;v.test_exempt=false;status('Изменённый выпущенный вариант возвращён в черновик. Нужно повторное одобрение.');}
+  if(v.test_exempt||old?.test_exempt){v.enabled=false;v.autosend=false;v.test_exempt=false;status('Изменённый выпущенный вариант возвращён в черновик. Нужно повторное одобрение.');}
  }
  function render(){
   save.disabled=!canManage||busy||!dirty();
@@ -141,19 +141,41 @@ export async function openScenarioSettings({template,api,canManage,isOwner=false
   });
   content.querySelectorAll('[data-asset]').forEach(async img=>{const url=await thumb?.(img.dataset.asset);if(url&&img.isConnected)img.src=url;});
  }
+ function validSnapshot(s){
+  return s?.template_id===template.id&&Number.isSafeInteger(s.version)&&s.version>=0&&Array.isArray(s.variants)&&s.variants.length<=4&&new Set(s.variants.map(v=>v?.city)).size===s.variants.length&&s.variants.every(v=>
+   v&&Object.hasOwn(CITIES,v.city)&&typeof v.matcher==='string'&&['enabled','autosend','test_exempt'].every(k=>typeof v[k]==='boolean')&&Array.isArray(v.steps)&&v.steps.length>0&&v.steps.length<=40&&v.steps.every(step=>
+    step&&['text','question','photo','price','handoff'].includes(step.type)&&['auto','reply','city','stop'].includes(step.after)&&
+    (!['text','question'].includes(step.type)||typeof step.text==='string'&&!!step.text.trim())&&
+    (step.type!=='photo'||typeof step.asset==='string'&&!!step.asset)&&
+    (step.type!=='price'||typeof step.zone_key==='string'&&!!step.zone_key)&&
+    (step.type!=='question'||['none','city','zone','weight'].includes(step.expected))));
+ }
+ // Порядок ключей JSON и городов не является редакцией; порядок шагов является.
+ function canonical(value){
+  if(Array.isArray(value))return value.map(canonical);
+  if(value&&typeof value==='object')return Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])]));
+  return value;
+ }
+ const revision=s=>JSON.stringify(canonical({...s,variants:[...s.variants].sort((a,b)=>a.city.localeCompare(b.city))}));
  async function read(){
   const r=await api('GET',path);
-  if(!r.ok||!Number.isInteger(r.data?.version)||!Array.isArray(r.data?.variants))throw new Error(r.data?.message||'Не удалось прочитать сценарий. Настройки не изменены.');
+  if(!r.ok||!validSnapshot(r.data))throw new Error(r.data?.message||'Не удалось прочитать сценарий. Настройки не изменены.');
   return r.data;
  }
  save.onclick=async()=>{
   if(!canManage||busy||uncertain||!dirty())return;
   if(variants.some(v=>!v.steps.length||v.steps.some(s=>['text','question'].includes(s.type)&&!s.text?.trim()))){status('Добавьте хотя бы один непустой шаг в каждом варианте.');return;}
   setBusy(true);save.disabled=true;status('Сохраняю…');
-  const r=await api('PUT',path,{expected_version:snapshot.version,variants:clone(variants)});
-  if(!r.ok){setBusy(false);save.disabled=false;modal.focus();status(r.status===409?'Конфликт: сценарий изменён другим сотрудником. Ваш черновик сохранён в окне. Закройте без сохранения и откройте заново.':r.data?.message||r.data?.error||'Не удалось сохранить');return;}
-  try {snapshot=await read();variants=clone(snapshot.variants);setBusy(false);render();modal.focus();status('Сохранено');await reload?.();}
-  catch(e){uncertain=true;setBusy(false);modal.focus();status('Запись принята, но повторное чтение не удалось. Не повторяйте сохранение: закройте и откройте окно заново.');}
+  try {
+   const expectedVersion=snapshot.version;
+   const r=await api('PUT',path,{expected_version:expectedVersion,variants:clone(variants)});
+   if(!r.ok){setBusy(false);modal.focus();status(r.status===409?'Конфликт: сценарий изменён другим сотрудником. Ваш черновик сохранён в окне. Закройте без сохранения и откройте заново.':r.data?.message||r.data?.error||'Не удалось сохранить');return;}
+   if(!validSnapshot(r.data)||r.data.version!==expectedVersion+1)throw new Error('Неподтверждённая версия PUT');
+   // Сервер вправе нормализовать содержимое и снять одобрение; сверяем его ответ, не input.
+   const accepted=clone(r.data),fresh=await read();
+   if(revision(accepted)!==revision(fresh))throw new Error('Повторное чтение не подтверждает принятую редакцию');
+   snapshot=fresh;variants=clone(snapshot.variants);setBusy(false);render();modal.focus();status('Сохранено');await reload?.();
+  }catch(e){uncertain=true;setBusy(false);modal.focus();status('Неопределённый результат сохранения: ответ сервера или повторное чтение не подтверждают редакцию. Локальный черновик оставлен в окне. Не повторяйте сохранение: закройте и откройте окно заново.');}
  };
  try {const results=await Promise.all([read(),api('GET','/api/salons/ai/price')]);snapshot=results[0];prices=(results[1].ok?results[1].data?.items||[]:[]).filter(z=>z.enabled);if(!overlay.isConnected)return;variants=clone(snapshot.variants);city=variants.find(v=>v.city==='common')?'common':variants[0]?.city||'common';render();}
  catch(e){if(overlay.isConnected){content.textContent=e.message;status('Ошибка чтения');}}

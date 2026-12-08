@@ -189,7 +189,7 @@ try {
   await modal.locator('[data-field="matcher"]').fill('Правка с ошибкой повторного чтения');
   failReadAfterPut=true;
   await modal.getByRole('button',{name:'Сохранить',exact:true}).click();
-  await modal.getByText(/Запись принята, но повторное чтение/).waitFor();
+  await modal.getByText(/Неопределённый результат сохранения/).waitFor();
   assert.equal(await modal.locator('[data-content]').evaluate(e=>e.inert),true,'После неоднозначного readback повторная запись заблокирована');
   assert.equal(await modal.locator('[data-save]').isEnabled(),false);
   await page.keyboard.press('Escape');
