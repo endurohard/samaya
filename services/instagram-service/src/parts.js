@@ -109,10 +109,12 @@ async function sendAsset(threadId, name, opts) {
     if (!(await transportAllowed({ kind: 'dm', id: threadId }, scoped))) return AUTO_REPLY_BLOCKED;
     // A legacy cached attachment id is not cryptographic evidence of bytes.
     // Scenario photos always send the exact authorized bytes, never a cache.
+    // После consume повторять часть нельзя: локальные байты должны быть
+    // сохранены до отправки, иначе ENOSPC потеряет уже принятый provider id.
+    const saved = await saveOutgoingMedia(found.buf, found.mime);
     const r = await sendMediaMessage(threadId, { buf: found.buf, mime: found.mime,
       name: `${name}.jpg`, asset: name }, 'image', scoped);
     if (!r.ok) return r;
-    const saved = await saveOutgoingMedia(found.buf, found.mime);
     return { ok: true, messageId: r.messageId, saved };
   }
 
@@ -160,45 +162,58 @@ async function sendAsset(threadId, name, opts) {
 export async function sendParts(threadId, parts, clientId, opts = {}) {
   let sent = 0;
   const providerIds = [];
-  for (const p of parts) {
-    if (sent) await sleep(rnd(1500, 3500));
-    const partOpts = opts.scenario ? { ...opts, scenario: { permit: opts.scenario.permit, part_index: sent,
-      payload: p.type === 'text' ? { type: 'text', text: p.text } : null } } : opts;
-    if (!(opts.scenario && p.type === 'image')
-        && !(await transportAllowed({ kind: 'dm', id: threadId }, partOpts))) return { ...AUTO_REPLY_BLOCKED, sent };
+  const receipts = [];
+  // provider_ids фиксируют принятие, persisted — только успешную запись в БД.
+  // На ошибке это диагностика, а не разрешение продолжить сценарий или ACK.
+  const accepted = opts.scenario ? { provider_ids: providerIds, receipts } : {};
+  try {
+    for (const p of parts) {
+      if (sent) await sleep(rnd(1500, 3500));
+      const partOpts = opts.scenario ? { ...opts, scenario: { permit: opts.scenario.permit, part_index: sent,
+        payload: p.type === 'text' ? { type: 'text', text: p.text } : null } } : opts;
+      if (!(opts.scenario && p.type === 'image')
+          && !(await transportAllowed({ kind: 'dm', id: threadId }, partOpts))) return { ...AUTO_REPLY_BLOCKED, sent, ...accepted };
 
-    if (p.type === 'text') {
-      const r = await sendMessage(threadId, p.text, partOpts);
-      if (!r.ok) return { ...r, sent };
-      if (opts.scenario) {
-        try { await persistScenarioPart(threadId, p, r.messageId, clientId); }
-        catch (e) { return { ok: false, sent: sent + 1, error: e.message }; }
-        providerIds.push(r.messageId);
-      } else await saveMessages(threadId, [{
-        from_me: true, body: p.text, stamp: new Date().toISOString(),
-      }], clientId).catch(e => console.warn('[IG][части] запись текста:', e.message));
-      sent++;
-      continue;
-    }
+      if (p.type === 'text') {
+        const r = await sendMessage(threadId, p.text, partOpts);
+        if (!r.ok) return { ...r, sent, ...accepted };
+        if (opts.scenario) {
+          providerIds.push(r.messageId);
+          receipts.push({ messageId: r.messageId, part_index: sent, part: { type: 'text', text: p.text }, persisted: false });
+          await persistScenarioPart(threadId, p, r.messageId, clientId);
+          receipts.at(-1).persisted = true;
+        } else await saveMessages(threadId, [{
+          from_me: true, body: p.text, stamp: new Date().toISOString(),
+        }], clientId).catch(e => console.warn('[IG][части] запись текста:', e.message));
+        sent++;
+        continue;
+      }
 
-    if (p.type === 'image') {
-      const r = await sendAsset(threadId, p.asset, partOpts);
-      if (!r.ok) return { ...r, sent };
-      if (opts.scenario) {
-        try { await persistScenarioPart(threadId, p, r.messageId, clientId, r.saved); }
-        catch (e) { return { ok: false, sent: sent + 1, error: e.message }; }
-        providerIds.push(r.messageId);
-      } else await saveMessages(threadId, [{
-        from_me: true, body: '', stamp: new Date().toISOString(),
-        has_media: true, media_kind: 'image',
-        // Файл уже у нас — перекачивать его из Meta незачем.
-        local_media: { rel: r.saved.rel, mime: r.saved.mime, size: r.saved.size },
-      }], clientId).catch(e => console.warn('[IG][части] запись фото:', e.message));
-      sent++;
-      continue;
+      if (p.type === 'image') {
+        const r = await sendAsset(threadId, p.asset, partOpts);
+        if (!r.ok) return { ...r, sent, ...accepted };
+        if (opts.scenario) {
+          providerIds.push(r.messageId);
+          receipts.push({ messageId: r.messageId, part_index: sent, part: { type: 'image', asset: p.asset }, saved: r.saved, persisted: false });
+          await persistScenarioPart(threadId, p, r.messageId, clientId, r.saved);
+          receipts.at(-1).persisted = true;
+        } else await saveMessages(threadId, [{
+          from_me: true, body: '', stamp: new Date().toISOString(),
+          has_media: true, media_kind: 'image',
+          // Файл уже у нас — перекачивать его из Meta незачем.
+          local_media: { rel: r.saved.rel, mime: r.saved.mime, size: r.saved.size },
+        }], clientId).catch(e => console.warn('[IG][части] запись фото:', e.message));
+        sent++;
+        continue;
+      }
     }
+  } catch (e) {
+    if (!opts.scenario) throw e;
+    // Принятие провайдером не равно записи в messages и не разрешает ACK.
+    // Квитанции возвращаем даже при отказе БД или подготовки следующей части.
+    return { ok: false, sent: providerIds.length, ...accepted, error: e.message };
   }
-  return { ok: true, sent, ...(opts.scenario ? { provider_ids: providerIds } : {}) };
+  return { ok: true, sent, ...accepted };
 }
 
 /** Только читаем привязку: подготовка отправки не должна менять превью и unread при отказе. */

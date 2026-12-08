@@ -9,7 +9,7 @@ process.env.INSTAGRAM_AUTOREPLY='true';
 process.env.INSTAGRAM_REPLY_DELAY_MS='1';
 process.env.INSTAGRAM_REPLY_JITTER_MS='0';
 const persisted=[], requests=[], posts=[];
-let providerId='provider-1',persistFails=false;
+let providerId='provider-1',persistFails=false,cleared=0;
 let decision={ok:true,action:'sent',reply:'approved',reply_in_parts:true,reply_parts:[{type:'text',text:'approved'}],scenario_delivery:{permit:'a'.repeat(64)}};
 mock.module('../src/store.js',{namedExports:{
   pool:{query:async(sql,params)=>{
@@ -20,7 +20,7 @@ mock.module('../src/store.js',{namedExports:{
     throw new Error('unexpected SQL '+sql);
   }},
   upsertThread:async()=>null,saveMessages:async()=>({saved:1}),saveDraft:async()=>{throw new Error('no legacy draft outside whitelist');},
-  clearDraft:async()=>{},findClientByPhone:async()=>null,linkThreadToClient:async()=>{throw new Error('no linking outside whitelist');},
+  clearDraft:async()=>{cleared++;},findClientByPhone:async()=>null,linkThreadToClient:async()=>{throw new Error('no linking outside whitelist');},
   threadHasName:async()=>true,threadUsername:async()=> 'outside',markBot:async()=>{},
   cachedAttachment:async()=>null,rememberAttachment:async()=>{},forgetAttachment:async()=>{},saveOutgoingMedia:async()=>({rel:'fixture',mime:'image/jpeg',size:1}),
 }});
@@ -63,6 +63,52 @@ for (const why of ['missing provider id','persistence failure']) test(`${why} ne
     assert.equal(posts.length,1);assert.equal(persisted.length,0);
     assert.equal(requests.filter(r=>r.url.endsWith('/scenario-delivered')).length,0);
   } finally {providerId='provider-1';persistFails=false;}
+});
+test('photo DB persistence failure never ACKs or clears draft after provider acceptance',async()=>{
+  posts.length=0;requests.length=0;persisted.length=0;cleared=0;persistFails=true;
+  decision={ok:true,action:'sent',reply_in_parts:true,reply_parts:[{type:'image',asset:'approved-asset'}],scenario_delivery:{permit:'a'.repeat(64)}};
+  try {
+    await handleMessages([msg()]); await settle();
+    assert.equal(posts.length,1);assert.equal(persisted.length,0);
+    assert.equal(requests.filter(r=>r.url.endsWith('/scenario-delivered')).length,0);
+    assert.equal(cleared,0);
+  } finally {persistFails=false;}
+});
+test('partial provider acceptance never ACKs or retries the consumed parts',async()=>{
+  posts.length=0;requests.length=0;persisted.length=0;cleared=0;
+  const originalFetch=globalThis.fetch, originalTimeout=globalThis.setTimeout;
+  mock.method(globalThis,'setTimeout',(fn,ms,...args)=>ms>=1500&&ms<=3500?(queueMicrotask(fn),0):originalTimeout(fn,ms,...args));
+  mock.method(globalThis,'fetch',async(url,opts)=>{
+    if(String(url).includes('graph.instagram.com')&&posts.length===1){posts.push(opts.body);return {ok:false,status:400,json:async()=>({error:{message:'fixture rejection'}})};}
+    return originalFetch(url,opts);
+  });
+  decision={ok:true,action:'sent',reply_in_parts:true,reply_parts:[{type:'image',asset:'approved-asset'},{type:'text',text:'rejected'},{type:'text',text:'must not send'}],scenario_delivery:{permit:'a'.repeat(64)}};
+  try {
+    await handleMessages([msg()]); await settle();
+    assert.equal(posts.length,2);assert.equal(persisted.length,1);
+    assert.equal(requests.filter(r=>r.url.endsWith('/scenario-delivered')).length,0);
+    assert.equal(cleared,0);
+  } finally {mock.restoreAll();}
+});
+test('ACK timeout after persisted photo never repeats provider send or clears draft',async()=>{
+  posts.length=0;requests.length=0;persisted.length=0;cleared=0;
+  const originalFetch=globalThis.fetch;
+  mock.method(globalThis,'fetch',async(url,opts)=>{
+    if(String(url).endsWith('/scenario-delivered')){
+      assert.equal(persisted.length,1,'required messages write precedes ACK');
+      requests.push({url:String(url),body:JSON.parse(opts.body)});
+      throw Object.assign(new Error('fixture ACK timeout'),{name:'TimeoutError'});
+    }
+    return originalFetch(url,opts);
+  });
+  decision={ok:true,action:'sent',reply_in_parts:true,reply_parts:[{type:'image',asset:'approved-asset'}],scenario_delivery:{permit:'a'.repeat(64)}};
+  try {
+    await handleMessages([msg()]); await settle();
+    assert.equal(posts.length,1);assert.equal(persisted.length,1);
+    const acks=requests.filter(r=>r.url.endsWith('/scenario-delivered'));
+    assert.equal(acks.length,1);assert.deepEqual(acks[0].body.provider_ids,['provider-1']);
+    assert.equal(cleared,0);
+  } finally {mock.restoreAll();}
 });
 test('scenario-only caller cannot promote legacy decision without proof',async()=>{
   posts.length=0;requests.length=0;persisted.length=0;
