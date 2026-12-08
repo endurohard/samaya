@@ -86,7 +86,10 @@ export async function openScenarioSettings({template,api,canManage,isOwner=false
   };
   updatePreview();updateMode();
   content.insertAdjacentHTML('beforeend',`<div class="scenario-tools"><button type="button" class="btn-ghost" data-edit-template${locked}>Название, условия и общий текст</button><button type="button" class="btn-danger-outline" data-delete-template${locked}>Удалить шаблон</button></div>`);
-  content.querySelector('[data-edit-body]')?.addEventListener('click',()=>{if(!canManage||busy||uncertain)return;close();editTemplate?.({focusBody:true});});
+  content.querySelector('[data-edit-body]')?.addEventListener('click',()=>{
+   if(!canManage||busy||uncertain)return;
+   const go=()=>{close();editTemplate?.({focusBody:true});};if(dirty())ask('Отбросить изменения сценария и открыть общие поля?','Открыть без сохранения',go);else go();
+  });
   content.querySelector('[data-edit-template]').onclick=()=>{
    if(!canManage||busy||uncertain)return;
    const go=()=>{close();editTemplate?.();};if(dirty())ask('Отбросить изменения сценария и открыть общие поля?','Открыть без сохранения',go);else go();
