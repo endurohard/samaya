@@ -21,7 +21,10 @@ async function current(db:PoolClient,company:string,p:any) {
   const t=(await db.query('SELECT enabled,autosend FROM ai.reply_templates WHERE company_id=$1 AND id=$2 FOR SHARE',[company,p.template_id])).rows[0];
   const s=(await db.query('SELECT version,variants FROM ai.template_scenarios WHERE company_id=$1 AND template_id=$2 FOR SHARE',[company,p.template_id])).rows[0];
   const o=(await db.query(`SELECT version::text,NOT historical AND expires_at>clock_timestamp() AS active FROM ai.dialog_scenario
-    WHERE company_id=$1 AND channel=$2 AND thread_id=$3 FOR SHARE`,[company,p.channel,p.thread_id])).rows[0];
+    WHERE company_id=$1 AND channel=$2 AND thread_id=$3 FOR UPDATE`,[company,p.channel,p.thread_id])).rows[0];
+  // Owner — общий mutex с ACK, защищающий и отсутствие flow (version=0).
+  const flow=(await db.query('SELECT version::text FROM ai.scenario_flows WHERE company_id=$1 AND channel=$2 AND thread_id=$3 FOR SHARE',[company,p.channel,p.thread_id])).rows[0];
+  if(String(flow?.version??'0')!==String(p.flow_version)) throw deny();
   const v=s?.variants?.find((x:any)=>x.city===p.city);
   if (!t?.enabled||!t.autosend||s?.version!==p.settings_version||!v||!o?.active||o.version!==String(p.owner_version)
     ||!Number.isFinite(p.confidence)||p.confidence<Number(process.env.AI_AUTO_CONFIDENCE||0.85)) throw deny();

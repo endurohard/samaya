@@ -42,15 +42,16 @@ async function request(method: string, route: string, body: any = {}, scope = co
   if (error) return {status:error.status ?? error.statusCode ?? (error.name==='ZodError'?400:500),body:{code:error.code,message:error.message}};
   return {status,body:result};
 }
-async function deliver(d:any, prefix='scenario-proof') {
+async function deliver(d:any, prefix='scenario-proof', overHttp=false) {
+  const send=(route:string,body:unknown)=>overHttp ? http('POST',route,process.env.INTERNAL_TOKEN,body) : request('post',route,body);
   const ids:string[]=[];
   for(let i=0;i<d.reply_parts.length;i++) {
     const part=d.reply_parts[i];const payload=(await pool.query('SELECT payloads FROM ai.scenario_deliveries WHERE permit=$1',[d.scenario_delivery.permit])).rows[0].payloads[i];
-    expect((await request('post','/scenario-authorize',{permit:d.scenario_delivery.permit,company_id:company,channel:'instagram',thread_id:'scenario-fixture',recipient_id:'scenario-fixture',part_index:i,payload,consume:true})).status).toBe(200);
+    expect((await send('/scenario-authorize',{permit:d.scenario_delivery.permit,company_id:company,channel:'instagram',thread_id:'scenario-fixture',recipient_id:'scenario-fixture',part_index:i,payload,consume:true})).status).toBe(200);
     const id=`${prefix}-${i}`;ids.push(id);
     await pool.query(`INSERT INTO instagram.messages(ig_id,company_id,thread_id,from_me,body,msg_type,media_name,author_name,sent_at) VALUES($1,$2,'scenario-fixture',true,$3,$4,$5,'Ассистент',clock_timestamp())`,[id,company,part.type==='text'?part.text:'',part.type==='text'?'text':'media',part.asset??null]);
   }
-  return request('post','/scenario-delivered',{permit:d.scenario_delivery.permit,channel:'instagram',thread_id:'scenario-fixture',parts:d.reply_parts,provider_ids:ids});
+  return send('/scenario-delivered',{permit:d.scenario_delivery.permit,channel:'instagram',thread_id:'scenario-fixture',parts:d.reply_parts,provider_ids:ids});
 }
 async function clean() {
   await pool.query(`DELETE FROM ai.reply_templates WHERE company_id=ANY($1::uuid[])`,[[company,other]]);
@@ -88,6 +89,31 @@ describe.skipIf(!enabled)('Городские сценарии: реальные
       await pool.query(`UPDATE ai.channel_settings SET test_users='{}' WHERE company_id=$1`,[company]);
       expect((await request('post','/scenario-delivered',{permit:payload.permit,thread_id:'scenario-fixture',channel:'instagram',parts:d.reply_parts,provider_ids:['not-persisted']})).status).toBe(409);
       expect((await pool.query('SELECT * FROM ai.scenario_flows WHERE company_id=$1',[company])).rows).toHaveLength(0);
+    } finally {vi.unstubAllGlobals();}
+  });
+  it.each(['existing','absent'])('HTTP version fence: %s flow меняется между decision и authorize без consume/state writes', async mode => {
+    await pool.query(`INSERT INTO instagram.threads(thread_id,company_id,username) VALUES('scenario-fixture',$1,'tester')`,[company]);
+    await pool.query(`INSERT INTO ai.channel_settings(company_id,channel,test_mode,test_users) VALUES($1,'instagram',true,ARRAY['tester'])`,[company]);
+    await request('put','/templates/:id/scenario',{expected_version:0,variants:[variant()]});
+    vi.stubGlobal('fetch',vi.fn(async()=>({ok:true,json:async()=>({answers:{theme:{choice:'scenario_fixture',confidence:0.99}}})})));
+    try {
+      if(mode==='existing') {
+        const initial=(await http('POST','/reply',process.env.INTERNAL_TOKEN,{text:'Услуга Москва начало',channel:'instagram',thread_id:'scenario-fixture'})).body;
+        expect((await deliver(initial,'fence-initial')).status).toBe(200);
+      }
+      const d=(await http('POST','/reply',process.env.INTERNAL_TOKEN,{text:'Услуга Москва новая',channel:'instagram',thread_id:'scenario-fixture'})).body;
+      const auth={permit:d.scenario_delivery.permit,company_id:company,channel:'instagram',thread_id:'scenario-fixture',recipient_id:'scenario-fixture',part_index:0,payload:d.reply_parts[0],consume:false};
+      expect((await http('POST','/scenario-authorize',process.env.INTERNAL_TOKEN,auth)).status).toBe(200);
+      const p=(await pool.query('SELECT * FROM ai.scenario_deliveries WHERE permit=$1',[auth.permit])).rows[0];
+      expect(String(p.flow_version)).toBe(mode==='existing'?'1':'0');
+      if(mode==='existing') await pool.query('UPDATE ai.scenario_flows SET version=version+1 WHERE company_id=$1',[company]);
+      else await pool.query(`INSERT INTO ai.scenario_flows(company_id,channel,thread_id,version,template_id,settings_version,owner_version,state,delivered_permit,expires_at) VALUES($1,'instagram','scenario-fixture',1,$2,1,$3,'{}',$4,clock_timestamp()+interval '30 minutes')`,[company,template,p.owner_version,p.permit]);
+      const before=(await pool.query('SELECT * FROM ai.scenario_flows WHERE company_id=$1',[company])).rows;
+      const owner=(await pool.query('SELECT * FROM ai.dialog_scenario WHERE company_id=$1',[company])).rows;
+      for(const consume of [false,true]) expect((await http('POST','/scenario-authorize',process.env.INTERNAL_TOKEN,{...auth,consume})).status).toBe(409);
+      expect((await pool.query('SELECT * FROM ai.scenario_deliveries WHERE permit=$1',[auth.permit])).rows[0]).toEqual(p);
+      expect((await pool.query('SELECT * FROM ai.scenario_flows WHERE company_id=$1',[company])).rows).toEqual(before);
+      expect((await pool.query('SELECT * FROM ai.dialog_scenario WHERE company_id=$1',[company])).rows).toEqual(owner);
     } finally {vi.unstubAllGlobals();}
   });
   it('HTTP + настоящий JWT: auth/RBAC/tenant/CAS и asset-only Save/Cancel boundary', async () => {
@@ -393,6 +419,59 @@ describe.skipIf(!enabled)('Городские сценарии: реальные
       expect(flows).toEqual(mode==='context_error'?[{version:'1'}]:[]);
     } finally {spy?.mockRestore();vi.unstubAllGlobals();}
   });
+  it('HTTP delayed A → B delivered → release A: поздний Jev не захватывает нового owner',async()=>{
+    await pool.query(`INSERT INTO instagram.threads(thread_id,company_id,username) VALUES('scenario-fixture',$1,'tester')`,[company]);
+    await pool.query(`INSERT INTO ai.channel_settings(company_id,channel,test_mode,test_users) VALUES($1,'instagram',true,ARRAY['tester'])`,[company]);
+    await request('put','/templates/:id/scenario',{expected_version:0,variants:[variant()]});
+    let entered!:()=>void, release!:()=>void;
+    const waiting=new Promise<void>(r=>{entered=r;});const gate=new Promise<void>(r=>{release=r;});
+    let calls=0;
+    const jev=vi.fn(async()=>{if(++calls===1){entered();await gate;}return {ok:true,json:async()=>({answers:{theme:{choice:'scenario_fixture',confidence:0.99}}})};});
+    vi.stubGlobal('fetch',jev);
+    let old:Promise<any>|undefined;
+    try {
+      old=http('POST','/reply',process.env.INTERNAL_TOKEN,{text:'Услуга Москва старый запрос',channel:'instagram',thread_id:'scenario-fixture'});
+      await waiting;
+      const newer=await http('POST','/reply',process.env.INTERNAL_TOKEN,{text:'Услуга Москва новый запрос',channel:'instagram',thread_id:'scenario-fixture'});
+      expect(newer.body.action).toBe('sent');expect((await deliver(newer.body,'newer-complete',true)).status).toBe(200);
+      const owner=(await pool.query('SELECT * FROM ai.dialog_scenario WHERE company_id=$1',[company])).rows;
+      const flow=(await pool.query('SELECT * FROM ai.scenario_flows WHERE company_id=$1',[company])).rows;
+      const permits=(await pool.query('SELECT * FROM ai.scenario_deliveries WHERE company_id=$1',[company])).rows;
+      release();const older=await old;
+      expect(older).toMatchObject({status:200,body:{action:'draft',reply:null,confidence:0.99}});
+      expect(older.body.scenario_delivery).toBeUndefined();expect(jev).toHaveBeenCalledTimes(2);
+      expect((await pool.query('SELECT * FROM ai.dialog_scenario WHERE company_id=$1',[company])).rows).toEqual(owner);
+      expect((await pool.query('SELECT * FROM ai.scenario_flows WHERE company_id=$1',[company])).rows).toEqual(flow);
+      expect((await pool.query('SELECT * FROM ai.scenario_deliveries WHERE company_id=$1',[company])).rows).toEqual(permits);
+    } finally {release();await old;vi.unstubAllGlobals();}
+  });
+  it.each(['existing','absent'])('HTTP Jev snapshot: %s flow не обновляет expected version после Jev',async mode=>{
+    await pool.query(`INSERT INTO instagram.threads(thread_id,company_id,username) VALUES('scenario-fixture',$1,'tester')`,[company]);
+    await pool.query(`INSERT INTO ai.channel_settings(company_id,channel,test_mode,test_users) VALUES($1,'instagram',true,ARRAY['tester'])`,[company]);
+    await request('put','/templates/:id/scenario',{expected_version:0,variants:[{...variant(),steps:[{type:'question',text:'Какой вес?',expected:'weight',after:'reply'},{type:'text',text:'Ответ после веса',after:'stop'}]}]});
+    const response=()=>({ok:true,json:async()=>({answers:{theme:{choice:'scenario_fixture',confidence:0.99}}})});
+    vi.stubGlobal('fetch',vi.fn(async()=>response()));
+    let entered!:()=>void, release!:()=>void;
+    const waiting=new Promise<void>(r=>{entered=r;});const gate=new Promise<void>(r=>{release=r;});
+    let pending:Promise<any>|undefined;
+    try {
+      const first=(await http('POST','/reply',process.env.INTERNAL_TOKEN,{text:'Услуга Москва начало',channel:'instagram',thread_id:'scenario-fixture'})).body;
+      if(mode==='existing') expect((await deliver(first,'snapshot-initial')).status).toBe(200);
+      vi.stubGlobal('fetch',vi.fn(async()=>{entered();await gate;return response();}));
+      pending=http('POST','/reply',process.env.INTERNAL_TOKEN,{text:mode==='existing'?'65 кг':'Услуга Москва поздняя',channel:'instagram',thread_id:'scenario-fixture'});
+      await waiting;
+      if(mode==='existing') await pool.query('UPDATE ai.scenario_flows SET version=version+1 WHERE company_id=$1',[company]);
+      else await pool.query(`INSERT INTO ai.scenario_flows(company_id,channel,thread_id,version,template_id,settings_version,owner_version,state,delivered_permit,expires_at) SELECT company_id,channel,thread_id,1,template_id,settings_version,owner_version,'{}',permit,expires_at FROM ai.scenario_deliveries WHERE permit=$1`,[first.scenario_delivery.permit]);
+      const owner=(await pool.query('SELECT * FROM ai.dialog_scenario WHERE company_id=$1',[company])).rows;
+      const flow=(await pool.query('SELECT * FROM ai.scenario_flows WHERE company_id=$1',[company])).rows;
+      const permits=(await pool.query('SELECT * FROM ai.scenario_deliveries WHERE company_id=$1',[company])).rows;
+      release();const result=await pending;
+      expect(result).toMatchObject({status:200,body:{action:'draft',reply:null,confidence:0.99}});expect(result.body.scenario_delivery).toBeUndefined();
+      expect((await pool.query('SELECT * FROM ai.dialog_scenario WHERE company_id=$1',[company])).rows).toEqual(owner);
+      expect((await pool.query('SELECT * FROM ai.scenario_flows WHERE company_id=$1',[company])).rows).toEqual(flow);
+      expect((await pool.query('SELECT * FROM ai.scenario_deliveries WHERE company_id=$1',[company])).rows).toEqual(permits);
+    } finally {release();await pending;vi.unstubAllGlobals();}
+  });
   it('concurrent intents: только permit текущей owner CAS-версии разрешается на sink',async()=>{
     await pool.query(`INSERT INTO instagram.threads(thread_id,company_id) VALUES('scenario-fixture',$1)`,[company]);
     await pool.query(`INSERT INTO ai.channel_settings(company_id,channel,test_mode,test_users) VALUES($1,'instagram',false,'{}')`,[company]);
@@ -404,13 +483,19 @@ describe.skipIf(!enabled)('Городские сценарии: реальные
       expect(permits.length).toBeGreaterThan(0);
       const authorized=[];
       for(const d of permits) authorized.push(await request('post','/scenario-authorize',{permit:d.scenario_delivery.permit,company_id:company,channel:'instagram',thread_id:'scenario-fixture',recipient_id:'scenario-fixture',part_index:0,payload:d.reply_parts[0],consume:false}));
-      expect(authorized.filter(x=>x.status===200)).toHaveLength(1);
-      const grant=permits[authorized.findIndex(x=>x.status===200)].scenario_delivery.permit;
-      expect((await pool.query(`SELECT p.owner_version=o.version AS same FROM ai.scenario_deliveries p JOIN ai.dialog_scenario o USING(company_id,channel,thread_id) WHERE p.permit=$1`,[grant])).rows[0].same).toBe(true);
+      const allowed=authorized.filter(x=>x.status===200);
+      expect(allowed.length).toBeLessThanOrEqual(1);
+      if(allowed.length) {
+        const grant=permits[authorized.findIndex(x=>x.status===200)].scenario_delivery.permit;
+        expect((await pool.query(`SELECT p.owner_version=o.version AS same FROM ai.scenario_deliveries p JOIN ai.dialog_scenario o USING(company_id,channel,thread_id) WHERE p.permit=$1`,[grant])).rows[0].same).toBe(true);
+      } else {
+        // Поздний safe draft остаётся более новым решением и консервативно гасит старый permit.
+        expect((await pool.query('SELECT action FROM ai.reply_log WHERE company_id=$1 ORDER BY id DESC LIMIT 1',[company])).rows[0].action).toBe('draft');
+      }
       expect((await pool.query('SELECT * FROM ai.scenario_flows WHERE company_id=$1',[company])).rows).toHaveLength(0);
     } finally {vi.unstubAllGlobals();}
   });
-  it('flow CAS отказывает позднему ACK без delivered_at и без перезаписи конкурирующего состояния',async()=>{
+  it('flow CAS отказывает на sink до позднего ACK без consume и перезаписи конкурирующего состояния',async()=>{
     await pool.query(`INSERT INTO instagram.threads(thread_id,company_id) VALUES('scenario-fixture',$1)`,[company]);
     await pool.query(`INSERT INTO ai.channel_settings(company_id,channel,test_mode,test_users) VALUES($1,'instagram',false,'{}')`,[company]);
     await request('put','/templates/:id/scenario',{expected_version:0,variants:[variant()]});
@@ -421,7 +506,9 @@ describe.skipIf(!enabled)('Городские сценарии: реальные
       const second=(await request('post','/reply',{text:'Услуга Москва новая',channel:'instagram',thread_id:'scenario-fixture'})).body;
       await pool.query('UPDATE ai.scenario_flows SET version=version+1 WHERE company_id=$1',[company]);
       const before=(await pool.query('SELECT * FROM ai.scenario_flows WHERE company_id=$1',[company])).rows;
-      expect((await deliver(second,'late-cas-proof')).status).toBe(409);
+      expect((await request('post','/scenario-authorize',{permit:second.scenario_delivery.permit,company_id:company,channel:'instagram',thread_id:'scenario-fixture',recipient_id:'scenario-fixture',part_index:0,payload:second.reply_parts[0],consume:true})).status).toBe(409);
+      expect((await request('post','/scenario-delivered',{permit:second.scenario_delivery.permit,channel:'instagram',thread_id:'scenario-fixture',parts:second.reply_parts,provider_ids:['late-cas-proof']})).status).toBe(409);
+      expect((await pool.query('SELECT consumed FROM ai.scenario_deliveries WHERE permit=$1',[second.scenario_delivery.permit])).rows[0].consumed).toBe(0);
       expect((await pool.query('SELECT * FROM ai.scenario_flows WHERE company_id=$1',[company])).rows).toEqual(before);
       expect((await pool.query('SELECT delivered_at FROM ai.scenario_deliveries WHERE permit=$1',[second.scenario_delivery.permit])).rows[0].delivered_at).toBeNull();
     } finally {vi.unstubAllGlobals();}

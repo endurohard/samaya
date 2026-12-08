@@ -45,8 +45,8 @@ export async function loadScenario(company: string, channel: string, thread: str
 /** CAS перед любым price write: позднее решение не может сменить нового владельца.
  * Версию не сбрасываем даже после TTL — иначе возникает ABA и оживает старый LL.
  */
-export async function advanceScenario(s: Scenario, owner: Scenario['owner'], restart: boolean): Promise<Scenario> {
-  const { rows } = await pool.query(`WITH changed AS (UPDATE ai.dialog_scenario SET owner=$5,version=version+1,
+export async function advanceScenario(s: Scenario, owner: Scenario['owner'], restart: boolean, db: Pick<typeof pool, 'query'> = pool): Promise<Scenario> {
+  const { rows } = await db.query(`WITH changed AS (UPDATE ai.dialog_scenario SET owner=$5,version=version+1,
       historical=CASE WHEN $6::boolean THEN false ELSE historical END,
       activated_at=CASE WHEN $6::boolean THEN clock_timestamp() ELSE activated_at END,
       expires_at=CASE WHEN $6::boolean THEN clock_timestamp()+interval '24 hours' ELSE expires_at END,

@@ -4,7 +4,7 @@ import { classify, type Decision } from './classifier';
 import { parseCity, parseWeight, parsePriceZones, isSurveyAnswer, zonePrice, type ZoneKey } from './price';
 import { loadZoneCatalog } from './price-dialog';
 import { assetBytes, variantSchema, type Variant } from './template-scenarios';
-import { loadScenario, advanceScenario, scenarioCurrent } from './dialog-scenario';
+import { loadScenario, advanceScenario } from './dialog-scenario';
 import { humanTakeoverReason } from './human-takeover';
 import { contextualContourCity } from './contour-city';
 import type { ReplyPart } from './parts';
@@ -28,6 +28,11 @@ export async function configuredReply(args:{company:string;channel:string;thread
   const configs:Config[]=rows.filter(r=>Array.isArray(r.variants)&&r.variants.length).map(r=>({...r,variants:r.variants.map((v:unknown)=>variantSchema.parse(v))}));
   if (!configs.length) return only ? {decision:{ok:true,topic:null,template:null,confidence:0,action:'skipped',reply:null,reason:'нет разрешённого сценария'},parts:[]} : null;
   const matchers=Object.fromEntries(configs.map(c=>[c.topic,c.variants.map(v=>`[${v.city}] ${v.matcher}`).join('\n')]));
+  const actual=thread&&channel==='instagram' ? await pool.query('SELECT thread_id FROM instagram.threads WHERE company_id=$1 AND thread_id=$2',[company,thread]) : null;
+  // Ожидаемые версии фиксируются до Jev и больше не обновляются его поздним результатом.
+  const ownerSnapshot=actual?.rows[0]&&thread ? await loadScenario(company,channel,thread) : null;
+  const savedFlow=thread ? (await pool.query('SELECT version::text FROM ai.scenario_flows WHERE company_id=$1 AND channel=$2 AND thread_id=$3',[company,channel,thread])).rows[0] : null;
+  const flowVersion=String(savedFlow?.version??'0');
   const flow = thread ? (await pool.query(`SELECT f.*,d.provider_ids FROM ai.scenario_flows f
     JOIN ai.scenario_deliveries d ON d.permit=f.delivered_permit AND d.delivered_at IS NOT NULL
     JOIN ai.dialog_scenario o ON o.company_id=f.company_id AND o.channel=f.channel AND o.thread_id=f.thread_id AND o.version=f.owner_version
@@ -46,8 +51,7 @@ export async function configuredReply(args:{company:string;channel:string;thread
   // Повторная классификация могла повысить confidence и заменить manual_review ответом.
   if (!config) return only ? blocked({...d,action:'skipped'},'выбрана тема без сценария') : {decision:d,parts:[],legacy:true};
   if (!thread||channel!=='instagram') return blocked(d,'канал не подтверждает доставку сценария');
-  const actual=await pool.query('SELECT thread_id FROM instagram.threads WHERE company_id=$1 AND thread_id=$2',[company,thread]);
-  if (!actual.rows[0]) return blocked(d,'диалог не найден');
+  if (!actual?.rows[0]||!ownerSnapshot) return blocked(d,'диалог не найден');
   if (!d.ok||d.action!=='sent'||!d.template?.enabled||!d.template?.autosend) return blocked(d,d.reason??'отправка запрещена');
   const pending=await pool.query(`SELECT permit FROM ai.scenario_deliveries WHERE company_id=$1 AND channel=$2 AND thread_id=$3
     AND delivered_at IS NULL AND revoked_at IS NULL AND expires_at>clock_timestamp() LIMIT 1`,[company,channel,thread]);
@@ -61,8 +65,6 @@ export async function configuredReply(args:{company:string;channel:string;thread
   if (!variant.autosend || (only&&!variant.test_exempt)) return blocked(d,'автоотправка варианта не разрешена');
   const why=await humanTakeoverReason(company,thread).catch(()=> 'участие администратора не проверено');
   if (why) return blocked(d,why);
-  let owner=await loadScenario(company,channel,thread);
-  owner=await advanceScenario(owner,d.topic==='contour_lift'?'contour':'other',!continuing);
   const parts:ReplyPart[]=[];
   let cursor=continuing && flow.state.city===variant.city ? flow.state.cursor : 0;
   let expected='none';
@@ -93,11 +95,22 @@ export async function configuredReply(args:{company:string;channel:string;thread
     after=step.after;expected=step.expected??'none';question=step.type==='question'?step.text!:null;
     if (after!=='auto') {cursor++;break;}
   }
-  if (!parts.length||!(await scenarioCurrent(owner))) return blocked(d,'сценарий изменён');
+  if (!parts.length) return blocked(d,'сценарий изменён');
   const permit=randomBytes(32).toString('hex');
-  const savedFlow=(await pool.query('SELECT version::text FROM ai.scenario_flows WHERE company_id=$1 AND channel=$2 AND thread_id=$3',[company,channel,thread])).rows[0];
   const payloads=await Promise.all(parts.map(async p=>p.type==='text'?p:{type:'photo',asset:p.asset,sha256:createHash('sha256').update(await assetBytes(p.asset)).digest('hex')}));
-  await pool.query(`INSERT INTO ai.scenario_deliveries(permit,company_id,channel,thread_id,recipient_id,template_id,settings_version,city,parts,payloads,owner_version,flow_version,next_state,confidence)
-    VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8::jsonb,$13::jsonb,$9,$10,$11::jsonb,$12)`,[permit,company,channel,thread,config.template_id,config.version,variant.city,JSON.stringify(parts),owner.version,savedFlow?.version??'0',JSON.stringify({city:variant.city,resolved_city:city==='unknown'?null:city,cursor,after,expected,question,weight,zone,prices}),d.confidence,JSON.stringify(payloads)]);
+  const db=await pool.connect();
+  try {
+    await db.query('BEGIN');
+    // Тот же порядок, что у authorize/ACK: owner → flow. Owner блокирует и absent flow.
+    const currentOwner=(await db.query('SELECT version::text FROM ai.dialog_scenario WHERE company_id=$1 AND channel=$2 AND thread_id=$3 FOR UPDATE',[company,channel,thread])).rows[0];
+    const currentFlow=(await db.query('SELECT version::text FROM ai.scenario_flows WHERE company_id=$1 AND channel=$2 AND thread_id=$3 FOR SHARE',[company,channel,thread])).rows[0];
+    if(currentOwner?.version!==ownerSnapshot.version||String(currentFlow?.version??'0')!==flowVersion) {
+      await db.query('ROLLBACK');return blocked(d,'сценарий изменён');
+    }
+    const owner=await advanceScenario(ownerSnapshot,d.topic==='contour_lift'?'contour':'other',!continuing,db);
+    await db.query(`INSERT INTO ai.scenario_deliveries(permit,company_id,channel,thread_id,recipient_id,template_id,settings_version,city,parts,payloads,owner_version,flow_version,next_state,confidence)
+    VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8::jsonb,$13::jsonb,$9,$10,$11::jsonb,$12)`,[permit,company,channel,thread,config.template_id,config.version,variant.city,JSON.stringify(parts),owner.version,flowVersion,JSON.stringify({city:variant.city,resolved_city:city==='unknown'?null:city,cursor,after,expected,question,weight,zone,prices}),d.confidence,JSON.stringify(payloads)]);
+    await db.query('COMMIT');
+  } catch(e) {await db.query('ROLLBACK');throw e;} finally {db.release();}
   return {decision:{...d,reply:parts.flatMap(p=>p.type==='text'?[p.text]:[]).join('\n\n')||null},parts,delivery:{permit}};
 }
