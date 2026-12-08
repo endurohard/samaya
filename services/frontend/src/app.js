@@ -8759,7 +8759,11 @@ import {
     list.innerHTML = aiTemplates.length ? aiTemplates.map(t => `
       <div class="ai-tpl-card scenario-list-row">
         <button type="button" class="ai-tpl-card-title btn-ghost" data-open="${escapeHtml(t.id)}">${escapeHtml(t.title)}</button>
-        <span class="hint">${t.shortcut ? 'Код ' + escapeHtml(String(t.shortcut)) + ' · ' : ''}${t.enabled ? 'Включён' : 'Выключен'} · ${t.autosend ? 'Авто' : 'Без авто'}</span>
+        <span class="hint scenario-list-status" aria-label="Общие ограничения шаблона">
+          ${t.shortcut ? '<span class="scenario-list-badge">Код ' + escapeHtml(String(t.shortcut)) + '</span>' : ''}
+          <span class="scenario-list-badge ${t.enabled ? 'is-enabled' : 'is-disabled'}">${t.enabled ? 'Включён' : 'Выключен'}</span>
+          <span class="scenario-list-badge ${t.autosend ? 'is-auto' : ''}" title="Общее разрешение автоотправки; обкатка и ограничения сценария действуют отдельно">${t.autosend ? 'Авто' : 'Без авто'}</span>
+        </span>
         <button type="button" class="btn-ghost btn-sm ai-tpl-edit" data-id="${escapeHtml(t.id)}">Настроить</button>
       </div>`).join('') : '<div class="empty">Шаблонов пока нет. Создайте свой шаблон.</div>';
     list.querySelectorAll('[data-open],.ai-tpl-edit').forEach(b => b.onclick = () => openAiTplForm(b.dataset.id || b.dataset.open));

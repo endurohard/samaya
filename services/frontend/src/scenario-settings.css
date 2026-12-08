@@ -58,13 +58,58 @@
 .scenario-media img { display: block; width: 120px; height: 100px; object-fit: cover; border-radius: 8px; margin: 12px 0; }
 .scenario-media span { overflow-wrap: anywhere; }
 .scenario-empty pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-soft); padding: 16px; border-radius: 12px; font-family: inherit; }
-.scenario-list-row { display: flex; align-items: center; gap: 12px; padding: 12px 16px !important; margin: 0 !important; border-radius: 0 !important; border-width: 0 0 1px !important; }
-.scenario-list-row .ai-tpl-card-title { flex: 1; text-align: left; white-space: normal; }
-.scenario-list-row > .hint { font-size: 12px; }
-.scenario-list-row .ai-tpl-edit { flex-shrink: 0; }
+/* ID списка удерживает каскад ниже общих .btn-ghost и patch.css, не затрагивая окна. */
+.view-aiassistant #aiTplList { gap: 0; }
+#aiTplList > .scenario-list-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) 230px 104px;
+  align-items: center; gap: 12px; min-height: 56px; padding: 8px 12px;
+  margin: 0; border-radius: 0; border-width: 0 0 1px; background: var(--card);
+}
+#aiTplList > .scenario-list-row:hover { background: var(--bg-soft); }
+#aiTplList > .scenario-list-row > .ai-tpl-card-title {
+  display: block; width: fit-content; max-width: 100%; min-width: 0; min-height: 36px;
+  padding: 4px 0; margin: 0; border: 0; border-radius: 4px; background: transparent;
+  box-shadow: none; text-align: left; white-space: normal; overflow-wrap: anywhere;
+  font: inherit; font-size: 14px; font-weight: 600; line-height: 1.4; color: var(--text);
+}
+#aiTplList > .scenario-list-row > .ai-tpl-card-title:hover { color: var(--primary); text-decoration: underline; }
+#aiTplList > .scenario-list-row > .hint { margin: 0; min-width: 0; font-size: 12px; }
+#aiTplList .scenario-list-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-style: normal; }
+#aiTplList .scenario-list-badge {
+  display: inline-block; max-width: 100%; padding: 2px 6px; border-radius: 6px;
+  background: var(--bg-soft); color: #625650; border: 1px solid var(--border);
+  font-size: 12px; font-weight: 500; line-height: 1.4; overflow-wrap: anywhere;
+}
+#aiTplList .scenario-list-badge.is-enabled { background: #edf5ef; color: #355a40; border-color: #d3e4d7; }
+#aiTplList .scenario-list-badge.is-disabled { background: var(--bg-soft); color: #625650; }
+#aiTplList .scenario-list-badge.is-auto { background: var(--primary-soft); color: var(--primary); border-color: var(--border); }
+#aiTplList > .scenario-list-row > .ai-tpl-edit {
+  width: 104px; min-height: 36px; margin: 0; padding: 6px 10px; white-space: nowrap;
+}
+#aiTplList > .scenario-list-row > button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+/* patch.css задаёт disabled-цвет через !important; локальное исключение сохраняет читаемость. */
+#aiTplList > .scenario-list-row > button:disabled { color: #625650 !important; cursor: not-allowed; text-decoration: none; }
+/* Карточки аккаунтов меняют только раскладку: обработчики и двухшаговый сброс прежние. */
+.view-aiassistant #aiTestList { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 8px; max-width: 1120px; }
+#aiTestList > .row-item { display: grid; grid-template-columns: minmax(0, 1fr) auto 32px; align-items: center; gap: 6px; margin: 0; min-width: 0; }
+#aiTestList .row-main { min-width: 0; }
+#aiTestList .row-name { font-size: 13px; overflow-wrap: anywhere; }
+#aiTestList .ai-test-reset { margin: 0; min-height: 32px; padding: 5px 8px; }
+#aiTestList .ai-test-del { width: 32px; min-width: 32px; height: 32px; margin: 0; }
+@media (max-width: 1000px) {
+  #aiTestList > .row-item { grid-template-columns: minmax(0, 1fr) auto 44px; }
+  #aiTestList .ai-test-reset, #aiTestList .ai-test-del { min-height: 44px; }
+  #aiTestList .ai-test-del { width: 44px; height: 44px; }
+}
 @media (max-width: 850px) {
   .scenario-grid { grid-template-columns: minmax(0, 1fr); }
   .scenario-preview { position: static; }
+}
+@media (max-width: 700px) {
+  #aiTplList > .scenario-list-row { grid-template-columns: minmax(0, 1fr) 104px; gap: 4px 8px; padding: 8px; }
+  #aiTplList > .scenario-list-row > .ai-tpl-card-title { grid-column: 1 / -1; }
+  #aiTplList > .scenario-list-row > .hint { grid-column: 1; }
+  #aiTplList > .scenario-list-row > .ai-tpl-edit { grid-column: 2; min-height: 44px; }
 }
 @media (max-width: 600px) {
   .scenario-backdrop { padding: 8px; }
@@ -75,7 +120,4 @@
   .scenario-backdrop footer [data-message] { grid-column: 1 / -1; }
   .scenario-backdrop footer button { margin: 0; }
   .scenario-tabs { top: -12px; }
-  .scenario-list-row { flex-wrap: wrap; gap: 4px; padding: 10px !important; }
-  .scenario-list-row .ai-tpl-card-title { flex-basis: 65%; }
-  .scenario-list-row > .hint { order: 3; flex-basis: 100%; }
 }
