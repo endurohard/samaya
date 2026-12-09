@@ -65,6 +65,7 @@ router.get('/', async (req, res, next) => {
 
     const data = await listClients({
       companyId: req.auth!.company_id, segment, search, limit, offset,
+      autocomplete: req.query.autocomplete === '1',
       lastVisitFrom, lastVisitTo,
     });
     return res.json(data);

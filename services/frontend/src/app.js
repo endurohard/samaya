@@ -4400,6 +4400,8 @@ import {
 
   function closeClientSuggest() {
     ++_clientSearchRequest;
+    clearTimeout(_clientSuggestTimer);
+    _clientSuggestTimer = null;
     if (!els.bClientSuggest) return;
     els.bClientSuggest.hidden = true;
     els.bClientSuggest.innerHTML = '';
@@ -4446,30 +4448,33 @@ import {
     const digits = q.replace(/\D/g, '');
     const looksLikePhone = digits.length >= 3 && /^[\d\s()+-]+$/.test(q);
     if (!looksLikePhone) return q;
-    return digits.length > 10 ? digits.slice(-10) : digits;
+    return digits.length === 11 && /^[78]/.test(digits) ? digits.slice(1) : digits;
   }
 
   async function searchClientsForBooking(q) {
-    const params = new URLSearchParams({ segment: 'all', limit: '10', offset: '0' });
-    if (q) params.set('search', normalizeClientQuery(q));
+    if (!q.trim()) return [];
+    // Удалённые отсекаются ДО LIMIT на сервере: иначе первые 10 удалённых
+    // карточек скрывали действующего клиента, хотя он подходил по имени.
+    const params = new URLSearchParams({ segment: 'all', autocomplete: '1', limit: '10', offset: '0' });
+    params.set('search', normalizeClientQuery(q));
     const r = await apiCall('GET', `/api/clients?${params.toString()}`);
     if (!r.ok || !r.data) return [];
     return (r.data.items || []).filter((c) => !c.is_deleted);
   }
 
   let _clientSearchRequest = 0;
-  async function showClientSuggest(q) {
+  async function showClientSuggest(q, input) {
     const request = ++_clientSearchRequest;
     const items = await searchClientsForBooking(q);
-    if (request !== _clientSearchRequest) return;
+    if (request !== _clientSearchRequest || !isAddBookingOpen()
+      || document.activeElement !== input || input.value.trim() !== q) return;
     _clientSuggestItems = items;
     _clientSuggestIdx = -1;
     renderClientSuggest();
   }
 
-  // Автодополнение висит сразу на трёх полях: «Клиент», «Имя клиента» и
-  // «Телефон клиента». Иначе легко начать печатать в имя или телефон и не
-  // понять, почему подсказок нет — поля выглядят одинаково.
+  // Основной поиск выбирает существующий id; ручные поля ниже не запускают
+  // автодополнение и остаются для клиента, которого действительно нет в базе.
   function attachClientAutocomplete(input) {
     if (!input || !els.bClientSuggest) return;
     const host = input.closest('.client-picker') || input.parentElement;
@@ -4482,6 +4487,7 @@ import {
     };
 
     input.addEventListener('focus', () => {
+      closeClientSuggest();
       moveSuggestHere();
       const v = input.value.trim();
       // По клику в пустое поле список не показываем: первые 10 клиентов из
@@ -4490,10 +4496,13 @@ import {
       // Если в поле стоит метка уже выбранного клиента («Имя · телефон»),
       // повторный поиск по ней тоже не нужен.
       if (!v || v === _clientSelectedLabel) { closeClientSuggest(); return; }
-      void showClientSuggest(v);
+      void showClientSuggest(v, input);
     });
 
     input.addEventListener('input', () => {
+      // Инвалидируем ответ сразу, а не через 250 мс: старый запрос успевал
+      // вернуть чужую выдачу в промежутке между вводом и новым debounce.
+      closeClientSuggest();
       moveSuggestHere();
       const q = input.value.trim();
       _bookingSelectedClient = null;
@@ -4502,7 +4511,7 @@ import {
       // Пустое поле — прячем список, а не показываем всех подряд.
       if (!q) { closeClientSuggest(); return; }
       // Сервер ищет префикс с первой буквы: не отсекаем существующих клиентов.
-      _clientSuggestTimer = setTimeout(() => { void showClientSuggest(q); }, 250);
+      _clientSuggestTimer = setTimeout(() => { void showClientSuggest(q, input); }, 250);
     });
 
     input.addEventListener('keydown', (e) => {
@@ -4520,7 +4529,13 @@ import {
       }
     });
 
-    input.addEventListener('blur', () => setTimeout(closeClientSuggest, 150));
+    input.addEventListener('blur', () => {
+      ++_clientSearchRequest;
+      clearTimeout(_clientSuggestTimer);
+      // Даём выбрать подсказку касанием, но старый blur не закрывает список
+      // после повторного фокуса в поле.
+      setTimeout(() => { if (document.activeElement !== input) closeClientSuggest(); }, 150);
+    });
   }
 
   attachClientAutocomplete(els.bClientSearch);

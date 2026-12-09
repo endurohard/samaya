@@ -131,6 +131,7 @@ interface ListParams {
   companyId: string;
   segment: Segment;
   search?: string;
+  autocomplete?: boolean;
   limit: number;
   offset: number;
   // Фильтр по дате последнего визита (YYYY-MM-DD). Нужен для рассылок:
@@ -152,6 +153,7 @@ const days = (n: number) => `${n} days`;
 const TZ = (process.env.CLINIC_TZ || 'Europe/Moscow').replace(/[^\w/+-]/g, '') || 'Europe/Moscow';
 
 export async function listClients(p: ListParams) {
+  if (p.autocomplete && !p.search?.trim()) return { items: [] as ClientListItem[], total: 0 };
   const baseParams: unknown[] = [
     days(config.CLIENT_REGULAR_DAYS),
     days(config.CLIENT_SLEEPING_DAYS),
@@ -164,7 +166,7 @@ export async function listClients(p: ListParams) {
   const params: unknown[] = [...baseParams];
 
   // По умолчанию скрываем удалённых, если не запрошен явный сегмент 'deleted'/'all'
-  if (p.segment !== 'deleted' && p.segment !== 'all') {
+  if (p.autocomplete || (p.segment !== 'deleted' && p.segment !== 'all')) {
     where.push(`c.is_deleted = FALSE`);
   }
   if (p.segment === 'promo') {
@@ -178,20 +180,25 @@ export async function listClients(p: ListParams) {
   }
 
   if (p.search && p.search.trim()) {
-    // Имя часто записано после фамилии: «а» должно находить и «Иванова Амина»,
-    // но не «Марина». Телефон по-прежнему ищется по любой части номера.
-    const term = p.search.trim().replace(/[\\%_]/g, (m) => '\\' + m);
-    const nameIdx = params.length + 1;
-    const phoneIdx = params.length + 2;
-    where.push(`(
-      c.full_name ILIKE $${nameIdx} ESCAPE chr(92)
-      OR EXISTS (
+    // Каждое введённое слово — префикс части ФИО: порядок имени и фамилии
+    // в карточках разный. AND не расширяет «Амина Иванова» до всех Амин.
+    const escapeLike = (term: string) => term.replace(/[\\%_]/g, (m) => '\\' + m);
+    const nameClauses = p.search.trim().split(/\s+/).map((token) => {
+      params.push(`${escapeLike(token)}%`);
+      return `EXISTS (
         SELECT 1 FROM regexp_split_to_table(c.full_name, '[[:space:]]+') AS name_part(value)
-        WHERE name_part.value ILIKE $${nameIdx} ESCAPE chr(92)
-      )
-      OR c.phone::text ILIKE $${phoneIdx} ESCAPE chr(92)
-    )`);
-    params.push(`${term}%`, `%${term}%`);
+        WHERE name_part.value ILIKE $${params.length} ESCAPE chr(92)
+      )`;
+    });
+    const raw = p.search.trim();
+    const digits = raw.replace(/\D/g, '');
+    const isPhone = digits.length > 0 && /^[\d\s()+-]+$/.test(raw);
+    // Код 7/8 взаимозаменяем только у полного российского номера. Буквенно-
+    // цифровое имя не превращаем в телефон, а короткий фрагмент не обрезаем.
+    const phone = isPhone && digits.length === 11 && /^[78]/.test(digits) ? digits.slice(1) : digits;
+    params.push(`%${escapeLike(isPhone ? phone : raw)}%`);
+    const phoneColumn = isPhone ? `regexp_replace(c.phone::text, '[^0-9]', '', 'g')` : 'c.phone::text';
+    where.push(`((${nameClauses.join(' AND ')}) OR ${phoneColumn} ILIKE $${params.length} ESCAPE chr(92))`);
   }
 
   // Период последнего визита. Сравниваем по дате в часовом поясе клиники:
