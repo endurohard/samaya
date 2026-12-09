@@ -83,6 +83,8 @@ try {
     console.log(JSON.stringify({scenario,passed:true,emptyBlock:true}));
     continue;
    }
+   // Новая запись требует явного города до запроса проверенных стартов.
+   await page.locator('#bCity').selectOption(scenario.city || 'Москва');
    await page.locator('.bk-combo-trigger').tap();
    await page.locator('.bk-combo-opt[data-service-id="s1"]').tap();
    await page.locator('#bDate').fill('2027-02-04');

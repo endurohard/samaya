@@ -3592,15 +3592,37 @@ import {
   // Открыть форму новой записи с подставленными мастером, датой и временем
   // (клик по пустой ячейке в журнале).
   function openNewBookingAt(masterId, dateStr, timeStr) {
+    resetBookingForm();
     openAddBookingModal();
     if (svcRows.length === 0) addServiceRow();
-    setTimeout(() => {
-      if (els.bMaster) els.bMaster.value = masterId;
-      if (els.bDate) els.bDate.value = dateStr;
-      if (els.bTime) els.bTime.dataset.preferred = timeStr;
-      void loadBookingSlots();
-      els.bClientSearch?.focus();
-    }, 0);
+    if (els.bMaster) els.bMaster.value = masterId;
+    if (els.bDate) els.bDate.value = dateStr;
+    if (els.bTime) {
+      els.bTime.value = '';
+      els.bTime.dataset.preferred = timeStr;
+    }
+    void loadBookingSlots();
+    // На телефоне обычный focus уводил верх формы с нажатым временем за экран.
+    if (els.addBookingForm) els.addBookingForm.scrollTop = 0;
+    els.bClientSearch?.focus({ preventScroll: true });
+    // «Все города» не город. Только единственная реальная смена в этот момент
+    // позволяет заполнить его без догадки по сотруднику или соседней записи.
+    if (!document.getElementById('bCity').value) {
+      const cityReq = ++_bookingCityReq;
+      void apiCall('GET', `/api/salons/schedule/${encodeURIComponent(masterId)}?from=${encodeURIComponent(dateStr)}&to=${encodeURIComponent(dateStr)}`).then(response => {
+        if (cityReq !== _bookingCityReq || !isAddBookingOpen() || editingBookingId
+          || els.bMaster.value !== masterId || els.bDate.value !== dateStr
+          || document.getElementById('bCity').value) return;
+        const shifts = response.ok && Array.isArray(response.data?.items)
+          ? response.data.items.filter(item => item.work_date === dateStr) : [];
+        const shift = shifts.length === 1 ? shifts[0] : null;
+        if (!shift || shift.is_day_off || !['Москва', 'Каспийск'].includes(shift.city)
+          || !shift.start_time || !shift.end_time
+          || timeStr < shift.start_time.slice(0, 5) || timeStr >= shift.end_time.slice(0, 5)) return;
+        document.getElementById('bCity').value = shift.city;
+        void loadBookingSlots();
+      });
+    }
   }
 
   function repeatBooking(b) {
@@ -3857,6 +3879,7 @@ import {
 
   // Время выбирается только из подтверждённых сервером свободных окон.
   let _slotsReq = 0;
+  let _bookingCityReq = 0;
   function bkSlotsBox() { return document.getElementById('bSlots'); }
   function bkSlotsMessage(html) {
     const box = bkSlotsBox();
@@ -3865,6 +3888,7 @@ import {
       hint.className = 'bk-slots-hint';
       hint.textContent = html;
       box.replaceChildren(hint);
+      updateBookingAvailability(html);
     }
   }
 
@@ -4007,8 +4031,10 @@ import {
     linkToSchedule();
   }
 
-  function updateBookingAvailability() {
-    const hasTimes = [...(els.bTime?.options || [])].some(option => option.value);
+  function updateBookingAvailability(reason = 'Выберите время из доступных стартов.') {
+    const hasTimes = addBookingMode === 'block'
+      ? [...(els.bTime?.options || [])].some(option => option.value)
+      : !!els.bTime?.value;
     const submit = document.getElementById('addBookingSubmit');
     const hint = document.getElementById('bAvailabilityHint');
     if (submit) {
@@ -4018,7 +4044,7 @@ import {
     }
     if (hint) {
       hint.hidden = hasTimes;
-      hint.textContent = 'Создание недоступно: выберите сотрудника, дату и услугу, проверьте смену и дождитесь свободных окон.';
+      hint.textContent = `Создание недоступно: ${reason}`;
     }
   }
 
@@ -4040,6 +4066,7 @@ import {
         els.bTime.add(option);
       }
       updateBookingAvailability();
+      checkBookingOverlap();
     };
     if (addBookingMode === 'block') {
       setOptions(Array.from({ length: 288 }, (_, index) => `${String(Math.floor(index / 12)).padStart(2, '0')}:${String(index % 12 * 5).padStart(2, '0')}`));
@@ -4050,9 +4077,17 @@ import {
     const date = els.bDate?.value;
     const ids = svcRows.map((row) => row.service_id).filter(Boolean);
     const minutes = svcRows.reduce((sum, row) => sum + (Number(row.duration) || 0), 0);
-    setOptions([], 'Выберите мастера, дату и услугу');
-    if (!masterId || !date || !ids.length || !minutes) {
-      bkSlotsMessage('Выберите мастера, дату и услугу — покажем свободные окна');
+    const city = document.getElementById('bCity').value;
+    const missing = [];
+    if (!masterId) missing.push('мастера');
+    if (!date) missing.push('дату');
+    if (!ids.length || svcRows.some(row => !row.service_id)) missing.push('услугу');
+    else if (!minutes || svcRows.some(row => !(Number(row.duration) > 0))) missing.push('длительность услуг');
+    if (!city && !editingBookingId) missing.push('город');
+    // Намерение из журнала видно сразу, но пустое value не выдаёт его за свободный слот.
+    setOptions([], current ? `${current} · не проверено` : 'Выберите время');
+    if (missing.length) {
+      bkSlotsMessage(`Выберите ${missing.join(', ')} — проверим свободные старты${current ? ` для ${current}` : ''}.`);
       return;
     }
     bkSlotsMessage('Считаем свободные окна…');
@@ -4060,22 +4095,34 @@ import {
       + `&date=${encodeURIComponent(date)}&service_ids=${encodeURIComponent(ids.join(','))}`;
     const companyId = (decodeJwt(store.access) || {}).company_id;
     if (companyId) url += `&company_id=${encodeURIComponent(companyId)}`;
-    const city = document.getElementById('bCity').value;
     if (city) url += `&city=${encodeURIComponent(city)}`;
     const durations = Object.fromEntries(svcRows.filter((row) => row.service_id).map((row) => [row.service_id, Number(row.duration)]));
     url += `&duration_overrides=${encodeURIComponent(JSON.stringify(durations))}`;
     if (editingBookingId) url += `&exclude_booking_id=${encodeURIComponent(editingBookingId)}`;
     const { ok, data } = await apiCall('GET', url);
     if (reqId !== _slotsReq) return;
-    if (!ok) { bkSlotsMessage('Не удалось получить свободные окна. Повторите выбор даты.'); return; }
+    if (!ok) {
+      bkSlotsMessage('Не удалось получить свободные окна. Нажатое время не проверено. Повторите проверку.');
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.id = 'bSlotsRetry';
+      retry.className = 'btn-secondary btn-sm';
+      retry.textContent = 'Повторить проверку';
+      retry.addEventListener('click', () => { void loadBookingSlots(); });
+      bkSlotsBox()?.append(retry);
+      return;
+    }
     if (data?.meta?.schedule === 'day_off_or_missing') {
       await showBookingScheduleSetup({ masterId, date, reqId });
       return;
     }
     const times = bookingSlotTimes(data?.items || [], data?.meta?.timezone || 'Europe/Moscow');
-    setOptions(times);
-    bkSlotsMessage(times.length ? `Свободных стартов: ${times.length} · длительность ${bookingDuration(minutes)}`
-      : 'Свободных окон на полную длительность услуг нет. Выберите другую дату или мастера.');
+    const unavailable = current && !times.includes(current);
+    setOptions(times, unavailable ? `${current} · недоступно` : 'Выберите время');
+    const reason = unavailable
+      ? `${current} недоступно на полную длительность услуг: время занято или вне выбранной смены. ` : '';
+    bkSlotsMessage(reason + (times.length ? `Свободных стартов: ${times.length} · длительность ${bookingDuration(minutes)}. Выберите время в списке выше.`
+      : 'Свободных окон на полную длительность услуг нет. Выберите другую дату или мастера.'));
     checkBookingOverlap();
   }
 
@@ -4122,14 +4169,17 @@ import {
     e.preventDefault();
   }, { passive: false });
 
-  document.getElementById('bCity')?.addEventListener('change', () => { void loadBookingSlots(); });
-  els.bDate?.addEventListener('change', () => { checkBookingOverlap(); void loadBookingSlots(); });
+  document.getElementById('bCity')?.addEventListener('change', () => { ++_bookingCityReq; void loadBookingSlots(); });
+  els.bDate?.addEventListener('change', () => { ++_bookingCityReq; checkBookingOverlap(); void loadBookingSlots(); });
   els.bTime?.addEventListener('change', () => {
+    if (els.bTime.value) els.bTime.dataset.preferred = els.bTime.value;
+    updateBookingAvailability();
     checkBookingOverlap();
     markActiveSlot();
     scrollSlotsToCurrent();
   });
   els.bMaster?.addEventListener('change', () => {
+    ++_bookingCityReq;
     checkBookingOverlap();
     void loadBookingSlots();
     // Перерисовываем строки услуг: у нового мастера свой набор процедур, и
@@ -4827,6 +4877,7 @@ import {
     els.addBookingForm.reset();
     if (els.bTime) delete els.bTime.dataset.preferred;
     ++_slotsReq;
+    ++_bookingCityReq;
     document.getElementById('bCity').value = journalCity || '';
     // Иначе следующая «Новая запись» молча перезапишет ту, что правили до этого.
     editingBookingId = null;

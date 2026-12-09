@@ -35,6 +35,7 @@ try {
    await page.goto('http://samaya.test/#journal');
    await page.waitForFunction(()=>document.querySelector('#bMaster option[value="m1"]'));
    await page.locator(await page.locator('#addBookingToggle').isVisible()?'#addBookingToggle':'#journalFab').tap();
+   await page.locator('#bCity').selectOption('Каспийск');
    await page.locator('.bk-combo-trigger').tap();
    await page.locator('.bk-combo-opt[data-service-id="s1"]').tap();
    await page.locator('#bDate').fill('2026-12-10');
