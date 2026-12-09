@@ -3123,6 +3123,7 @@ import {
   }
 
   function closeAddBookingModal() {
+    ++_bookingClientRenderRequest;
     closeBkTopup();
     if (els.addBookingBackdrop) els.addBookingBackdrop.hidden = true;
     if (els.addBookingBlock) els.addBookingBlock.hidden = true;
@@ -3397,7 +3398,28 @@ import {
   // Выбранный клиент показывается карточкой: имя, телефон и переход в его
   // историю — искать клиента в общем списке ради этого неудобно.
   let _bookingSelectedClient = null;
+  let _bookingClientRenderRequest = 0;
+  function clearBookingClientSelection(preserveInput = null) {
+    ++_bookingClientRenderRequest;
+    const host = document.getElementById('bClientSelected');
+    const hadSelection = !!(_bookingSelectedClient || _clientSelectedLabel || (host && !host.hidden));
+    _bookingSelectedClient = null;
+    _clientSelectedLabel = '';
+    if (host) { host.hidden = true; host.innerHTML = ''; }
+    const topup = document.getElementById('bFootTopup');
+    if (topup) topup.hidden = true;
+    toggleClientManualFields(true);
+    // Удаляем автоподстановку только при снятии выбора, а не каждый новый
+    // символ поиска: иначе теряется уже введённый вручную новый клиент.
+    if (hadSelection) {
+      ['bPhone', 'bLastName', 'bFirstName', 'bMiddleName'].forEach((id) => {
+        const input = document.getElementById(id);
+        if (input && input !== preserveInput) input.value = '';
+      });
+    }
+  }
   async function renderSelectedClient(b) {
+    const request = ++_bookingClientRenderRequest;
     _bookingSelectedClient = b.client_id ? { ...b } : null;
     const role = (decodeJwt(store.access) || {}).role;
     const topup = document.getElementById('bFootTopup');
@@ -3419,7 +3441,10 @@ import {
     if (!b.client_id) return;
     const r = await apiCall('GET', `/api/clients/${b.client_id}`, null);
     const balEl = document.getElementById('bClientBalance');
-    if (!balEl || !r.ok || !r.data || _bookingSelectedClient?.client_id !== b.client_id) return;
+    // Даже повторный выбор того же id — другая карточка: старый баланс
+    // не должен перезаписать свежий после очистки или переоткрытия формы.
+    if (request !== _bookingClientRenderRequest || !isAddBookingOpen()
+      || !balEl || !r.ok || !r.data || _bookingSelectedClient?.client_id !== b.client_id) return;
     const bal = Number(r.data.balance || 0);
     balEl.textContent = `На счету: ${formatPrice(bal)}`;
     balEl.classList.toggle('is-positive', bal > 0);
@@ -4505,8 +4530,7 @@ import {
       closeClientSuggest();
       moveSuggestHere();
       const q = input.value.trim();
-      _bookingSelectedClient = null;
-      document.getElementById('bFootTopup').hidden = true;
+      clearBookingClientSelection(input);
       clearTimeout(_clientSuggestTimer);
       // Пустое поле — прячем список, а не показываем всех подряд.
       if (!q) { closeClientSuggest(); return; }
@@ -4539,6 +4563,14 @@ import {
   }
 
   attachClientAutocomplete(els.bClientSearch);
+  ['bPhone', 'bLastName', 'bFirstName', 'bMiddleName'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('input', (e) => {
+      if (!_bookingSelectedClient && !_clientSelectedLabel) return;
+      closeClientSuggest();
+      clearBookingClientSelection(e.target);
+      if (els.bClientSearch) els.bClientSearch.value = '';
+    });
+  });
 
   els.bClientSuggest?.addEventListener('mousedown', (e) => {
     const btn = e.target.closest('.client-suggest-item');
@@ -4896,7 +4928,7 @@ import {
     document.getElementById('bCity').value = journalCity || '';
     // Иначе следующая «Новая запись» молча перезапишет ту, что правили до этого.
     editingBookingId = null;
-    _bookingSelectedClient = null;
+    clearBookingClientSelection();
     bookingMoneySave = Promise.resolve(true);
     document.getElementById('bFootTopup').hidden = true;
     document.querySelectorAll('#addBookingBlock .edit-only').forEach((el) => { el.hidden = true; });
