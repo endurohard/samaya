@@ -8,14 +8,25 @@ import { authenticate, requireRole, HttpError } from '../middleware';
 const router = Router();
 router.use(authenticate);
 
+function decimalPlaces(value: number) {
+  const [mantissa, exponent = '0'] = String(value).toLowerCase().split('e');
+  return Math.max(0, (mantissa.split('.')[1]?.length ?? 0) - Number(exponent));
+}
+function scaledInteger(value: number, scale: number) {
+  const [mantissa, exponent = '0'] = String(value).toLowerCase().split('e');
+  const [whole, fraction = ''] = mantissa.split('.');
+  return BigInt(whole + fraction) * 10n ** BigInt(scale + Number(exponent) - fraction.length);
+}
 const itemSchema = z.object({
   product_id: z.string().uuid(),
-  qty: z.number().positive(),
-  unit_cost: z.number().nonnegative().optional().default(0),
+  qty: z.number().finite().positive().refine(value => decimalPlaces(value) <= 3, 'Количество: не более 3 знаков после запятой'),
+  unit_cost: z.number().finite().nonnegative().refine(value => decimalPlaces(value) <= 2, 'Цена: не более 2 знаков после запятой').optional().default(0),
   expires_at: isoDate().nullable().optional(),
 });
 
 const createSchema = z.object({
+  // Legacy manual API допускает отсутствие ключа: каждый такой POST — новое поступление.
+  // Replay protection относится только к keyed API; новая UI-форма всегда передаёт ключ.
   request_key: z.string().uuid().optional(),
   supplier_id: z.string().uuid().nullable().optional(),
   warehouse_id: z.string().uuid().optional(),
@@ -97,7 +108,10 @@ router.post('/', requireRole(['owner', 'admin']), async (req, res, next) => {
       throw new HttpError(400, 'some product ids invalid', 'INVALID_PRODUCTS');
     }
 
-    const totalAmount = input.items.reduce((acc, it) => acc + it.qty * (it.unit_cost ?? 0), 0);
+    // Суммируем канонические миллиединицы × копейки, без двоичных ошибок float.
+    // До копейки округляем только итог, так же, как numeric(12,2), а не каждую строку.
+    const totalUnits = input.items.reduce((sum, it) => sum + scaledInteger(it.qty, 3) * scaledInteger(it.unit_cost, 2), 0n);
+    const totalAmount = Number((totalUnits + 500n) / 1000n) / 100;
 
     // День по Москве совпадает с invoice_date; счётчик откатывается вместе с приёмкой.
     const dateRes = await client.query(
@@ -123,7 +137,8 @@ router.post('/', requireRole(['owner', 'admin']), async (req, res, next) => {
       `INSERT INTO inventory.supplier_invoices
          (company_id, supplier_id, warehouse_id, invoice_number, invoice_date, total_amount, notes, created_by, invoice_number_kind)
        VALUES ($1, $2, $3, $4, $5::date, $6, $7, $8, $9)
-       RETURNING id, invoice_number, invoice_number_kind, invoice_date::text, total_amount::float8 AS total_amount`,
+       RETURNING id, company_id, supplier_id, warehouse_id, notes, created_by,
+                 invoice_number, invoice_number_kind, invoice_date::text, total_amount::float8 AS total_amount`,
       [
         companyId,
         input.supplier_id ?? null,
@@ -146,7 +161,8 @@ router.post('/', requireRole(['owner', 'admin']), async (req, res, next) => {
            (company_id, product_id, warehouse_id, supplier_id, source_invoice_id,
             qty_received, qty_remaining, unit_cost, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8::date)
-         RETURNING id, product_id, qty_received::float8 AS qty_received, unit_cost::float8 AS unit_cost`,
+         RETURNING id, company_id, product_id, warehouse_id, supplier_id, source_invoice_id,
+                   expires_at::text, qty_received::float8 AS qty_received, unit_cost::float8 AS unit_cost`,
         [
           companyId, it.product_id, warehouseId,
           input.supplier_id ?? null, invoice.id,
@@ -168,7 +184,10 @@ router.post('/', requireRole(['owner', 'admin']), async (req, res, next) => {
       );
     }
 
-    const response = { invoice, lots: lotResults };
+    // Привязка берётся из той же транзакции, что и накладная; клиент сравнивает hash СО СВОИМ payload.
+    const response = { invoice, lots: lotResults, ...(input.request_key ? {
+      request: { key: input.request_key, fingerprint: createHash('sha256').update(JSON.stringify(input)).digest('hex') },
+    } : {}) };
     if (input.request_key) {
       await client.query(
         `UPDATE inventory.receipt_requests SET response = $3::jsonb WHERE company_id = $1 AND request_key = $2`,
@@ -210,11 +229,12 @@ router.get('/by-request/:key', async (req, res, next) => {
   try {
     const key = z.string().uuid().parse(req.params.key);
     const result = await pool.query(
-      `SELECT response FROM inventory.receipt_requests WHERE company_id = $1 AND request_key = $2`,
+      `SELECT response, request_key, fingerprint FROM inventory.receipt_requests WHERE company_id = $1 AND request_key = $2`,
       [req.auth!.company_id, key],
     );
     if (!result.rows[0]?.response) throw new HttpError(404, 'receipt request not found');
-    res.json(result.rows[0].response);
+    const row = result.rows[0];
+    res.json({ ...row.response, request: { key: row.request_key, fingerprint: row.fingerprint } });
   } catch (e) { next(e); }
 });
 
@@ -222,14 +242,16 @@ router.get('/:id', async (req, res, next) => {
   try {
     const id = z.string().uuid().parse(req.params.id);
     const invoice = await pool.query(
-      `SELECT id, invoice_number, invoice_number_kind, invoice_date::text,
+      `SELECT id, company_id, supplier_id, warehouse_id, notes, created_by,
+              invoice_number, invoice_number_kind, invoice_date::text,
               total_amount::float8 AS total_amount
        FROM inventory.supplier_invoices WHERE company_id = $1 AND id = $2`,
       [req.auth!.company_id, id],
     );
     if (!invoice.rows[0]) throw new HttpError(404, 'receipt not found');
     const lots = await pool.query(
-      `SELECT id, product_id, qty_received::float8 AS qty_received, unit_cost::float8 AS unit_cost
+      `SELECT id, company_id, product_id, warehouse_id, supplier_id, source_invoice_id,
+              expires_at::text, qty_received::float8 AS qty_received, unit_cost::float8 AS unit_cost
        FROM inventory.stock_lots WHERE company_id = $1 AND source_invoice_id = $2 ORDER BY id`,
       [req.auth!.company_id, id],
     );

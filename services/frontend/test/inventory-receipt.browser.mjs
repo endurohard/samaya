@@ -63,7 +63,7 @@ export async function runReceiptBrowser({db,token,base,product}) {
   const acceptedCount=await snapshot();
   await page.locator('#addReceiptToggle').click();
   await page.locator('#rInvoice').fill('SUPPLIER-'+width);
-  await page.locator('.r-product').selectOption(product);await page.locator('.r-qty').fill('1');
+  await page.locator('.r-product').selectOption(product);await page.locator('.r-qty').fill('1.001');await page.locator('.r-cost').fill('2.01');
   dropPost=true;
   await page.getByRole('button',{name:'Принять поступление',exact:true}).click();
   await page.locator('#rCheckReceipt').waitFor();
@@ -77,6 +77,7 @@ export async function runReceiptBrowser({db,token,base,product}) {
   await page.waitForFunction(()=>document.querySelector('#receiptStatus')?.textContent.includes('Подтверждено'));
   const retried=requests.filter(r=>r.method==='POST'&&r.path==='/api/inventory/receipts').at(-1);
   assert.deepEqual(JSON.parse(retried.body),uncertainBody);
+  assert.equal(uncertainBody.items[0].qty,1.001);assert.equal(uncertainBody.items[0].unit_cost,2.01);
   assert.match(await page.locator('#receiptStatus').innerText(),new RegExp('SUPPLIER-'+width));
   assert.deepEqual(await snapshot(),{invoices:acceptedCount.invoices+1,lots:acceptedCount.lots+1,movements:acceptedCount.movements+1,counter:acceptedCount.counter});
   // POST принят, но точный GET потерян: не разблокируем новый приём, GET по ключу безопасно восстанавливает.

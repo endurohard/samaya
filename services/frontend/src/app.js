@@ -11,6 +11,7 @@ import { openScenarioSettings } from './scenario-settings.js';
 import { openTemplateEditor } from './template-editor.js';
 import { bookingDuration, bookingSlotTimes, sortJournalBookings, bookingServiceRows } from './modules/booking-ui.js';
 import { toast } from './modules/toast.js';
+import { boundReceiptProof, savedReceiptProof, receiptPrecisionValid } from './modules/receipt-proof.js';
 import { trapFocus } from './modules/focus-trap.js';
 import { enhanceDurationInputs } from './modules/duration-picker.js';
 import {
@@ -451,7 +452,7 @@ import {
 
   const store = {
     get access() { return localStorage.getItem('access_token'); },
-    set access(v) { v ? localStorage.setItem('access_token', v) : localStorage.removeItem('access_token'); },
+    set access(v) { v ? localStorage.setItem('access_token', v) : localStorage.removeItem('access_token'); window.dispatchEvent(new Event('inventory-auth-change')); },
     get refresh() { return localStorage.getItem('refresh_token'); },
     set refresh(v) { v ? localStorage.setItem('refresh_token', v) : localStorage.removeItem('refresh_token'); },
     get user() {
@@ -7140,8 +7141,8 @@ import {
           `<option value="${p.id}" data-unit="${escapeHtml(p.unit)}">${escapeHtml(p.name)}</option>`,
         ).join('')}
       </select>
-      <input type="number" class="r-qty" step="any" min="0.001" required placeholder="кол-во" />
-      <input type="number" class="r-cost" step="any" min="0" placeholder="цена за ед." />
+      <input type="number" class="r-qty" step="0.001" min="0.001" required placeholder="кол-во" aria-describedby="rPrecisionHint" />
+      <input type="number" class="r-cost" step="0.01" min="0" placeholder="цена за ед." aria-describedby="rPrecisionHint" />
       <button type="button" class="r-del" aria-label="удалить">×</button>
     `;
     els.receiptItems.appendChild(row);
@@ -7155,10 +7156,63 @@ import {
   const receiptStatus = document.getElementById('receiptStatus');
   const receiptRecovery = document.getElementById('receiptRecovery');
   let internalReceipt = false, receiptBusy = false, receiptKey = null, pendingReceipt = null;
-  // Не теряем ключ неопределённого POST при перезагрузке; область — пользователь и компания.
-  const receiptIdentity = (() => { try { const p = JSON.parse(atob(store.access.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))); return `${p.company_id}:${p.sub}`; } catch { return 'anonymous'; } })();
-  const receiptStorageKey = `inventory-receipt:${receiptIdentity}`;
-  try { pendingReceipt = JSON.parse(sessionStorage.getItem(receiptStorageKey) || 'null'); } catch { /* повреждённое хранилище не является подтверждением приёмки */ }
+  let receiptUncertain = false;
+  // Идентичность определяется после входа и меняется без переноса чужого pending.
+  function currentReceiptIdentity() {
+    try {
+      const p = JSON.parse(atob(store.access.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+      return p.company_id && p.sub ? `${p.company_id}:${p.sub}` : null;
+    } catch { return null; }
+  }
+  let receiptIdentity, receiptStorageKey = null, receiptEpoch = 0;
+  function syncReceiptIdentity() {
+    const identity = currentReceiptIdentity();
+    if (identity === receiptIdentity) return;
+    receiptIdentity = identity; receiptEpoch++;
+    receiptStorageKey = identity ? `inventory-receipt:${identity}` : null;
+    pendingReceipt = null; receiptKey = null; receiptBusy = false; internalReceipt = false;
+    receiptUncertain = false;
+    els.addReceiptForm.reset(); els.receiptItems.innerHTML = ''; els.addReceiptBlock.open = false;
+    receiptStatus.textContent = '';
+    if (receiptStorageKey) {
+      try { pendingReceipt = JSON.parse(sessionStorage.getItem(receiptStorageKey) || 'null'); } catch { /* Не трактуем ошибку как подтверждение. */ }
+    }
+    if (pendingReceipt) {
+      // После reload нельзя доказать, что сохранённый до POST запрос не успел COMMIT.
+      receiptUncertain = true;
+      receiptKey = pendingReceipt.request_key;
+      receiptStatus.textContent = 'Есть неподтверждённое поступление. Сначала проверьте приёмку; повторная отправка — только с прежним ключом.';
+    }
+    fenceReceipt();
+  }
+  window.addEventListener('inventory-auth-change', syncReceiptIdentity);
+  window.addEventListener('storage', (e) => { if (e.key === 'access_token' || e.key === null) syncReceiptIdentity(); });
+  function receiptContext() { syncReceiptIdentity(); return { identity: receiptIdentity, epoch: receiptEpoch, payload: pendingReceipt }; }
+  function sameReceiptContext(ctx) {
+    syncReceiptIdentity();
+    return !!ctx.identity && ctx.identity === receiptIdentity && ctx.epoch === receiptEpoch && ctx.payload === pendingReceipt;
+  }
+  async function receiptCall(method, path, body, ctx) {
+    if (!sameReceiptContext(ctx)) throw new Error('Сессия поступления изменилась');
+    const refresh = store.refresh;
+    let result = await call(method, path, body, store.access);
+    if (!sameReceiptContext(ctx)) throw new Error('Сессия поступления изменилась');
+    if (result.status === 401 && refresh) {
+      const renewed = await call('POST', '/api/auth/refresh', { refresh_token: refresh });
+      if (!sameReceiptContext(ctx) || store.refresh !== refresh) throw new Error('Сессия поступления изменилась');
+      if (renewed.ok && renewed.data?.access_token) {
+        // Нельзя повторить старый payload под новым пользователем даже после refresh.
+        const token = renewed.data.access_token;
+        let p; try { p = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))); } catch { throw new Error('Некорректная сессия'); }
+        if (`${p.company_id}:${p.sub}` !== ctx.identity) throw new Error('Сессия поступления изменилась');
+        store.access = token;
+        if (renewed.data.refresh_token) store.refresh = renewed.data.refresh_token;
+        result = await call(method, path, body, token);
+      }
+    }
+    if (!sameReceiptContext(ctx)) throw new Error('Сессия поступления изменилась');
+    return result;
+  }
   function updateReceiptMode() {
     receiptNumberInput.disabled = internalReceipt || !!pendingReceipt || receiptBusy;
     receiptNumberInput.placeholder = internalReceipt ? 'При приёмке' : 'AB-001';
@@ -7172,7 +7226,7 @@ import {
         : 'Нет накладной? Можно присвоить внутренний учётный номер — это не номер поставщика.';
   }
   function fenceReceipt() {
-    const locked = receiptBusy || !!pendingReceipt;
+    const locked = !receiptIdentity || receiptBusy || !!pendingReceipt;
     els.addReceiptForm.querySelectorAll('input, select, button').forEach((el) => { el.disabled = locked; });
     els.addReceiptToggle.disabled = locked;
     receiptRecovery.hidden = !pendingReceipt || receiptBusy;
@@ -7186,12 +7240,14 @@ import {
   manualNumber?.addEventListener('click', () => { if (!pendingReceipt && !receiptBusy) { internalReceipt = false; updateReceiptMode(); } });
   function resetReceipt() {
     pendingReceipt = null; receiptKey = null; internalReceipt = false;
+    receiptUncertain = false;
     sessionStorage.removeItem(receiptStorageKey);
     els.addReceiptForm.reset(); els.receiptItems.innerHTML = ''; els.addReceiptBlock.open = false;
     fenceReceipt();
   }
   els.addReceiptToggle?.addEventListener('click', () => {
-    if (receiptBusy || pendingReceipt) return;
+    syncReceiptIdentity();
+    if (!receiptIdentity || receiptBusy || pendingReceipt) return;
     els.addReceiptBlock.open = !els.addReceiptBlock.open;
     if (els.addProductBlock) els.addProductBlock.open = false;
     if (els.addReceiptBlock.open && !receiptKey) {
@@ -7202,12 +7258,15 @@ import {
   els.addReceiptCancel?.addEventListener('click', () => { if (!receiptBusy && !pendingReceipt) resetReceipt(); });
   els.addReceiptItem?.addEventListener('click', () => addReceiptItemRow());
 
-  async function confirmReceipt(response) {
+  async function confirmReceipt(response, ctx) {
+    const proof = await boundReceiptProof(response, ctx.payload, ctx.identity);
+    if (!sameReceiptContext(ctx)) throw new Error('Сессия поступления изменилась');
     const invoice = response?.invoice;
-    if (!invoice?.id) throw new Error('В ответе нет id поступления');
     receiptStatus.textContent = `Принято: ${receiptNumberLabel(invoice)}. Проверяем сохранение…`;
-    const readback = await apiCall('GET', `/api/inventory/receipts/${encodeURIComponent(invoice.id)}`, null);
-    if (!readback.ok || readback.data?.invoice?.id !== invoice.id || readback.data.invoice.invoice_number !== invoice.invoice_number || readback.data.invoice.invoice_number_kind !== invoice.invoice_number_kind) {
+    const journal = await receiptCall('GET', `/api/inventory/receipts/by-request/${ctx.payload.request_key}`, null, ctx);
+    if (!journal.ok || await boundReceiptProof(journal.data, ctx.payload, ctx.identity) !== proof) throw new Error('Журнал не подтверждает запрос');
+    const readback = await receiptCall('GET', `/api/inventory/receipts/${encodeURIComponent(invoice.id)}`, null, ctx);
+    if (!readback.ok || savedReceiptProof(readback.data, ctx.payload, ctx.identity) !== proof) {
       throw new Error('Не удалось подтвердить сохранение по id');
     }
     receiptStatus.textContent = `Подтверждено: ${receiptNumberLabel(readback.data.invoice)} · ${readback.data.invoice.invoice_date}`;
@@ -7215,38 +7274,46 @@ import {
     await Promise.all([loadProducts(), loadMovements(), loadReceipts()]);
   }
   async function sendReceipt() {
+    const ctx = receiptContext();
     if (receiptBusy || !pendingReceipt) return;
+    const wasUncertain = receiptUncertain;
+    // Уже начатый POST переживает logout/reload как uncertain: последующий 4xx — не доказательство отката первого.
+    receiptUncertain = true;
     receiptBusy = true; fenceReceipt();
     receiptStatus.textContent = 'Принимаем поступление… Не закрывайте форму.';
     try {
-      const result = await apiCall('POST', '/api/inventory/receipts', pendingReceipt);
+      const result = await receiptCall('POST', '/api/inventory/receipts', ctx.payload, ctx);
       if (!result.ok) {
-        if (result.status >= 400 && result.status < 500 && result.status !== 409) {
+        if (!wasUncertain && result.status >= 400 && result.status < 500 && result.status !== 409) {
           pendingReceipt = null; sessionStorage.removeItem(receiptStorageKey);
+          receiptUncertain = false;
           receiptStatus.textContent = `Не принято: ${result.data?.error || result.status}. Исправьте данные.`;
           return;
         }
         throw new Error('Ответ не подтверждён');
       }
-      await confirmReceipt(result.data);
+      await confirmReceipt(result.data, ctx);
     } catch {
+      if (!sameReceiptContext(ctx)) return;
       receiptStatus.textContent += ' Результат не подтверждён. Не создавайте новое поступление: проверьте приёмку или явно повторите тот же запрос с прежним ключом.';
-    } finally { receiptBusy = false; fenceReceipt(); }
+    } finally { if (ctx.epoch === receiptEpoch) { receiptBusy = false; fenceReceipt(); } }
   }
   document.getElementById('rCheckReceipt')?.addEventListener('click', async () => {
+    const ctx = receiptContext();
     if (!pendingReceipt || receiptBusy) return;
     receiptBusy = true; fenceReceipt();
     try {
-      const result = await apiCall('GET', `/api/inventory/receipts/by-request/${pendingReceipt.request_key}`, null);
-      if (result.ok) await confirmReceipt(result.data);
+      const result = await receiptCall('GET', `/api/inventory/receipts/by-request/${ctx.payload.request_key}`, null, ctx);
+      if (result.ok) await confirmReceipt(result.data, ctx);
       else receiptStatus.textContent = 'Приёмка пока не подтверждена. Проверка не создаёт поступление. Можно повторить тот же запрос с прежним ключом.';
-    } catch { receiptStatus.textContent = 'Проверка недоступна. Новый приём заблокирован до подтверждения.'; }
-    finally { receiptBusy = false; fenceReceipt(); }
+    } catch { if (sameReceiptContext(ctx)) receiptStatus.textContent = 'Проверка недоступна. Новый приём заблокирован до подтверждения.'; }
+    finally { if (ctx.epoch === receiptEpoch) { receiptBusy = false; fenceReceipt(); } }
   });
   document.getElementById('rRetryReceipt')?.addEventListener('click', sendReceipt);
   els.addReceiptForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    if (receiptBusy || pendingReceipt) return;
+    syncReceiptIdentity();
+    if (!receiptIdentity || receiptBusy || pendingReceipt) return;
     const fd = new FormData(els.addReceiptForm);
     const supplier_id = String(fd.get('supplier_id') || '');
     const invoice_number = receiptNumberInput.value.trim();
@@ -7256,8 +7323,11 @@ import {
       unit_cost: Number(row.querySelector('.r-cost').value) || 0,
     }));
     if (!items.length || items.some((it) => !it.product_id || !(it.qty > 0) || it.unit_cost < 0)) { toast('Проверьте позиции и количество'); return; }
+    if (!receiptPrecisionValid(items)) { receiptStatus.textContent = 'Количество: не более 3 знаков после запятой; цена: не более 2. Исправьте данные — округление не выполняется.'; return; }
     receiptKey ||= crypto.randomUUID();
     pendingReceipt = { items, request_key: receiptKey, invoice_number_kind: internalReceipt ? 'internal' : 'manual' };
+    // Дата — часть исходной редакции; retry на следующий день не меняет смысл поступления.
+    pendingReceipt.invoice_date = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Moscow' }).format(new Date());
     if (supplier_id) pendingReceipt.supplier_id = supplier_id;
     if (invoice_number && !internalReceipt) pendingReceipt.invoice_number = invoice_number;
     // Если браузер не сохраняет ключ, не отправляем POST с риском потерять защиту после reload.
@@ -7265,11 +7335,7 @@ import {
     catch { pendingReceipt = null; receiptStatus.textContent = 'Для безопасной приёмки разрешите хранилище вкладки.'; return; }
     await sendReceipt();
   });
-  if (pendingReceipt) {
-    receiptKey = pendingReceipt.request_key;
-    receiptStatus.textContent = 'Есть неподтверждённое поступление. Сначала проверьте приёмку; повторная отправка — только с прежним ключом.';
-  }
-  fenceReceipt();
+  syncReceiptIdentity();
 
   // ----- Tech cards -----
   function addTechCardItemRow(prefilled) {

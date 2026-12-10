@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import pg from 'pg';
 import { SignJWT } from 'jose';
 const url = new URL(process.env.INVENTORY_TEST_DATABASE_URL || '');
@@ -40,6 +40,18 @@ try {
  server=spawn(process.execPath,[new URL('../dist/index.js',import.meta.url).pathname],{env:{...process.env,NODE_ENV:'test',DATABASE_URL:url.href,PORT:port,JWT_SECRET:secret,CONSUME_WORKER_ENABLED:'false',LOG_LEVEL:'silent'},stdio:['ignore','ignore','pipe']});
  server.stderr.on('data',d=>process.stderr.write(d));
  for(let i=0;i<100;i++){try{if((await fetch(`http://127.0.0.1:${port}/health`)).ok)break;}catch{} await new Promise(r=>setTimeout(r,50));}
+ const precisionBefore = await counts();
+ const overprecision = [];
+ for (const item of [{product_id:product,qty:100,unit_cost:0.014},{product_id:product,qty:1.0004,unit_cost:100}]) {
+  const result = await request('POST','receipts',payload({items:[item]}));
+  overprecision.push(result.status);
+  if(result.status===400)assert.match(JSON.stringify(result.data),/не более [23] знаков/);
+ }
+ assert.deepEqual(overprecision,[400,400],'Цена >2 / количество >3 знаков не должны молча округляться в сохранённых партиях');
+ assert.deepEqual(await counts(),precisionBefore,'Обе ошибки до любых записей');
+ assert.equal((await db.query('SELECT count(*)::int n FROM inventory.receipt_requests')).rows[0].n,0);
+ assert.equal((await db.query('SELECT count(*)::int n FROM inventory.receipt_number_counters')).rows[0].n,0);
+ console.log('PASS precision exact HTTP cases 100 x 0.014 and 1.0004 x 100 rejected without writes');
  const first=await request('POST','receipts',payload());
  assert.equal(first.status,201,JSON.stringify(first));
  assert.equal(first.data.invoice.invoice_number_kind,'internal');
@@ -107,6 +119,31 @@ try {
  assert.deepEqual(across.map(r=>r.status),[201,201]);
  assert.equal(across[0].data.invoice.invoice_number,'ВН-20261211-000001');assert.equal(across[1].data.invoice.invoice_number,'ВН-20261211-000001');
  console.log('PASS slice4 tenant, RBAC production chain, validation, rollback including counter/request, dates, trace');
+ // Канонические значения сохраняются точно, сумма совпадает с decimal произведениями в PG.
+ for(const [items,total] of [
+  [[{product_id:product,qty:100,unit_cost:0.01}],1],
+  [[{product_id:product,qty:1.001,unit_cost:100}],100.1],
+  [[{product_id:product,qty:0.1,unit_cost:0.05}],0.01],
+  [[{product_id:product,qty:0.1,unit_cost:0.05},{product_id:product,qty:0.1,unit_cost:0.05}],0.01],
+ ]){
+  const body=payload({items});const result=await request('POST','receipts',body);assert.equal(result.status,201);
+  assert.equal(result.data.invoice.total_amount,total);
+  const canonical={request_key:body.request_key,invoice_number_kind:'internal',invoice_date:body.invoice_date,items};
+  assert.deepEqual(result.data.request,{key:body.request_key,fingerprint:createHash('sha256').update(JSON.stringify(canonical)).digest('hex')});
+  const saved=await request('GET','receipts/'+result.data.invoice.id);assert.equal(saved.status,200);
+  assert.deepEqual(saved.data.invoice,result.data.invoice);
+  const lots=await db.query('SELECT product_id,qty_received::float8 qty,unit_cost::float8 unit_cost FROM inventory.stock_lots WHERE source_invoice_id=$1 ORDER BY id',[result.data.invoice.id]);
+  assert.deepEqual(lots.rows.map(({product_id,qty,unit_cost})=>({product_id,qty,unit_cost})),items);
+  assert.equal((await db.query('SELECT round(sum(qty_received*unit_cost),2)::float8 amount FROM inventory.stock_lots WHERE source_invoice_id=$1',[result.data.invoice.id])).rows[0].amount,total);
+  assert.deepEqual((await request('GET','receipts/by-request/'+body.request_key)).data,result.data);
+ }
+ console.log('PASS canonical precision/decimal sums/actual persisted lots/readback/journal fingerprint');
+ const keylessBefore=await counts();
+ const legacyBody={invoice_number_kind:'manual',invoice_number:'LEGACY-KEYLESS',items:[{product_id:product,qty:1,unit_cost:1}]};
+ const keylessA=await request('POST','receipts',legacyBody),keylessB=await request('POST','receipts',legacyBody);
+ assert.deepEqual([keylessA.status,keylessB.status],[201,201]);assert.notEqual(keylessA.data.invoice.id,keylessB.data.invoice.id);
+ assert.deepEqual(await counts(),{invoices:keylessBefore.invoices+2,lots:keylessBefore.lots+2,movements:keylessBefore.movements+2});
+ console.log('PASS explicit legacy manual keyless contract: two identical POSTs remain two genuine receipts');
  if (process.env.INVENTORY_BROWSER === '1') {
   const {runReceiptBrowser}=await import('../../frontend/test/inventory-receipt.browser.mjs');
   await runReceiptBrowser({db,token:await token(),base:`http://127.0.0.1:${port}`,product});
