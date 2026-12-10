@@ -30,7 +30,7 @@ try {
     const data=u.pathname==='/api/salons/masters'?{items:[{id:'m1',display_name:'Врач',position:'Врач',is_active:true,provides_services:true}]}
      :u.pathname==='/api/salons/services'?{items:[service]}
      :u.pathname==='/api/bookings'?{items:[booking]}
-     :u.pathname==='/api/bookings/slots'?{items:[{starts_at:'2026-12-10T07:00:00Z'}],meta:{timezone:'Europe/Moscow'}}
+     :['/api/bookings/slots','/api/bookings/staff-slots'].includes(u.pathname)?{items:[{starts_at:'2026-12-10T07:00:00Z'}],meta:{timezone:'Europe/Moscow'}}
      :u.pathname==='/api/clients'?{items:clients.filter(c=>c.full_name.toLowerCase().includes((u.searchParams.get('search')||'').toLowerCase()))}
      :u.pathname.startsWith('/api/clients/client-')?{...clients.find(c=>u.pathname.endsWith(c.id)),balance:12345,bonus_balance:777}:{items:[]};
     return route.fulfill({json:data});

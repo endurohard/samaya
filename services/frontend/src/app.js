@@ -9,7 +9,7 @@ import {
 import QRCode from 'qrcode';
 import { openScenarioSettings } from './scenario-settings.js';
 import { openTemplateEditor } from './template-editor.js';
-import { bookingDuration, bookingSlotTimes, sortJournalBookings, bookingServiceRows } from './modules/booking-ui.js';
+import { bookingDuration, bookingSlotTimes, sortJournalBookings, bookingServiceRows, canBackdateBooking, bookingTimeIsPast } from './modules/booking-ui.js';
 import { toast } from './modules/toast.js';
 import { boundReceiptProof, savedReceiptProof, receiptPrecisionValid } from './modules/receipt-proof.js';
 import { trapFocus } from './modules/focus-trap.js';
@@ -4117,7 +4117,12 @@ import {
       return;
     }
     bkSlotsMessage('Считаем свободные окна…');
-    let url = `/api/bookings/slots?master_id=${encodeURIComponent(masterId)}`
+    // Это право только добавления: при переносе остаётся future-only политика.
+    const allowBackdate = !editingBookingId && canBackdateBooking(decodeJwt(store.access) || {});
+    const pastWithoutGrant = !editingBookingId && !allowBackdate && bookingTimeIsPast(date, current || '23:59');
+    const pastReason = `${current ? `${current}: ` : ''}время уже прошло. Нужно отдельное право «Добавлять записи задним числом». `;
+    const slotsPath = allowBackdate ? 'staff-slots' : 'slots';
+    let url = `/api/bookings/${slotsPath}?master_id=${encodeURIComponent(masterId)}`
       + `&date=${encodeURIComponent(date)}&service_ids=${encodeURIComponent(ids.join(','))}`;
     const companyId = (decodeJwt(store.access) || {}).company_id;
     if (companyId) url += `&company_id=${encodeURIComponent(companyId)}`;
@@ -4145,7 +4150,7 @@ import {
     const times = bookingSlotTimes(data?.items || [], data?.meta?.timezone || 'Europe/Moscow');
     const unavailable = current && !times.includes(current);
     setOptions(times, unavailable ? `${current} · недоступно` : 'Выберите время');
-    const reason = unavailable
+    const reason = pastWithoutGrant ? pastReason : unavailable
       ? `${current} недоступно на полную длительность услуг: время занято или вне выбранной смены. ` : '';
     bkSlotsMessage(reason + (times.length ? `Свободных стартов: ${times.length} · длительность ${bookingDuration(minutes)}. Выберите время в списке выше.`
       : 'Свободных окон на полную длительность услуг нет. Выберите другую дату или мастера.'));
@@ -13784,6 +13789,7 @@ function waAttachChatToClient(phoneDigits, row) {
         </select>
       </div>
       <div id="mcAccessPermGroups">${groupsHtml}</div>
+      <p class="muted">Изменения прав вступают в силу при обновлении токена доступа: сотруднику можно выйти и войти снова. Уже выданный токен не меняется мгновенно.</p>
 
       <div class="access-password">
         <label for="mcNewPassword">Новый пароль</label>

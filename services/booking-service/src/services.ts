@@ -42,7 +42,7 @@ export async function loadServiceSnapshots(
  * Бросает 403, если актор — мастер и masterId не его. Owner/admin проходят.
  */
 export async function assertMasterActor(
-  client: PoolClient,
+  client: Pick<PoolClient, 'query'>,
   companyId: string,
   role: string,
   userId: string,
@@ -116,8 +116,9 @@ export async function getCompanyTimezone(
 }
 
 /**
- * Проверяет, что интервал записи [startsAt, endsAt) лежит в будущем и попадает
- * в рабочий график мастера на этот день (не выходной, в пределах смены).
+ * По умолчанию требует будущее время и проверяет рабочую смену мастера.
+ * Только сервер private-create с проверенным backdate может передать allowPast;
+ * опция не отменяет проверку города, выходного и границ смены.
  * Бросает HttpError при нарушении. Использует ту же TZ, что и генерация слотов.
  */
 export async function assertBookingWithinSchedule(
@@ -127,11 +128,12 @@ export async function assertBookingWithinSchedule(
   startsAt: Date,
   endsAt: Date,
   city?: string | null,
+  options: { allowPast?: boolean } = {},
 ): Promise<string | null> {
   if (!Number.isFinite(startsAt.getTime()) || !Number.isFinite(endsAt.getTime()) || endsAt <= startsAt) {
     throw new HttpError(400, 'некорректная длительность записи', 'BAD_RANGE');
   }
-  if (startsAt.getTime() <= Date.now()) {
+  if (!options.allowPast && startsAt.getTime() <= Date.now()) {
     throw new HttpError(400, 'время записи в прошлом', 'PAST_TIME');
   }
   const tz = await getCompanyTimezone(client, companyId);

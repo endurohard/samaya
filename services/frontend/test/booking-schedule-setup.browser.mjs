@@ -30,13 +30,13 @@ try {
      }
     }
     if(u.pathname==='/api/salons/schedule/m1'&&scenario.readFail)return route.fulfill({status:500,json:{error:'test failure'}});
-    if(u.pathname==='/api/bookings/slots')slots.push(JSON.parse(u.searchParams.get('duration_overrides')||'{}'));
+    if(['/api/bookings/slots','/api/bookings/staff-slots'].includes(u.pathname))slots.push(JSON.parse(u.searchParams.get('duration_overrides')||'{}'));
     if(u.pathname==='/api/salons/schedule/organization-hours'&&scenario.hoursFail)return route.fulfill({status:503,json:{error:'hours unavailable'}});
     if(u.pathname==='/api/salons/schedule/organization-hours')return route.fulfill({json:{date:u.searchParams.get('date'),city:u.searchParams.get('city'),status:scenario.closed?'closed':scenario.noHours?'missing':'open',start_time:scenario.closed||scenario.noHours?null:u.searchParams.get('date')==='2027-02-05'?'11:25':'09:15',end_time:scenario.closed||scenario.noHours?null:'19:45',source:'company_profile.daily'}});
     const data=scenario.legacyEdit&&u.pathname==='/api/bookings'?{items:[legacyBooking]}:scenario.legacyEdit&&u.pathname==='/api/bookings/legacy'?legacyBooking:u.pathname==='/api/salons/schedule/m1'?{items:(saved||scenario.existing||(scenario.race&&reads>1))?[{work_date:'2027-02-04',is_day_off:false,start_time:'09:00:00',end_time:'18:00:00',city:'Каспийск'}]:dayOff?[{work_date:'2027-02-04',is_day_off:true,start_time:null,end_time:null,city:scenario.city?'Каспийск':null}]:[]}
      :u.pathname==='/api/salons/masters'?{items:masters}
      :u.pathname==='/api/salons/services'?{items:[service]}
-     :u.pathname==='/api/bookings/slots'?{items:[{starts_at:'2027-02-04T07:00:00Z'}],meta:{timezone:'Europe/Moscow',...(!saved?{schedule:'day_off_or_missing'}:{})}}:{items:[]};
+     :['/api/bookings/slots','/api/bookings/staff-slots'].includes(u.pathname)?{items:[{starts_at:'2027-02-04T07:00:00Z'}],meta:{timezone:'Europe/Moscow',...(!saved?{schedule:'day_off_or_missing'}:{})}}:{items:[]};
     return route.fulfill({json:data});
    }
    const file=u.pathname==='/'?'index.html':u.pathname.slice(1);

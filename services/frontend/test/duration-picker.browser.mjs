@@ -18,10 +18,10 @@ try {
    if(u.hostname!=='samaya.test')return route.abort();
    if(u.pathname.startsWith('/api/')) {
     if(request.method()!=='GET')writes.push({path:u.pathname,body:request.postDataJSON()});
-    if(u.pathname==='/api/bookings/slots')slots.push(JSON.parse(u.searchParams.get('duration_overrides')||'{}'));
+    if(['/api/bookings/slots','/api/bookings/staff-slots'].includes(u.pathname))slots.push(JSON.parse(u.searchParams.get('duration_overrides')||'{}'));
     const data=u.pathname==='/api/salons/masters'?{items:masters}
      :u.pathname==='/api/salons/services'?{items:[service]}
-     :u.pathname==='/api/bookings/slots'?{items:[{starts_at:'2026-12-10T07:00:00Z'}],meta:{timezone:'Europe/Moscow'}}:{items:[]};
+     :['/api/bookings/slots','/api/bookings/staff-slots'].includes(u.pathname)?{items:[{starts_at:'2026-12-10T07:00:00Z'}],meta:{timezone:'Europe/Moscow'}}:{items:[]};
     return route.fulfill({json:data});
    }
    const file=u.pathname==='/'?'index.html':u.pathname.slice(1);

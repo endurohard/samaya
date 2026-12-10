@@ -9,7 +9,7 @@ vi.mock('../audit', () => ({ logBookingChange: vi.fn(), diffFields: () => ({}) }
 vi.mock('../middleware', async (original) => ({
   ...await original<typeof import('../middleware')>(),
   authenticate: (req: any, _res: any, next: any) => {
-    req.auth = { company_id: '00000000-0000-4000-8000-000000000001', role: 'admin', sub: '00000000-0000-4000-8000-000000000004' }; next();
+    req.auth = { company_id: '00000000-0000-4000-8000-000000000001', role: 'admin', sub: '00000000-0000-4000-8000-000000000004', permissions: { 'bookings.add': true } }; next();
   },
 }));
 import bookings from '../routes/bookings';

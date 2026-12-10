@@ -17,6 +17,7 @@ export const PERMISSION_MODULES: PermModule[] = [
   { key: 'bookings', label: 'Записи', actions: [
     { key: 'view', label: 'Просмотр' },
     { key: 'add', label: 'Создание' },
+    { key: 'backdate', label: 'Добавлять записи задним числом' },
     { key: 'edit', label: 'Редактирование' },
     { key: 'cancel', label: 'Отмена' },
     { key: 'delete', label: 'Удаление' },
@@ -97,11 +98,12 @@ function fullSet(value: boolean): Permissions {
   return out;
 }
 
-// Дефолты по ролям. owner — всё; admin — всё, кроме управления доступом;
+// Дефолты по ролям. owner — всё; admin — всё, кроме управления доступом и
+// добавления задним числом (только персональное разрешение);
 // master — ограниченный набор; client — ничего (только клиентский портал).
 export function roleDefaults(role: string): Permissions {
   if (role === 'owner') return fullSet(true);
-  if (role === 'admin') return { ...fullSet(true), 'settings.access': false };
+  if (role === 'admin') return { ...fullSet(true), 'settings.access': false, 'bookings.backdate': false };
   if (role === 'master') {
     return {
       ...fullSet(false),

@@ -12,7 +12,7 @@ vi.mock('../notify', () => ({ notifyMasterNewBooking: vi.fn() }));
 vi.mock('../middleware', async (original) => ({
   ...await original<typeof import('../middleware')>(),
   authenticate: (req: any, _res: any, next: any) => {
-    req.auth = { company_id: state.company, role: state.role, sub: state.company }; next();
+    req.auth = { company_id: state.company, role: state.role, sub: state.company, permissions: { 'bookings.add': true } }; next();
   },
 }));
 import { pool } from '../db';
@@ -27,8 +27,9 @@ describe.skipIf(!process.env.BOOKING_TEST_DATABASE_URL)('PostgreSQL: запис�
   beforeAll(async () => {
     const database = new URL(process.env.BOOKING_TEST_DATABASE_URL!);
     if (!['127.0.0.1', 'localhost'].includes(database.hostname)
-      || database.port !== '55436' || database.pathname !== '/samaya_release_test') {
-      throw new Error('Проверки записи разрешены только в локальной samaya_release_test:55436');
+      || !((database.port === '55436' && database.pathname === '/samaya_release_test')
+        || (database.port === '55591' && database.pathname === '/samaya_backdate_test'))) {
+      throw new Error('Проверки записи разрешены только в локальных samaya_release_test:55436 / samaya_backdate_test:55591');
     }
     state.company = randomUUID();
     const app = express(); app.use(express.json()); app.use('/slots', slots); app.use('/public', publicRoutes); app.use('/bookings', bookings); app.use(errorHandler);

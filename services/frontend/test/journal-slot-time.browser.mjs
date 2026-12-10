@@ -21,7 +21,7 @@ try {
    if(u.hostname!=='samaya.test')return route.abort();
    if(u.pathname.startsWith('/api/')){
     if(request.method()!=='GET' && /\/api\/(bookings|salons\/schedule)/.test(u.pathname))writes.push({path:u.pathname,body:request.postDataJSON()});
-    if(u.pathname==='/api/bookings/slots'){
+    if(['/api/bookings/slots','/api/bookings/staff-slots'].includes(u.pathname)){
      slots.push(Object.fromEntries(u.searchParams));
      if(failSlots)return route.fulfill({status:503,json:{error:'fixture unavailable'}});
      if(slowNext){slowNext=false;return new Promise(resolve=>{releaseSlow=()=>route.fulfill({json:{items:[{starts_at:'2026-12-10T06:00:00Z'}],meta:{timezone:'Europe/Moscow'}}}).then(resolve);});}
@@ -33,7 +33,7 @@ try {
     const data=u.pathname==='/api/salons/masters'?{items:masters}
      :u.pathname==='/api/salons/services'?{items:[service]}
      :u.pathname==='/api/salons/schedule/m1'?{items:(context==='shift'?['Каспийск']:['Москва','Каспийск']).map(city=>({work_date:'2026-12-10',is_day_off:false,start_time:'09:00:00',end_time:'18:00:00',city}))}
-     :u.pathname==='/api/bookings/slots'?{items:(JSON.parse(u.searchParams.get('duration_overrides')||'{}').s1===120?['07:00']:context==='unavailable'?['08:00']:['07:00','08:00']).map(time=>({starts_at:`2026-12-10T${time}:00Z`})),meta:{timezone:'Europe/Moscow'}}:{items:[]};
+     :['/api/bookings/slots','/api/bookings/staff-slots'].includes(u.pathname)?{items:(JSON.parse(u.searchParams.get('duration_overrides')||'{}').s1===120?['07:00']:context==='unavailable'?['08:00']:['07:00','08:00']).map(time=>({starts_at:`2026-12-10T${time}:00Z`})),meta:{timezone:'Europe/Moscow'}}:{items:[]};
     return route.fulfill({json:data});
    }
    const file=u.pathname==='/'?'index.html':u.pathname.slice(1);

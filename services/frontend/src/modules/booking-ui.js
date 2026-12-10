@@ -26,3 +26,15 @@ export function bookingDuration(minutes) {
   const rest = total % 60;
   return [hours ? `${hours}ч` : '', rest || !hours ? `${rest}мин` : ''].filter(Boolean).join(' ');
 }
+
+export function canBackdateBooking(claims = {}) {
+  if (claims.role === 'owner') return true;
+  return ['admin', 'master'].includes(claims.role)
+    && claims.permissions?.['bookings.add'] === true
+    && claims.permissions?.['bookings.backdate'] === true;
+}
+
+export function bookingTimeIsPast(date, time, now = Date.now()) {
+  // Журнал и payload используют московское настенное время, не TZ браузера.
+  return !!date && !!time && Date.parse(`${date}T${time}:00+03:00`) <= now;
+}

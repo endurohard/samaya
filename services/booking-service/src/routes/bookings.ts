@@ -4,7 +4,8 @@ import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import { isoDate } from '../validators';
 import { pool } from '../db';
-import { authenticate, requireRole, HttpError } from '../middleware';
+import { authenticate, requireRole, requirePermission, HttpError } from '../middleware';
+import { canBackdateBooking } from '../booking-permissions';
 import { loadServiceSnapshots, assertMaster, assertMasterActor, assertNoTimeBlock, assertBookingWithinSchedule } from '../services';
 import { logBookingChange, diffFields } from '../audit';
 import { config } from '../config';
@@ -710,11 +711,19 @@ const createSchema = z.object({
   message: 'client_phone or client_id required',
 });
 
-router.post('/', requireRole(['owner', 'admin', 'master']), async (req, res, next) => {
-  const client = await pool.connect();
+router.post('/', requireRole(['owner', 'admin', 'master']), requirePermission('bookings.add'), async (req, res, next) => {
+  let client: PoolClient | undefined;
   try {
     const input = createSchema.parse(req.body);
     const companyId = req.auth!.company_id;
+    const startsAt = new Date(input.starts_at);
+    const isPast = startsAt.getTime() <= Date.now();
+    const allowPast = canBackdateBooking(req.auth);
+    // Проверяем до findOrCreateClientId: отказ не должен создавать даже клиента.
+    if (isPast && !allowPast) {
+      throw new HttpError(403, 'Для прошедшего времени нужно право «Добавлять записи задним числом»', 'BACKDATE_PERMISSION_REQUIRED');
+    }
+    client = await pool.connect();
     await client.query('BEGIN');
 
     await assertMaster(client, companyId, input.master_id);
@@ -749,10 +758,9 @@ router.post('/', requireRole(['owner', 'admin', 'master']), async (req, res, nex
     // Нормализуем телефон в записи (см. public.ts) — единый формат с карточкой.
     const normPhone = input.client_phone ? normalizePhone(input.client_phone) : null;
 
-    const startsAt = new Date(input.starts_at);
     const endsAt = new Date(startsAt.getTime() + totalDuration * 60_000);
 
-    const city = await assertBookingWithinSchedule(client, companyId, input.master_id, startsAt, endsAt, input.city);
+    const city = await assertBookingWithinSchedule(client, companyId, input.master_id, startsAt, endsAt, input.city, { allowPast });
     // Время, занятое мастером под перерыв/обучение, недоступно и админу —
     // иначе смысл блокировки теряется: её же обойдут из журнала.
     await assertNoTimeBlock(client, companyId, input.master_id, startsAt, endsAt);
@@ -812,7 +820,7 @@ router.post('/', requireRole(['owner', 'admin', 'master']), async (req, res, nex
 
     await client.query('COMMIT');
 
-    setImmediate(() => {
+    if (!isPast) setImmediate(() => {
       notifyMasterNewBooking({
         companyId,
         masterId: input.master_id,
@@ -830,13 +838,13 @@ router.post('/', requireRole(['owner', 'admin', 'master']), async (req, res, nex
       })),
     });
   } catch (e: unknown) {
-    await client.query('ROLLBACK');
+    await client?.query('ROLLBACK');
     if ((e as { code?: string }).code === '23P01') {
       return next(new HttpError(409, 'на это время у мастера уже есть запись', 'SLOT_TAKEN'));
     }
     return next(e);
   } finally {
-    client.release();
+    client?.release();
   }
 });
 

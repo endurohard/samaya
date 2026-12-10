@@ -28,7 +28,7 @@ await page.route('**/*',async route=>{
    if(u.pathname==='/api/salons/masters')data={items:[master]};
    if(u.pathname==='/api/salons/services')data={items:[svc]};
    if(u.pathname==='/api/bookings')data={items:[booking]};
-   if(u.pathname==='/api/bookings/slots')data={items:[{starts_at:`${day}T07:00:00Z`},{starts_at:`${day}T07:05:00Z`}],meta:{timezone:'Europe/Moscow',total_duration_minutes:80,step_minutes:5}};
+   if(['/api/bookings/slots','/api/bookings/staff-slots'].includes(u.pathname))data={items:[{starts_at:`${day}T07:00:00Z`},{starts_at:`${day}T07:05:00Z`}],meta:{timezone:'Europe/Moscow',total_duration_minutes:80,step_minutes:5}};
    if(u.pathname==='/api/clients')data={items:[{id:'c1',full_name:'Тест Амина',phone:'+79990000000'}]};
    return route.fulfill({json:data});
  }
@@ -90,5 +90,5 @@ assert.ok((await page.locator('#finHistoryList').innerText()).includes('Посл
 assert.ok((await page.locator('#finHistoryList').innerText()).includes('500'));
 
 assert.deepEqual(errors,[]);
-console.log(JSON.stringify({passed:['11 дат','мобильные режимы','нижняя навигация','единая карточка','select слотов','поиск с одной буквы','inline пополнение без потери карточки','календарь месяца','фильтр города','редактирование расхода','история расходов','нет JS ошибок'],slotsRequest:requests.find(u=>u.startsWith('/api/bookings/slots?'))}));
+console.log(JSON.stringify({passed:['11 дат','мобильные режимы','нижняя навигация','единая карточка','select слотов','поиск с одной буквы','inline пополнение без потери карточки','календарь месяца','фильтр города','редактирование расхода','история расходов','нет JS ошибок'],slotsRequest:requests.find(u=>/^\/api\/bookings\/(?:staff-)?slots\?/.test(u))}));
 await browser.close();
