@@ -6939,7 +6939,7 @@ import {
   // ===== Inventory =====
   async function loadInventoryAll() {
     if (!store.access) return;
-    await Promise.all([loadProducts(), loadSuppliers(), loadTechCards(), loadMovements()]);
+    await Promise.all([loadProducts(), loadSuppliers(), loadTechCards(), loadMovements(), loadReceipts()]);
   }
 
   async function loadProducts() {
@@ -6961,6 +6961,17 @@ import {
     if (!ok) return;
     cachedTechCards = data?.items || [];
     renderTechCards();
+  }
+
+  function receiptNumberLabel(invoice) {
+    return `${invoice.invoice_number_kind === 'internal' ? 'Внутренний учётный №' : 'Накладная №'} ${invoice.invoice_number || 'не указан'}`;
+  }
+  async function loadReceipts() {
+    const { ok, data } = await apiCall('GET', '/api/inventory/receipts', null);
+    if (!ok) return;
+    document.getElementById('receiptsList').innerHTML = (data?.items || []).map((invoice) =>
+      `<div class="row-item"><div class="row-main"><div class="row-name">${escapeHtml(receiptNumberLabel(invoice))}</div><div class="row-meta">${escapeHtml(invoice.invoice_date)} · ${escapeHtml(invoice.supplier_name || 'без поставщика')}</div></div></div>`,
+    ).join('') || '<div class="empty">Поступлений пока нет.</div>';
   }
 
   async function loadMovements() {
@@ -7040,7 +7051,7 @@ import {
     els.movementsList.innerHTML = items.slice(0, 50).map((m) => {
       const isOut = Number(m.qty) < 0;
       const sourceLabel = m.source_type === 'booking' ? 'запись' :
-                          m.source_type === 'supplier_invoice' ? 'накладная' :
+                          m.source_type === 'supplier_invoice' ? receiptNumberLabel(m) :
                           m.source_type || 'ручная';
       return `
         <div class="row-item movement-row">
@@ -7137,43 +7148,128 @@ import {
     row.querySelector('.r-del').addEventListener('click', () => row.remove());
   }
 
+  const receiptNumberInput = document.getElementById('rInvoice');
+  const generateInternal = document.getElementById('rGenerateInternal');
+  const manualNumber = document.getElementById('rManualNumber');
+  const numberHint = document.getElementById('rNumberHint');
+  const receiptStatus = document.getElementById('receiptStatus');
+  const receiptRecovery = document.getElementById('receiptRecovery');
+  let internalReceipt = false, receiptBusy = false, receiptKey = null, pendingReceipt = null;
+  // Не теряем ключ неопределённого POST при перезагрузке; область — пользователь и компания.
+  const receiptIdentity = (() => { try { const p = JSON.parse(atob(store.access.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))); return `${p.company_id}:${p.sub}`; } catch { return 'anonymous'; } })();
+  const receiptStorageKey = `inventory-receipt:${receiptIdentity}`;
+  try { pendingReceipt = JSON.parse(sessionStorage.getItem(receiptStorageKey) || 'null'); } catch { /* повреждённое хранилище не является подтверждением приёмки */ }
+  function updateReceiptMode() {
+    receiptNumberInput.disabled = internalReceipt || !!pendingReceipt || receiptBusy;
+    receiptNumberInput.placeholder = internalReceipt ? 'При приёмке' : 'AB-001';
+    generateInternal.hidden = internalReceipt;
+    manualNumber.hidden = !internalReceipt;
+    generateInternal.disabled = !!receiptNumberInput.value.trim() || !!pendingReceipt || receiptBusy;
+    numberHint.textContent = internalReceipt
+      ? 'Внутренний номер будет присвоен при приёмке. Это внутренний учётный номер, не номер поставщика. Дата — по Москве.'
+      : receiptNumberInput.value.trim()
+        ? 'Сохранится номер поставщика. Для внутреннего номера сначала очистите это поле.'
+        : 'Нет накладной? Можно присвоить внутренний учётный номер — это не номер поставщика.';
+  }
+  function fenceReceipt() {
+    const locked = receiptBusy || !!pendingReceipt;
+    els.addReceiptForm.querySelectorAll('input, select, button').forEach((el) => { el.disabled = locked; });
+    els.addReceiptToggle.disabled = locked;
+    receiptRecovery.hidden = !pendingReceipt || receiptBusy;
+    updateReceiptMode();
+  }
+  receiptNumberInput?.addEventListener('input', updateReceiptMode);
+  generateInternal?.addEventListener('click', () => {
+    if (receiptNumberInput.value.trim() || pendingReceipt || receiptBusy) return;
+    internalReceipt = true; updateReceiptMode();
+  });
+  manualNumber?.addEventListener('click', () => { if (!pendingReceipt && !receiptBusy) { internalReceipt = false; updateReceiptMode(); } });
+  function resetReceipt() {
+    pendingReceipt = null; receiptKey = null; internalReceipt = false;
+    sessionStorage.removeItem(receiptStorageKey);
+    els.addReceiptForm.reset(); els.receiptItems.innerHTML = ''; els.addReceiptBlock.open = false;
+    fenceReceipt();
+  }
   els.addReceiptToggle?.addEventListener('click', () => {
+    if (receiptBusy || pendingReceipt) return;
     els.addReceiptBlock.open = !els.addReceiptBlock.open;
     if (els.addProductBlock) els.addProductBlock.open = false;
-    if (els.addReceiptBlock.open) {
-      els.receiptItems.innerHTML = '';
-      addReceiptItemRow();
+    if (els.addReceiptBlock.open && !receiptKey) {
+      receiptKey = crypto.randomUUID();
+      addReceiptItemRow(); updateReceiptMode();
     }
   });
-  els.addReceiptCancel?.addEventListener('click', () => {
-    els.addReceiptBlock.open = false;
-    els.addReceiptForm.reset();
-    els.receiptItems.innerHTML = '';
-  });
+  els.addReceiptCancel?.addEventListener('click', () => { if (!receiptBusy && !pendingReceipt) resetReceipt(); });
   els.addReceiptItem?.addEventListener('click', () => addReceiptItemRow());
 
+  async function confirmReceipt(response) {
+    const invoice = response?.invoice;
+    if (!invoice?.id) throw new Error('В ответе нет id поступления');
+    receiptStatus.textContent = `Принято: ${receiptNumberLabel(invoice)}. Проверяем сохранение…`;
+    const readback = await apiCall('GET', `/api/inventory/receipts/${encodeURIComponent(invoice.id)}`, null);
+    if (!readback.ok || readback.data?.invoice?.id !== invoice.id || readback.data.invoice.invoice_number !== invoice.invoice_number || readback.data.invoice.invoice_number_kind !== invoice.invoice_number_kind) {
+      throw new Error('Не удалось подтвердить сохранение по id');
+    }
+    receiptStatus.textContent = `Подтверждено: ${receiptNumberLabel(readback.data.invoice)} · ${readback.data.invoice.invoice_date}`;
+    resetReceipt();
+    await Promise.all([loadProducts(), loadMovements(), loadReceipts()]);
+  }
+  async function sendReceipt() {
+    if (receiptBusy || !pendingReceipt) return;
+    receiptBusy = true; fenceReceipt();
+    receiptStatus.textContent = 'Принимаем поступление… Не закрывайте форму.';
+    try {
+      const result = await apiCall('POST', '/api/inventory/receipts', pendingReceipt);
+      if (!result.ok) {
+        if (result.status >= 400 && result.status < 500 && result.status !== 409) {
+          pendingReceipt = null; sessionStorage.removeItem(receiptStorageKey);
+          receiptStatus.textContent = `Не принято: ${result.data?.error || result.status}. Исправьте данные.`;
+          return;
+        }
+        throw new Error('Ответ не подтверждён');
+      }
+      await confirmReceipt(result.data);
+    } catch {
+      receiptStatus.textContent += ' Результат не подтверждён. Не создавайте новое поступление: проверьте приёмку или явно повторите тот же запрос с прежним ключом.';
+    } finally { receiptBusy = false; fenceReceipt(); }
+  }
+  document.getElementById('rCheckReceipt')?.addEventListener('click', async () => {
+    if (!pendingReceipt || receiptBusy) return;
+    receiptBusy = true; fenceReceipt();
+    try {
+      const result = await apiCall('GET', `/api/inventory/receipts/by-request/${pendingReceipt.request_key}`, null);
+      if (result.ok) await confirmReceipt(result.data);
+      else receiptStatus.textContent = 'Приёмка пока не подтверждена. Проверка не создаёт поступление. Можно повторить тот же запрос с прежним ключом.';
+    } catch { receiptStatus.textContent = 'Проверка недоступна. Новый приём заблокирован до подтверждения.'; }
+    finally { receiptBusy = false; fenceReceipt(); }
+  });
+  document.getElementById('rRetryReceipt')?.addEventListener('click', sendReceipt);
   els.addReceiptForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (receiptBusy || pendingReceipt) return;
     const fd = new FormData(els.addReceiptForm);
     const supplier_id = String(fd.get('supplier_id') || '');
-    const invoice_number = String(fd.get('invoice_number') || '').trim();
-    const items = Array.from(els.receiptItems.querySelectorAll('.recipe-row')).map((row) => {
-      const product_id = row.querySelector('.r-product').value;
-      const qty = Number(row.querySelector('.r-qty').value);
-      const unit_cost = Number(row.querySelector('.r-cost').value) || 0;
-      return { product_id, qty, unit_cost };
-    }).filter((it) => it.product_id && it.qty > 0);
-    if (items.length === 0) { toast('Добавь хотя бы одну позицию'); return; }
-    const body = { items };
-    if (supplier_id) body.supplier_id = supplier_id;
-    if (invoice_number) body.invoice_number = invoice_number;
-    const { ok, data, status } = await apiCall('POST', '/api/inventory/receipts', body);
-    if (!ok) { toast(`Ошибка: ${data?.error || status}`); return; }
-    els.addReceiptForm.reset();
-    els.addReceiptBlock.open = false;
-    els.receiptItems.innerHTML = '';
-    await Promise.all([loadProducts(), loadMovements()]);
+    const invoice_number = receiptNumberInput.value.trim();
+    const items = Array.from(els.receiptItems.querySelectorAll('.recipe-row')).map((row) => ({
+      product_id: row.querySelector('.r-product').value,
+      qty: Number(row.querySelector('.r-qty').value),
+      unit_cost: Number(row.querySelector('.r-cost').value) || 0,
+    }));
+    if (!items.length || items.some((it) => !it.product_id || !(it.qty > 0) || it.unit_cost < 0)) { toast('Проверьте позиции и количество'); return; }
+    receiptKey ||= crypto.randomUUID();
+    pendingReceipt = { items, request_key: receiptKey, invoice_number_kind: internalReceipt ? 'internal' : 'manual' };
+    if (supplier_id) pendingReceipt.supplier_id = supplier_id;
+    if (invoice_number && !internalReceipt) pendingReceipt.invoice_number = invoice_number;
+    // Если браузер не сохраняет ключ, не отправляем POST с риском потерять защиту после reload.
+    try { sessionStorage.setItem(receiptStorageKey, JSON.stringify(pendingReceipt)); }
+    catch { pendingReceipt = null; receiptStatus.textContent = 'Для безопасной приёмки разрешите хранилище вкладки.'; return; }
+    await sendReceipt();
   });
+  if (pendingReceipt) {
+    receiptKey = pendingReceipt.request_key;
+    receiptStatus.textContent = 'Есть неподтверждённое поступление. Сначала проверьте приёмку; повторная отправка — только с прежним ключом.';
+  }
+  fenceReceipt();
 
   // ----- Tech cards -----
   function addTechCardItemRow(prefilled) {

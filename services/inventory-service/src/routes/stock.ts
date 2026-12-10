@@ -68,9 +68,10 @@ router.get('/lots', async (req, res, next) => {
          l.qty_remaining::float8 AS qty_remaining,
          l.unit_cost::float8 AS unit_cost,
          l.received_at, l.expires_at,
-         s.name AS supplier_name
+         s.name AS supplier_name, si.invoice_number, si.invoice_number_kind
        FROM inventory.stock_lots l
        LEFT JOIN inventory.suppliers s ON s.id = l.supplier_id
+       LEFT JOIN inventory.supplier_invoices si ON si.id = l.source_invoice_id AND si.company_id = l.company_id
        WHERE l.company_id = $1 AND l.product_id = $2
        ORDER BY l.received_at DESC
        LIMIT 200`,
@@ -96,9 +97,10 @@ router.get('/movements', async (req, res, next) => {
          m.lot_id, m.warehouse_id, m.movement_type,
          m.qty::float8 AS qty,
          m.unit_cost::float8 AS unit_cost,
-         m.source_type, m.source_id, m.notes, m.created_at
+         m.source_type, m.source_id, m.notes, m.created_at, si.invoice_number, si.invoice_number_kind
        FROM inventory.stock_movements m
        LEFT JOIN inventory.products p ON p.id = m.product_id
+       LEFT JOIN inventory.supplier_invoices si ON si.id = m.source_id AND si.company_id = m.company_id AND m.source_type = 'supplier_invoice'
        WHERE ${where}
        ORDER BY m.created_at DESC
        LIMIT 200`,

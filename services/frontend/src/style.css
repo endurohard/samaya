@@ -1644,6 +1644,20 @@ body.guest .auth-card { margin: 32px auto 0; }
   background: var(--bg-soft);
 }
 
+/* Длинный внутренний номер и действия приёмки не раздвигают мобильную форму. */
+.receipt-number-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.receipt-number-actions[hidden] { display: none; }
+#addReceiptForm .form-grid > div, #addReceiptForm .recipe-row > *, #receiptsList .row-main { min-width: 0; }
+#receiptStatus, #receiptsList .row-name, #rNumberHint { overflow-wrap: anywhere; }
+#addReceiptForm button, #receiptRecovery button { min-height: 44px; white-space: normal; }
+@media (max-width: 600px) {
+  #addReceiptForm .recipe-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 44px; }
+  #addReceiptForm .r-product { grid-column: 1 / -1; }
+  #addReceiptForm .r-del { width: 44px; height: 44px; }
+  #addReceiptForm .form-actions { flex-wrap: wrap; }
+  #addReceiptForm .form-actions button { max-width: 100%; }
+}
+
 /* ===== Inventory ===== */
 .row-stat.stock-ok { color: var(--success); }
 .row-stat.stock-low { color: var(--warn); }

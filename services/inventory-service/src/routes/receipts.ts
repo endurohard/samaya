@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { isoDate } from '../validators';
 import { pool } from '../db';
@@ -15,12 +16,16 @@ const itemSchema = z.object({
 });
 
 const createSchema = z.object({
+  request_key: z.string().uuid().optional(),
   supplier_id: z.string().uuid().nullable().optional(),
   warehouse_id: z.string().uuid().optional(),
   invoice_number: z.string().max(100).nullable().optional(),
+  invoice_number_kind: z.enum(['manual', 'internal']).optional().default('manual'),
   invoice_date: isoDate().optional(),
   notes: z.string().max(2000).nullable().optional(),
   items: z.array(itemSchema).min(1).max(500),
+}).refine((value) => value.invoice_number_kind !== 'internal' || !value.invoice_number?.trim(), {
+  message: 'Очистите номер поставщика перед выбором внутреннего номера', path: ['invoice_number'],
 });
 
 /**
@@ -34,7 +39,28 @@ router.post('/', requireRole(['owner', 'admin']), async (req, res, next) => {
     const input = createSchema.parse(req.body);
     const companyId = req.auth!.company_id;
 
+    if (input.invoice_number_kind === 'internal' && !input.request_key) {
+      throw new HttpError(400, 'request_key required for internal receipt');
+    }
     await client.query('BEGIN');
+    if (input.request_key) {
+      // ON CONFLICT ждёт незавершённый запрос с тем же ключом. Ответ виден только после COMMIT.
+      const fingerprint = createHash('sha256').update(JSON.stringify(input)).digest('hex');
+      const reserved = await client.query(
+        `INSERT INTO inventory.receipt_requests(company_id, request_key, fingerprint)
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING request_key`,
+        [companyId, input.request_key, fingerprint],
+      );
+      if (!reserved.rowCount) {
+        const previous = await client.query(
+          `SELECT fingerprint, response FROM inventory.receipt_requests WHERE company_id = $1 AND request_key = $2`,
+          [companyId, input.request_key],
+        );
+        if (previous.rows[0].fingerprint !== fingerprint) throw new HttpError(409, 'request key payload mismatch', 'IDEMPOTENCY_CONFLICT');
+        await client.query('COMMIT');
+        return res.status(201).json(previous.rows[0].response);
+      }
+    }
 
     // Определяем склад
     let warehouseId = input.warehouse_id;
@@ -53,6 +79,14 @@ router.post('/', requireRole(['owner', 'admin']), async (req, res, next) => {
       if (!wh.rows[0]) throw new HttpError(400, 'warehouse not found', 'INVALID_WAREHOUSE');
     }
 
+    if (input.supplier_id) {
+      const supplier = await client.query(
+        `SELECT id FROM inventory.suppliers WHERE company_id = $1 AND id = $2`,
+        [companyId, input.supplier_id],
+      );
+      if (!supplier.rows[0]) throw new HttpError(400, 'supplier not found', 'INVALID_SUPPLIER');
+    }
+
     // Проверка product_ids принадлежат компании
     const productIds = input.items.map((i) => i.product_id);
     const productsRes = await client.query(
@@ -65,21 +99,41 @@ router.post('/', requireRole(['owner', 'admin']), async (req, res, next) => {
 
     const totalAmount = input.items.reduce((acc, it) => acc + it.qty * (it.unit_cost ?? 0), 0);
 
+    // День по Москве совпадает с invoice_date; счётчик откатывается вместе с приёмкой.
+    const dateRes = await client.query(
+      `SELECT COALESCE($1::date, (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/Moscow')::date)::text AS day`,
+      [input.invoice_date ?? null],
+    );
+    const invoiceDate = dateRes.rows[0].day;
+    let invoiceNumber = input.invoice_number ?? null;
+    if (input.invoice_number_kind === 'internal') {
+      const counter = await client.query(
+        `INSERT INTO inventory.receipt_number_counters(company_id, invoice_date, last_number)
+         VALUES ($1, $2::date, 1)
+         ON CONFLICT (company_id, invoice_date) DO UPDATE
+           SET last_number = inventory.receipt_number_counters.last_number + 1
+         RETURNING last_number::text AS number`,
+        [companyId, invoiceDate],
+      );
+      invoiceNumber = `ВН-${invoiceDate.replace(/-/g, '')}-${counter.rows[0].number.padStart(6, '0')}`;
+    }
+
     // Накладная
     const invRes = await client.query(
       `INSERT INTO inventory.supplier_invoices
-         (company_id, supplier_id, warehouse_id, invoice_number, invoice_date, total_amount, notes, created_by)
-       VALUES ($1, $2, $3, $4, COALESCE($5::date, CURRENT_DATE), $6, $7, $8)
-       RETURNING id, invoice_date, total_amount::float8 AS total_amount`,
+         (company_id, supplier_id, warehouse_id, invoice_number, invoice_date, total_amount, notes, created_by, invoice_number_kind)
+       VALUES ($1, $2, $3, $4, $5::date, $6, $7, $8, $9)
+       RETURNING id, invoice_number, invoice_number_kind, invoice_date::text, total_amount::float8 AS total_amount`,
       [
         companyId,
         input.supplier_id ?? null,
         warehouseId,
-        input.invoice_number ?? null,
-        input.invoice_date ?? null,
+        invoiceNumber,
+        invoiceDate,
         totalAmount,
         input.notes ?? null,
         req.auth!.sub,
+        input.invoice_number_kind,
       ],
     );
     const invoice = invRes.rows[0];
@@ -114,11 +168,15 @@ router.post('/', requireRole(['owner', 'admin']), async (req, res, next) => {
       );
     }
 
+    const response = { invoice, lots: lotResults };
+    if (input.request_key) {
+      await client.query(
+        `UPDATE inventory.receipt_requests SET response = $3::jsonb WHERE company_id = $1 AND request_key = $2`,
+        [companyId, input.request_key, JSON.stringify(response)],
+      );
+    }
     await client.query('COMMIT');
-    res.status(201).json({
-      invoice,
-      lots: lotResults,
-    });
+    res.status(201).json(response);
   } catch (e) {
     await client.query('ROLLBACK');
     next(e);
@@ -131,7 +189,7 @@ router.get('/', async (req, res, next) => {
   try {
     const { rows } = await pool.query(
       `SELECT
-         si.id, si.invoice_number, si.invoice_date, si.total_amount::float8 AS total_amount,
+         si.id, si.invoice_number, si.invoice_number_kind, si.invoice_date::text, si.total_amount::float8 AS total_amount,
          si.notes, si.created_at,
          s.name AS supplier_name,
          w.name AS warehouse_name,
@@ -145,6 +203,37 @@ router.get('/', async (req, res, next) => {
       [req.auth!.company_id],
     );
     res.json({ items: rows });
+  } catch (e) { next(e); }
+});
+
+router.get('/by-request/:key', async (req, res, next) => {
+  try {
+    const key = z.string().uuid().parse(req.params.key);
+    const result = await pool.query(
+      `SELECT response FROM inventory.receipt_requests WHERE company_id = $1 AND request_key = $2`,
+      [req.auth!.company_id, key],
+    );
+    if (!result.rows[0]?.response) throw new HttpError(404, 'receipt request not found');
+    res.json(result.rows[0].response);
+  } catch (e) { next(e); }
+});
+
+router.get('/:id', async (req, res, next) => {
+  try {
+    const id = z.string().uuid().parse(req.params.id);
+    const invoice = await pool.query(
+      `SELECT id, invoice_number, invoice_number_kind, invoice_date::text,
+              total_amount::float8 AS total_amount
+       FROM inventory.supplier_invoices WHERE company_id = $1 AND id = $2`,
+      [req.auth!.company_id, id],
+    );
+    if (!invoice.rows[0]) throw new HttpError(404, 'receipt not found');
+    const lots = await pool.query(
+      `SELECT id, product_id, qty_received::float8 AS qty_received, unit_cost::float8 AS unit_cost
+       FROM inventory.stock_lots WHERE company_id = $1 AND source_invoice_id = $2 ORDER BY id`,
+      [req.auth!.company_id, id],
+    );
+    res.json({ invoice: invoice.rows[0], lots: lots.rows });
   } catch (e) { next(e); }
 });
 

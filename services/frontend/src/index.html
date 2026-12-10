@@ -1191,7 +1191,12 @@
                   </div>
                   <div>
                     <label for="rInvoice">Номер накладной</label>
-                    <input id="rInvoice" name="invoice_number" type="text" placeholder="AB-001" />
+                    <input id="rInvoice" name="invoice_number" type="text" maxlength="100" placeholder="AB-001" aria-describedby="rNumberHint" />
+                    <div class="receipt-number-actions">
+                      <button id="rGenerateInternal" type="button" class="btn-ghost">Сгенерировать внутренний</button>
+                      <button id="rManualNumber" type="button" class="btn-ghost" hidden>Ввести номер поставщика</button>
+                    </div>
+                    <p id="rNumberHint" class="hint" aria-live="polite">Нет накладной? Можно присвоить внутренний учётный номер — это не номер поставщика.</p>
                   </div>
                 </div>
                 <label>Позиции</label>
@@ -1203,7 +1208,14 @@
                 </div>
               </form>
             </details>
+            <div id="receiptStatus" role="status" class="hint"></div>
+            <div id="receiptRecovery" class="receipt-number-actions" hidden>
+              <button id="rCheckReceipt" type="button" class="btn-ghost">Проверить приёмку</button>
+              <button id="rRetryReceipt" type="button" class="btn-ghost">Повторить тот же запрос</button>
+            </div>
             <div id="productsList" class="data-list"></div>
+            <h3>История поступлений</h3>
+            <div id="receiptsList" class="data-list"></div>
           </div>
 
           <!-- Tech cards -->
