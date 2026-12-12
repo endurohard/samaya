@@ -3541,7 +3541,11 @@ import {
 
   document.getElementById('bFootTopup')?.addEventListener('click', async () => {
     const id = editingBookingId;
-    if (id && (!await autoSaveBookingMoney() || editingBookingId !== id)) return;
+    const saved = cachedBookings.find((item) => item.id === id);
+    // Закрытая запись заблокирована целиком: FormData пуста, а PATCH запрещён.
+    // Пополняем счёт клиента, не пытаясь сохранить отменённый визит.
+    const readOnly = saved?.status === 'canceled' || saved?.status === 'no_show';
+    if (id && !readOnly && (!await autoSaveBookingMoney() || editingBookingId !== id)) return;
     const b = _bookingSelectedClient;
     if (!b) return;
     void openTopupFor({ ...b, total_price: bookingSubtotal(), discount_amount: 0 });
