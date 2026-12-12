@@ -2913,6 +2913,7 @@ import {
   let _bkModalCurrent = null;
 
   function openBookingModal(b) {
+    closeBkTopup();
     _bkModalCurrent = b;
     const masterName = (new Map(cachedMasters.map((m) => [m.id, m.display_name]))).get(b.master_id) || '—';
     const status = STATUS_LABEL[b.status] || { ru: b.status, cls: 'pill-mute' };
@@ -3024,6 +3025,7 @@ import {
 
   let _bkModalRelease = null;
   function closeBookingModal() {
+    closeBkTopup();
     _bkModalCurrent = null;
     if (els.bkModalBackdrop) els.bkModalBackdrop.hidden = true;
     if (els.bkModal) els.bkModal.hidden = true;
@@ -3112,6 +3114,7 @@ import {
   }
 
   function openAddBookingModal() {
+    closeBkTopup();
     populateBookingForm();
     // Палитра рисуется здесь, а не только в resetBookingForm: открытие через
     // клик по слоту сброс формы не делает, и палитра оставалась пустой.
@@ -3401,6 +3404,7 @@ import {
   let _bookingSelectedClient = null;
   let _bookingClientRenderRequest = 0;
   function clearBookingClientSelection(preserveInput = null) {
+    closeBkTopup();
     ++_bookingClientRenderRequest;
     const host = document.getElementById('bClientSelected');
     const hadSelection = !!(_bookingSelectedClient || _clientSelectedLabel || (host && !host.hidden));
@@ -3420,6 +3424,7 @@ import {
     }
   }
   async function renderSelectedClient(b) {
+    closeBkTopup();
     const request = ++_bookingClientRenderRequest;
     _bookingSelectedClient = b.client_id ? { ...b } : null;
     const role = (decodeJwt(store.access) || {}).role;
@@ -3541,11 +3546,16 @@ import {
 
   document.getElementById('bFootTopup')?.addEventListener('click', async () => {
     const id = editingBookingId;
+    const request = ++_bkTopupRequest;
+    const clientRequest = _bookingClientRenderRequest;
+    const clientId = _bookingSelectedClient?.client_id;
     const saved = cachedBookings.find((item) => item.id === id);
     // Закрытая запись заблокирована целиком: FormData пуста, а PATCH запрещён.
     // Пополняем счёт клиента, не пытаясь сохранить отменённый визит.
     const readOnly = saved?.status === 'canceled' || saved?.status === 'no_show';
     if (id && !readOnly && (!await autoSaveBookingMoney() || editingBookingId !== id)) return;
+    if (request !== _bkTopupRequest || clientRequest !== _bookingClientRenderRequest
+      || !isAddBookingOpen() || _bookingSelectedClient?.client_id !== clientId) return;
     const b = _bookingSelectedClient;
     if (!b) return;
     void openTopupFor({ ...b, total_price: bookingSubtotal(), discount_amount: 0 });
@@ -4721,7 +4731,9 @@ import {
 
   // ===== Пополнение лицевого счёта клиента прямо из записи =====
   let _bkTopupClientId = null;
+  let _bkTopupRequest = 0;
   function closeBkTopup() {
+    ++_bkTopupRequest;
     const bd = document.getElementById('bkTopupBackdrop');
     const md = document.getElementById('bkTopupModal');
     if (bd) bd.hidden = true;
@@ -4740,6 +4752,17 @@ import {
   // «старое окно» вместо ожидаемой формы пополнения.
   async function openTopupFor(b) {
     if (!b || !b.client_id) { toast('Запись не привязана к клиенту'); return; }
+    const request = ++_bkTopupRequest;
+    const inline = isAddBookingOpen();
+    const bookingId = editingBookingId;
+    const clientRequest = _bookingClientRenderRequest;
+    const modalBooking = _bkModalCurrent;
+    // Никаких изменений общей формы до ответа: поздний A не трогает новый B.
+    const ra = await apiCall('GET', '/api/finance/accounts');
+    if (request !== _bkTopupRequest) return;
+    if (inline ? (!isAddBookingOpen() || editingBookingId !== bookingId
+      || clientRequest !== _bookingClientRenderRequest || _bookingSelectedClient?.client_id !== b.client_id)
+      : (_bkModalCurrent !== modalBooking || modalBooking?.client_id !== b.client_id)) return;
     _bkTopupClientId = b.client_id;
     // Счёт пополняют, чтобы оплатить эту запись, поэтому подставляем её сумму
     // за вычетом скидки: набирать её руками после правки цены — лишний шаг и
@@ -4759,7 +4782,6 @@ import {
     // Список счетов (нал/безнал) из финансов
     const sel = document.getElementById('bkTopupAccount');
     if (sel) {
-      const ra = await apiCall('GET', '/api/finance/accounts');
       const accs = ra.ok ? (ra.data?.items || []) : [];
       sel.innerHTML = '<option value="">— счёт (нал/безнал) —</option>'
         + accs.filter((a) => a.is_active !== false)
