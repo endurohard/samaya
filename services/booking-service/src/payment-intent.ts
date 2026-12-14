@@ -24,8 +24,12 @@ export async function collectBookingPayment(client: PoolClient, companyId: strin
   const cash = ['cash','card','online'].map(method=>({method,
     amount:parts.filter(p=>p.method===method).reduce((s,p)=>s+cents(p.amount),0)/100})).filter(p=>p.amount>0);
   if (!cash.length) return;
-  const accounts=(await client.query(`SELECT id,type FROM finance.accounts
-    WHERE company_id=$1 AND is_active=TRUE ORDER BY id FOR UPDATE`,[companyId])).rows;
+  // UUID задаёт только стабильный порядок блокировок. Выбор счёта остаётся
+  // прежним: первый активный по имени, как в GET finance/accounts.
+  const accounts=(await client.query(`WITH locked AS MATERIALIZED (
+    SELECT id,type,name FROM finance.accounts
+    WHERE company_id=$1 AND is_active=TRUE ORDER BY id FOR UPDATE
+  ) SELECT id,type FROM locked ORDER BY name`,[companyId])).rows;
   for(const p of cash){
     const account=accounts.find(a=>a.type===(p.method==='cash'?'cash':'bank'));
     if(!account)throw new HttpError(409,'нет активного счёта для метода оплаты','NO_ACCOUNT');

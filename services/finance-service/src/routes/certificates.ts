@@ -123,6 +123,26 @@ router.post('/:id/redeem', authenticate, requireRole(['owner', 'admin', 'master'
     const input = redeemSchema.parse(req.body);
     await client.query('BEGIN');
 
+    if (input.booking_id) {
+      // Как complete: сначала блокировка записи, затем сертификата. Старые
+      // клиенты не могут повторить гашение после нового атомарного complete.
+      const booking = (await client.query(
+        `SELECT id,status,paid_at FROM bookings.bookings
+         WHERE company_id=$1 AND id=$2 FOR UPDATE`,
+        [req.auth!.company_id, input.booking_id],
+      )).rows[0];
+      if (!booking) throw new HttpError(404, 'booking not found');
+      const usages = await client.query(
+        `SELECT u.id FROM finance.cert_usages u
+         JOIN finance.gift_certificates c ON c.id=u.certificate_id
+         WHERE c.company_id=$1 AND u.booking_id=$2`,
+        [req.auth!.company_id, input.booking_id],
+      );
+      if (booking.status === 'completed' || booking.paid_at || usages.rows.length) {
+        throw new HttpError(409, 'по записи уже есть оплата или погашение; требуется сверка', 'PAYMENT_RECEIPT_CONFLICT');
+      }
+    }
+
     const cert = await client.query(
       `SELECT id, balance::float8, status, expires_at
        FROM finance.gift_certificates
