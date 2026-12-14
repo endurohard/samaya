@@ -7,7 +7,7 @@
     "build": "node build.mjs",
     "test": "node --test test/*.test.mjs",
     "test:booking-money": "npm run build && node test/booking-money-validation.browser.mjs && node test/client-selection-clear.browser.mjs",
-    "test:booking-payment": "npm run build && node test/booking-accept-payment.browser.mjs && node test/booking-payment-permissions.browser.mjs && npm run test:payment-pending",
+    "test:booking-payment": "npm run build && node test/booking-accept-payment.browser.mjs && node test/atomic-payment-wire.browser.mjs && SAMAYA_PAYMENT_WIDTH=393 node test/atomic-payment-wire.browser.mjs && node test/booking-payment-permissions.browser.mjs && npm run test:payment-pending",
     "test:payment-pending": "SAMAYA_PAYMENT_CASES=complete-close-reopen,pending-ab,pending-identity-user,pending-identity-company,pending-unknown node test/payment-pending-negative.browser.mjs",
     "test:inventory-receipt": "npm run build && node test/inventory-recovery.browser.mjs && npm --prefix ../inventory-service run build && INVENTORY_BROWSER=1 node ../inventory-service/test/receipts.integration.mjs",
     "test:inventory-recovery": "npm run build && node test/inventory-recovery.browser.mjs",

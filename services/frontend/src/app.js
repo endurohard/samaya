@@ -15570,7 +15570,8 @@ function waAttachChatToClient(phoneDigits, row) {
   if (els.salePromoApply) {
     els.salePromoApply.addEventListener('click', async () => {
       const code = els.salePromoCode.value.trim().toUpperCase();
-      if (!code) return;
+      const discountInput = document.getElementById('saleDiscount');
+      if (!code || !discountInput) return;
       // Код с суффиксом (KOD-XXXX) — одноразовый индивидуальный купон
       if (/-[A-Z0-9_-]{4}$/i.test(code)) {
         const rc = await apiCall('GET', `/api/bookings/promos/coupon-check?code=${encodeURIComponent(code)}`);
@@ -15591,10 +15592,10 @@ function waAttachChatToClient(phoneDigits, row) {
           } else {
             pct = p.discount_pct;
           }
-          els.saleDiscount.value = Math.max(parseFloat(els.saleDiscount.value) || 0, pct);
+          discountInput.value = Math.max(parseFloat(discountInput.value) || 0, pct);
           els.salePromoMsg.style.color = 'var(--success, #16a34a)';
           els.salePromoMsg.textContent = `✓ Купон «${p.name}» активирован (одноразовый) — ${p.discount_amount != null ? `−${fmtMoney(p.discount_amount)} ₽` : `${p.discount_pct}%`}`;
-          els.saleDiscount.dispatchEvent(new Event('input'));
+          discountInput.dispatchEvent(new Event('input'));
           return;
         }
         const cmsg = rc.data?.code === 'COUPON_USED' ? 'Купон уже использован'
@@ -15633,15 +15634,15 @@ function waAttachChatToClient(phoneDigits, row) {
           return;
         }
         const pct = Math.min(100, Math.round((p.discount_amount / total) * 10000) / 100);
-        els.saleDiscount.value = Math.max(parseFloat(els.saleDiscount.value) || 0, pct);
+        discountInput.value = Math.max(parseFloat(discountInput.value) || 0, pct);
         els.salePromoMsg.style.color = 'var(--success, #16a34a)';
         els.salePromoMsg.textContent = `✓ «${p.name}» — купон −${fmtMoney(p.discount_amount)} ₽ (${pct}%) применён`;
       } else {
-        els.saleDiscount.value = Math.max(parseFloat(els.saleDiscount.value) || 0, p.discount_pct);
+        discountInput.value = Math.max(parseFloat(discountInput.value) || 0, p.discount_pct);
         els.salePromoMsg.style.color = 'var(--success, #16a34a)';
         els.salePromoMsg.textContent = `✓ «${p.name}» — скидка ${p.discount_pct}% применена`;
       }
-      els.saleDiscount.dispatchEvent(new Event('input'));
+      discountInput.dispatchEvent(new Event('input'));
     });
   }
 
