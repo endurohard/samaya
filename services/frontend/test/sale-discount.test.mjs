@@ -8,7 +8,7 @@ const code=app.slice(start,app.indexOf('\n  function closeSaleModal(',start));
 test('окно оплаты переносит сохранённую скидку без потери копеек',async()=>{
  for(const [price,amount] of [[9000,1000],[300,100],[1000,0],[1000,1000],[1000,0.01]]) {
   const nodes=new Map();
-  const context={document:{getElementById:id=>{if(!nodes.has(id))nodes.set(id,{});return nodes.get(id);}},els:{},loadBonusSettings:()=>({accrual_rate:0,max_spend_pct:0}),updateSaleTotal(){}};
+  const context={requireBookingPaymentPermission:()=>true,_saleModalRequest:0,document:{getElementById:id=>{if(!nodes.has(id))nodes.set(id,{});return nodes.get(id);}},els:{},loadBonusSettings:()=>({accrual_rate:0,max_spend_pct:0}),updateSaleTotal(){}};
   await vm.runInNewContext(code+`\nopenSaleModal('b',${price},'',null,null,${amount})`,context);
   const percent=Number(nodes.get('saleDiscount').value);
   assert.equal(Math.round(price*percent)/100,amount);
@@ -19,6 +19,6 @@ test('переход из карточки передаёт скидку зап�
  const start=app.indexOf('  function openSaleFor(');
  const code=app.slice(start,app.indexOf('\n  // Sales period pills',start));
  let args;
- vm.runInNewContext(code+`\nopenSaleFor({id:'b',total_price:9000,discount_amount:1000,services:[]})`,{escapeHtml:String,formatPrice:String,openSaleModal:(...a)=>{args=a;}});
+ vm.runInNewContext(code+`\nopenSaleFor({id:'b',status:'pending',total_price:9000,discount_amount:1000,services:[]})`,{requireBookingPaymentPermission:()=>true,escapeHtml:String,formatPrice:String,openSaleModal:(...a)=>{args=a;}});
  assert.equal(args[5],1000);
 });

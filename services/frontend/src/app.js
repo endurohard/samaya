@@ -11,6 +11,7 @@ import { openScenarioSettings } from './scenario-settings.js';
 import { openTemplateEditor } from './template-editor.js';
 import { bookingDuration, bookingSlotTimes, sortJournalBookings, bookingServiceRows, canBackdateBooking, bookingTimeIsPast } from './modules/booking-ui.js';
 import { toast } from './modules/toast.js';
+import { canAcceptBookingPayment, BOOKING_PAYMENT_PERMISSION_MESSAGE } from './modules/booking-payment.js';
 import { boundReceiptProof, savedReceiptProof, receiptPrecisionValid } from './modules/receipt-proof.js';
 import { trapFocus } from './modules/focus-trap.js';
 import { enhanceDurationInputs } from './modules/duration-picker.js';
@@ -3001,7 +3002,7 @@ import {
     const isActive = ['pending', 'confirmed'].includes(b.status);
     if (els.bkModalRepeat) els.bkModalRepeat.hidden = !isCanceled;
     const completeBtn = document.getElementById('bkModalComplete');
-    if (completeBtn) completeBtn.hidden = !isActive;
+    if (completeBtn) completeBtn.hidden = !isActive || !canAcceptBookingPayment(decodeJwt(store.access));
     const confirmBtn = document.getElementById('bkModalConfirm');
     if (confirmBtn) confirmBtn.hidden = b.status !== 'pending';
     const cancelBtn2 = document.getElementById('bkModalCancel2');
@@ -3025,6 +3026,8 @@ import {
 
   let _bkModalRelease = null;
   function closeBookingModal() {
+    // Чек мог ещё ждать бонусы: закрытая карточка не должна открыть его позже.
+    ++_saleModalRequest;
     closeBkTopup();
     _bkModalCurrent = null;
     if (els.bkModalBackdrop) els.bkModalBackdrop.hidden = true;
@@ -3098,7 +3101,7 @@ import {
       // равно отклонит (complete требует pending/confirmed), а администратор
       // успевал набрать способы оплаты и получал английское «not completable»
       // уже после ввода сумм. Оплаченная запись правится через возврат.
-      showIf('bFootComplete', canMoney && (b.status === 'pending' || b.status === 'confirmed'));
+      showIf('bFootComplete', canAcceptBookingPayment(decodeJwt(store.access)) && (b.status === 'pending' || b.status === 'confirmed'));
       showIf('bFootTopup', !!b.client_id && canMoney);
 
       applyBookingReadOnly(readOnly, b);
@@ -3535,8 +3538,14 @@ import {
   // запущено, дожидаемся его: иначе продажа и пополнение открылись бы с
   // суммой, которую только что заменили.
   document.getElementById('bFootComplete')?.addEventListener('click', async () => {
+    if (!requireBookingPaymentPermission()) return;
     const id = editingBookingId;
-    if (!await autoSaveBookingMoney() || editingBookingId !== id) return;
+    const request = _bookingClientRenderRequest;
+    const saved = cachedBookings.find((item) => item.id === id);
+    if (!saved || !['pending', 'confirmed'].includes(saved.status)) return;
+    if (!await autoSaveBookingMoney() || editingBookingId !== id
+      || request !== _bookingClientRenderRequest || !isAddBookingOpen()) return;
+    if (!requireBookingPaymentPermission()) return;
     const b = cachedBookings.find((x) => x.id === id);
     if (!b) return;
     resetBookingForm();
@@ -14915,6 +14924,14 @@ function waAttachChatToClient(phoneDigits, row) {
   }
 
   // ===== Sale modal (complete booking) =====
+  let _saleModalRequest = 0;
+
+  function requireBookingPaymentPermission() {
+    if (canAcceptBookingPayment(decodeJwt(store.access))) return true;
+    toast(BOOKING_PAYMENT_PERMISSION_MESSAGE);
+    return false;
+  }
+
   function updateSaleTotal() {
     const pct = Math.min(100, Math.max(0, Number(document.getElementById('saleDiscount')?.value) || 0));
     const afterDiscount = salesCurrentBookingPrice * (1 - pct / 100);
@@ -14932,6 +14949,9 @@ function waAttachChatToClient(phoneDigits, row) {
   }
 
   async function openSaleModal(bookingId, bookingPrice, servicesHtml, clientId, clientPhone, discountAmount = 0) {
+    if (!requireBookingPaymentPermission()) return;
+    const request = ++_saleModalRequest;
+    _paySaleCtx = null;
     salesCurrentCouponId = null;
     salesCurrentCouponPromoCode = null;
     salesCurrentBookingId = bookingId;
@@ -14961,6 +14981,7 @@ function waAttachChatToClient(phoneDigits, row) {
       }
       if (!balance && clientPhone) {
         const r = await apiCall('GET', `/api/clients?search=${encodeURIComponent(clientPhone)}&limit=1`);
+        if (request !== _saleModalRequest || !requireBookingPaymentPermission()) return;
         if (r.ok && r.data?.items?.length) balance = Number(r.data.items[0].bonus_balance || 0);
         if (balance > 0 && !salesCurrentClientId) salesCurrentClientId = r.data.items[0].id;
       }
@@ -14976,6 +14997,8 @@ function waAttachChatToClient(phoneDigits, row) {
   }
 
   function closeSaleModal() {
+    ++_saleModalRequest;
+    closePayModal();
     document.getElementById('saleModalBackdrop').hidden = true;
     document.getElementById('saleModal').hidden = true;
     salesCurrentBookingId = null;
@@ -14993,6 +15016,7 @@ function waAttachChatToClient(phoneDigits, row) {
   let _payDue = 0;
   let _payClientBalance = 0;
   let _paySaleCtx = null;
+  let _paySubmitRequest = null;
   // Одноразовый индивидуальный купон, активированный в этой продаже
   let salesCurrentCouponId = null;
   let salesCurrentCouponPromoCode = null;
@@ -15004,7 +15028,11 @@ function waAttachChatToClient(phoneDigits, row) {
 
   document.getElementById('saleForm')?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (!requireBookingPaymentPermission()) return;
     if (!salesCurrentBookingId) return;
+    const request = ++_saleModalRequest;
+    const bookingId = salesCurrentBookingId;
+    _paySaleCtx = null;
     const discountPct = Number(document.getElementById('saleDiscount').value) || 0;
     // Для купона в чек уходит код самой акции (KOD-XXXX сервер не знает)
     const promoCode = salesCurrentCouponPromoCode
@@ -15016,16 +15044,18 @@ function waAttachChatToClient(phoneDigits, row) {
       salesCurrentBookingPrice * (bonusSettings.max_spend_pct / 100),
     ) * 100) / 100;
     _payDue = Math.round(Math.max(0, salesCurrentBookingPrice * (1 - discountPct / 100) - bonusSpend) * 100) / 100;
-    _paySaleCtx = { discountPct, promoCode, bonusSpend };
 
     // Баланс клиента — лимит для способа «С баланса».
     _payClientBalance = 0;
     if (salesCurrentClientId) {
       const r = await apiCall('GET', `/api/clients/${salesCurrentClientId}`, null);
+      if (request !== _saleModalRequest || !requireBookingPaymentPermission()) return;
       if (r.ok && r.data) _payClientBalance = Number(r.data.balance || 0);
     }
 
+    _paySaleCtx = { discountPct, promoCode, bonusSpend, bookingId, request };
     _payParts = [];
+    document.getElementById('payConfirm').textContent = 'Сохранить';
     renderPayParts();
     document.getElementById('payDue').textContent = formatPrice(_payDue);
     document.getElementById('payError').hidden = true;
@@ -15130,23 +15160,35 @@ function waAttachChatToClient(phoneDigits, row) {
   document.getElementById('salePayClose')?.addEventListener('click', closePayModal);
 
   document.getElementById('payConfirm')?.addEventListener('click', async () => {
-    if (!salesCurrentBookingId || !_paySaleCtx) return;
+    if (!requireBookingPaymentPermission()) return;
+    if (!salesCurrentBookingId || !_paySaleCtx
+      || _paySaleCtx.request !== _saleModalRequest || _paySaleCtx.bookingId !== salesCurrentBookingId) return;
+    const request = _saleModalRequest;
+    if (_paySubmitRequest === request) return;
+    _paySubmitRequest = request;
+    const bookingId = salesCurrentBookingId;
+    const certId = _saleCertId;
+    const couponId = salesCurrentCouponId;
     const btn = document.getElementById('payConfirm');
     btn.disabled = true; btn.textContent = 'Проводим…';
 
     const parts = _payParts.filter((pp) => Number(pp.amount) > 0)
       .map((pp) => ({ method: pp.method, amount: Math.round(Number(pp.amount) * 100) / 100 }));
-    const { ok, data } = await apiCall('POST', `/api/bookings/${salesCurrentBookingId}/complete`, {
+    const { ok, data } = await apiCall('POST', `/api/bookings/${bookingId}/complete`, {
       payments: parts.length ? parts : undefined,
       payment_method: parts[0]?.method === 'certificate' ? 'cash' : (parts[0]?.method || 'cash'),
       discount_pct: _paySaleCtx.discountPct,
       ...(_paySaleCtx.promoCode ? { promo_code: _paySaleCtx.promoCode } : {}),
       bonus_spend: _paySaleCtx.bonusSpend,
     });
-    btn.disabled = false; btn.textContent = 'Сохранить';
+    if (_paySubmitRequest === request) _paySubmitRequest = null;
+    if (request === _saleModalRequest) { btn.disabled = false; btn.textContent = 'Сохранить'; }
     if (!ok) {
+      if (request !== _saleModalRequest) return;
       const err = document.getElementById('payError');
-      err.textContent = data?.message || data?.error || 'Ошибка проведения оплаты';
+      err.textContent = data?.code === 'PAYMENT_PERMISSION_DENIED'
+        ? BOOKING_PAYMENT_PERMISSION_MESSAGE
+        : (data?.message || data?.error || 'Ошибка проведения оплаты');
       err.hidden = false;
       return;
     }
@@ -15154,15 +15196,19 @@ function waAttachChatToClient(phoneDigits, row) {
     // Гашение сертификата — его частью, а не всем остатком.
     const certAmount = parts.filter((pp) => pp.method === 'certificate')
       .reduce((a, pp) => a + pp.amount, 0);
-    if (_saleCertId && certAmount > 0) {
-      void finApi('POST', `/certificates/${_saleCertId}/redeem`, {
+    if (certId && certAmount > 0) {
+      void finApi('POST', `/certificates/${certId}/redeem`, {
         amount: certAmount,
-        booking_id: salesCurrentBookingId,
+        booking_id: bookingId,
       });
     }
     // Одноразовый купон гасится после успешного проведения продажи
-    if (salesCurrentCouponId) {
-      void apiCall('POST', `/api/bookings/promos/coupons/${salesCurrentCouponId}/use`);
+    if (couponId) {
+      void apiCall('POST', `/api/bookings/promos/coupons/${couponId}/use`);
+    }
+    // Поздний ответ принадлежит старому чеку, а не вновь открытому окну.
+    if (request !== _saleModalRequest) return;
+    if (couponId) {
       salesCurrentCouponId = null;
       salesCurrentCouponPromoCode = null;
     }
@@ -15185,7 +15231,8 @@ function waAttachChatToClient(phoneDigits, row) {
   document.getElementById('bkModalComplete')?.addEventListener('click', () => openSaleFor(_bkModalCurrent));
 
   function openSaleFor(b) {
-    if (!b) return;
+    if (!requireBookingPaymentPermission()) return;
+    if (!b || !['pending', 'confirmed'].includes(b.status)) return;
     const servicesHtml = (b.services || [])
       .map((s) => `<div>${escapeHtml(s.service_name)} — <strong>${formatPrice(s.price)}</strong></div>`)
       .join('') || '<div>Услуги не указаны</div>';
