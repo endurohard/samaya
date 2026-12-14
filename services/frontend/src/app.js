@@ -11128,13 +11128,20 @@ function waAttachChatToClient(phoneDigits, row) {
   let _saleCertSpend = 0;
 
   document.getElementById('saleCertApply')?.addEventListener('click', async () => {
+    if (!requireBookingPaymentPermission() || !salesCurrentBookingId) return;
+    const request = _saleModalRequest;
+    const identity = paymentIdentity();
+    const bookingId = salesCurrentBookingId;
     const code = (document.getElementById('saleCertCode')?.value || '').trim().toUpperCase();
     const msg = document.getElementById('saleCertMsg');
     msg.textContent = '';
     msg.style.color = 'var(--text-dim)';
     if (!code) return;
     msg.textContent = 'Проверяем…';
-    const { ok, data } = await finApi('GET', `/certificates/check?code=${encodeURIComponent(code)}`);
+    const { ok, data } = await apiCall('POST', `/api/bookings/${bookingId}/payment-certificate`, { code });
+    if (request !== _saleModalRequest || identity !== paymentIdentity()
+      || bookingId !== salesCurrentBookingId || code !== (document.getElementById('saleCertCode')?.value || '').trim().toUpperCase()
+      || !canAcceptBookingPayment(decodeJwt(store.access))) return;
     if (!ok) {
       _saleCertId = null; _saleCertBalance = 0;
       msg.style.color = 'var(--danger)';
@@ -15197,6 +15204,8 @@ function waAttachChatToClient(phoneDigits, row) {
       discount_pct: _paySaleCtx.discountPct,
       ...(_paySaleCtx.promoCode ? { promo_code: _paySaleCtx.promoCode } : {}),
       bonus_spend: _paySaleCtx.bonusSpend,
+      ...(parts.some((p) => p.method === 'certificate') && certId ? { certificate_id: certId } : {}),
+      ...(couponId ? { coupon_id: couponId } : {}),
     });
     // Потерянный ответ/5xx не доказывает отсутствие записи на сервере.
     // Это только защита текущей страницы, не durable recovery или идемпотентность.
@@ -15216,19 +15225,7 @@ function waAttachChatToClient(phoneDigits, row) {
     // Нельзя продолжать старую операцию с токеном другого пользователя/компании.
     if (identity !== paymentIdentity() || !canAcceptBookingPayment(decodeJwt(store.access))) return;
 
-    // Гашение сертификата — его частью, а не всем остатком.
-    const certAmount = parts.filter((pp) => pp.method === 'certificate')
-      .reduce((a, pp) => a + pp.amount, 0);
-    if (certId && certAmount > 0) {
-      void finApi('POST', `/certificates/${certId}/redeem`, {
-        amount: certAmount,
-        booking_id: bookingId,
-      });
-    }
-    // Одноразовый купон гасится после успешного проведения продажи
-    if (couponId) {
-      void apiCall('POST', `/api/bookings/promos/coupons/${couponId}/use`);
-    }
+    // Сертификат и одноразовый купон уже погашены сервером в транзакции продажи.
     // Поздний ответ принадлежит старому чеку, а не вновь открытому окну.
     if (!isCurrentRender()) return;
     if (couponId) {

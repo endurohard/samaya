@@ -13,7 +13,7 @@ import { sendMail, buildReviewEmail } from '../mailer';
 import { notifyMasterNewBooking } from '../notify';
 import { findOrCreateClientId, normalizePhone } from '../client-link';
 import { refundBookingToBalance } from '../balance-refund';
-import { collectBookingPayment } from '../payment-intent';
+import { collectBookingPayment, redeemBookingCertificate } from '../payment-intent';
 
 const router = Router();
 router.use(authenticate);
@@ -1302,12 +1302,31 @@ const completeSchema = z.object({
   // ноль от клиента её бы обнулил. Пустое значение → берём сохранённую в записи.
   discount_pct: z.number().min(0).max(100).optional(),
   promo_code: z.string().optional(),
+  certificate_id: z.string().uuid().optional(),
+  coupon_id: z.string().uuid().optional(),
   bonus_spend: z.number().min(0).default(0),
   // bonus_accrual больше не принимается от клиента — начисление считает сервер
   // по настройкам бонусной программы (см. ниже). Поле игнорируется, если прислано.
 });
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
+
+router.post('/:id/payment-certificate', requireBookingPayment, async (req, res, next) => {
+  const client = await pool.connect();
+  try {
+    const { code } = z.object({code:z.string().trim().min(1).max(64)}).parse(req.body);
+    const b = (await client.query(`SELECT master_id,status FROM bookings.bookings
+      WHERE company_id=$1 AND id=$2`,[req.auth!.company_id,req.params.id])).rows[0];
+    if (!b || !['pending','confirmed'].includes(b.status)) throw new HttpError(404,'запись не найдена или закрыта');
+    await assertMasterActor(client,req.auth!.company_id,req.auth!.role,req.auth!.sub,b.master_id);
+    const cert=(await client.query(`SELECT id,code,balance::float8 AS balance,status,expires_at
+      FROM finance.gift_certificates WHERE company_id=$1 AND code=$2`,[req.auth!.company_id,code.toUpperCase()])).rows[0];
+    if (!cert) throw new HttpError(404,'сертификат не найден','CERTIFICATE_NOT_FOUND');
+    if(cert.status!=='active'||(cert.expires_at&&new Date(cert.expires_at)<new Date()))
+      throw new HttpError(409,'сертификат недействителен','INVALID_CERTIFICATE_STATUS');
+    return res.json(cert);
+  } catch(e) { return next(e); } finally { client.release(); }
+});
 
 router.post('/:id/complete', requireBookingPayment, async (req, res, next) => {
   const client = await pool.connect();
@@ -1317,7 +1336,7 @@ router.post('/:id/complete', requireBookingPayment, async (req, res, next) => {
 
     // Блокируем запись и берём текущие значения до апдейта.
     const cur = await client.query(
-      `SELECT id, client_id, master_id, status, total_price::float8 AS total_price,
+      `SELECT id, client_id, client_phone, master_id, status, total_price::float8 AS total_price,
               discount_pct::float8 AS discount_pct, discount_amount::float8 AS discount_amount
        FROM bookings.bookings
        WHERE company_id = $1 AND id = $2 FOR UPDATE`,
@@ -1336,6 +1355,10 @@ router.post('/:id/complete', requireBookingPayment, async (req, res, next) => {
     const bk0 = cur.rows[0];
     // Мастер может завершать/списывать только по своим записям.
     await assertMasterActor(client, req.auth!.company_id, req.auth!.role, req.auth!.sub, bk0.master_id);
+
+    const oldPayments = await client.query(`SELECT id FROM bookings.booking_payments
+      WHERE company_id=$1 AND booking_id=$2`,[req.auth!.company_id,req.params.id]);
+    if(oldPayments.rows.length)throw new HttpError(409,'по записи уже есть платежи; требуется сверка','PAYMENT_RECEIPT_CONFLICT');
 
     let promoId: string | null = null;
     let discountPct = input.discount_pct ?? bk0.discount_pct ?? 0;
@@ -1429,7 +1452,7 @@ router.post('/:id/complete', requireBookingPayment, async (req, res, next) => {
       .map((pp) => ({ method: pp.method, amount: round2(pp.amount) }))
       .filter((pp) => pp.amount > 0);
     const partsSum = round2(parts.reduce((acc, pp) => acc + pp.amount, 0));
-    if (paidAmount > 0 && Math.abs(partsSum - paidAmount) > 0.01) {
+    if (Math.round(partsSum * 100) !== Math.round(paidAmount * 100)) {
       await client.query('ROLLBACK');
       return next(new HttpError(400,
         `сумма частей оплаты (${partsSum}) не равна сумме к оплате (${paidAmount})`, 'SPLIT_MISMATCH'));
@@ -1481,9 +1504,19 @@ router.post('/:id/complete', requireBookingPayment, async (req, res, next) => {
       );
     }
 
-    const cashParts = parts.filter((pp) => pp.method === 'cash' || pp.method === 'card' || pp.method === 'online');
-    if (cashParts.length > 0) {
-      await collectBookingPayment(req.auth!.company_id, req.auth!.sub, req.params.id, parts, paidAmount);
+    await collectBookingPayment(client, req.auth!.company_id, req.auth!.sub, req.params.id, parts, paidAmount);
+    await redeemBookingCertificate(client, req.auth!.company_id, req.auth!.sub, req.params.id,
+      input.certificate_id, round2(parts.filter((p) => p.method === 'certificate').reduce((s,p) => s+p.amount,0)));
+    if (input.coupon_id) {
+      const coupon = (await client.query(`SELECT id,promo_id,status,client_id,client_phone FROM bookings.promo_coupons
+        WHERE company_id=$1 AND id=$2 FOR UPDATE`, [req.auth!.company_id,input.coupon_id])).rows[0];
+      if (!coupon || coupon.status === 'used' || !promoId || coupon.promo_id !== promoId
+        || (coupon.client_id && coupon.client_id !== bk0.client_id)
+        || (!coupon.client_id && coupon.client_phone && normalizePhone(coupon.client_phone) !== normalizePhone(bk0.client_phone))) {
+        throw new HttpError(409,'купон не подходит к этой записи или уже использован','INVALID_COUPON');
+      }
+      await client.query(`UPDATE bookings.promo_coupons SET status='used',used_at=NOW() WHERE company_id=$1 AND id=$2`,
+        [req.auth!.company_id,input.coupon_id]);
     }
 
     // Двигаем бонусный счёт клиента атомарно в той же транзакции + журнал.

@@ -11,7 +11,6 @@ import counterpartiesRoutes from './routes/counterparties';
 import operationsRoutes from './routes/operations';
 import summaryRoutes from './routes/summary';
 import certificatesRoutes from './routes/certificates';
-import bookingPaymentRoutes from './routes/booking-payments';
 
 const log = pino({ level: config.LOG_LEVEL });
 
@@ -29,9 +28,6 @@ app.get('/health', async (_req, res) => {
     return res.status(500).json({ ok: false });
   }
 });
-
-// Внутренний маршрут проверяет только узкое подписанное намерение, не access JWT.
-app.use('/internal/booking-payments', bookingPaymentRoutes);
 
 // RBAC (фаза 2): единый гейт на весь finance — просмотр требует finance.view,
 // любые изменения — finance.manage. owner проходит всегда.
