@@ -12,7 +12,7 @@ vi.mock('../notify', () => ({ notifyMasterNewBooking: vi.fn() }));
 vi.mock('../middleware', async (original) => ({
   ...await original<typeof import('../middleware')>(),
   authenticate: (req: any, _res: any, next: any) => {
-    req.auth = { company_id: state.company, role: state.role, sub: state.company, permissions: { 'bookings.add': true } }; next();
+    req.auth = { company_id: state.company, role: state.role, sub: state.company, permissions: { 'bookings.add': true, 'bookings.edit': true, 'bookings.accept_payment': true } }; next();
   },
 }));
 import { pool } from '../db';
@@ -24,14 +24,22 @@ import { errorHandler } from '../middleware';
 describe.skipIf(!process.env.BOOKING_TEST_DATABASE_URL)('PostgreSQL: запись/перенос/возврат', () => {
   let master: string, service: string, clientId: string;
   let server: Server, url: string;
+  let isolatedLock: import('pg').PoolClient | undefined;
   beforeAll(async () => {
     const database = new URL(process.env.BOOKING_TEST_DATABASE_URL!);
     if (!['127.0.0.1', 'localhost'].includes(database.hostname)
-      || !((database.port === '55436' && database.pathname === '/samaya_release_test')
-        || (database.port === '55591' && database.pathname === '/samaya_backdate_test'))) {
+      || database.search || database.hash || !((database.port === '55436' && database.pathname === '/samaya_release_test')
+        || (database.port === '55591' && database.pathname === '/samaya_backdate_test')
+        || (database.hostname === '127.0.0.1' && database.port === '55617' && database.pathname === '/samaya_accept_payment_test'))) {
       throw new Error('Проверки записи разрешены только в локальных samaya_release_test:55436 / samaya_backdate_test:55591');
     }
     state.company = randomUUID();
+    if (database.port === '55617') {
+      expect((await pool.query('SELECT current_database() AS db, inet_server_port() AS port, host(inet_server_addr()) AS addr')).rows[0])
+        .toEqual({ db: 'samaya_accept_payment_test', port: 55617, addr: '127.0.0.1' });
+      isolatedLock = await pool.connect();
+      await isolatedLock.query('SELECT pg_advisory_lock(761814122)');
+    }
     const app = express(); app.use(express.json()); app.use('/slots', slots); app.use('/public', publicRoutes); app.use('/bookings', bookings); app.use(errorHandler);
     await new Promise<void>((resolve) => { server = app.listen(0, '127.0.0.1', resolve); });
     url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -41,7 +49,7 @@ describe.skipIf(!process.env.BOOKING_TEST_DATABASE_URL)('PostgreSQL: запис�
       await pool.query(`DELETE FROM ${table} WHERE company_id = $1`, [state.company]);
     }
   }
-  afterAll(async () => { if (state.company) await cleanup(); await pool.end(); if (server) await new Promise<void>((resolve) => { server.close(() => resolve()); }); });
+  afterAll(async () => { if (state.company) await cleanup(); if (isolatedLock) { await isolatedLock.query('SELECT pg_advisory_unlock(761814122)'); isolatedLock.release(); } await pool.end(); if (server) await new Promise<void>((resolve) => { server.close(() => resolve()); }); });
   beforeEach(async () => {
     await cleanup(); state.role = 'admin'; master = randomUUID(); service = randomUUID(); clientId = randomUUID();
     await pool.query(`INSERT INTO salons.company_profile(company_id,timezone) VALUES($1,'Europe/Moscow')`, [state.company]);

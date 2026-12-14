@@ -51,6 +51,17 @@ export function requirePermission(...keys: string[]) {
   };
 }
 
+// Обычное редактирование не даёт кассу; старые full-finance JWT совместимы явно.
+export function requireBookingPayment(req: Request, res: Response, next: NextFunction) {
+  const auth = req.auth;
+  if (!auth) return res.status(401).json({ error: 'unauthenticated' });
+  const p = auth.permissions;
+  if (auth.role === 'owner' || (['admin', 'master'].includes(auth.role) && p?.['bookings.edit'] === true
+    && (p['bookings.accept_payment'] === true || (p['finance.view'] === true && p['finance.manage'] === true)))) return next();
+  return res.status(403).json({ error: 'Для проведения записи нужно право «Принимать оплату записи» и редактирование записей',
+    code: 'PAYMENT_PERMISSION_DENIED', required: 'bookings.accept_payment' });
+}
+
 export function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFunction) {
   if (err instanceof ZodError) {
     return res.status(400).json({ error: 'validation', details: err.flatten().fieldErrors });

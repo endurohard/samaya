@@ -4,7 +4,7 @@ import pino from 'pino';
 import pinoHttp from 'pino-http';
 import { config } from './config';
 import { pool } from './db';
-import { errorHandler, authenticate, requirePermission } from './middleware';
+import { errorHandler, authenticate, requirePermission, requireBookingPayment } from './middleware';
 import bookingsRoutes from './routes/bookings';
 import promosRoutes from './routes/promos';
 import promoPublicRoutes from './routes/promo-public';
@@ -45,6 +45,7 @@ app.use('/api/bookings/promos', promosRoutes);
 // owner всегда; публичные /slots и /public смонтированы выше и сюда не попадают.
 app.use('/api/bookings', authenticate, (req, res, next) => {
   const p = req.path;
+  if (req.method === 'POST' && /^\/[^/]+\/complete\/?$/.test(p)) return requireBookingPayment(req, res, next);
   const isAnalytics = p.startsWith('/analytics') || p === '/sales' || p === '/retention' || p === '/reviews';
   if (isAnalytics) return requirePermission('analytics.view')(req, res, next);
   if (req.method === 'GET') return requirePermission('bookings.view')(req, res, next);

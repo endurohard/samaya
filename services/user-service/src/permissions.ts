@@ -18,6 +18,7 @@ export const PERMISSION_MODULES: PermModule[] = [
     { key: 'view', label: 'Просмотр' },
     { key: 'add', label: 'Создание' },
     { key: 'backdate', label: 'Добавлять записи задним числом' },
+    { key: 'accept_payment', label: 'Принимать оплату записи' },
     { key: 'edit', label: 'Редактирование' },
     { key: 'cancel', label: 'Отмена' },
     { key: 'delete', label: 'Удаление' },
@@ -103,7 +104,7 @@ function fullSet(value: boolean): Permissions {
 // master — ограниченный набор; client — ничего (только клиентский портал).
 export function roleDefaults(role: string): Permissions {
   if (role === 'owner') return fullSet(true);
-  if (role === 'admin') return { ...fullSet(true), 'settings.access': false, 'bookings.backdate': false };
+  if (role === 'admin') return { ...fullSet(true), 'settings.access': false, 'bookings.backdate': false, 'bookings.accept_payment': false };
   if (role === 'master') {
     return {
       ...fullSet(false),

@@ -4,7 +4,7 @@ import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import { isoDate } from '../validators';
 import { pool } from '../db';
-import { authenticate, requireRole, requirePermission, HttpError } from '../middleware';
+import { authenticate, requireRole, requirePermission, requireBookingPayment, HttpError } from '../middleware';
 import { canBackdateBooking } from '../booking-permissions';
 import { loadServiceSnapshots, assertMaster, assertMasterActor, assertNoTimeBlock, assertBookingWithinSchedule } from '../services';
 import { logBookingChange, diffFields } from '../audit';
@@ -13,6 +13,7 @@ import { sendMail, buildReviewEmail } from '../mailer';
 import { notifyMasterNewBooking } from '../notify';
 import { findOrCreateClientId, normalizePhone } from '../client-link';
 import { refundBookingToBalance } from '../balance-refund';
+import { collectBookingPayment } from '../payment-intent';
 
 const router = Router();
 router.use(authenticate);
@@ -1308,7 +1309,7 @@ const completeSchema = z.object({
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
-router.post('/:id/complete', requireRole(['owner', 'admin', 'master']), async (req, res, next) => {
+router.post('/:id/complete', requireBookingPayment, async (req, res, next) => {
   const client = await pool.connect();
   try {
     const input = completeSchema.parse(req.body ?? {});
@@ -1482,39 +1483,7 @@ router.post('/:id/complete', requireRole(['owner', 'admin', 'master']), async (r
 
     const cashParts = parts.filter((pp) => pp.method === 'cash' || pp.method === 'card' || pp.method === 'online');
     if (cashParts.length > 0) {
-      const token = (req.headers.authorization || '').slice(7);
-      const auth = { Authorization: `Bearer ${token}` };
-      const accResp = await fetch(`${config.FINANCE_SERVICE_URL}/api/finance/accounts`, { headers: auth });
-      if (!accResp.ok) {
-        await client.query('ROLLBACK');
-        return next(new HttpError(502, 'касса недоступна — продажа не проведена, повторите', 'FINANCE_DOWN'));
-      }
-      const accounts = ((await accResp.json() as { items?: { id: string; type: string; is_active: boolean }[] }).items) || [];
-      for (const pp of cashParts) {
-        const wantType = pp.method === 'cash' ? 'cash' : 'bank';
-        const account = accounts.find((a) => a.type === wantType && a.is_active !== false)
-          ?? accounts.find((a) => a.is_active !== false);
-        if (!account) {
-          await client.query('ROLLBACK');
-          return next(new HttpError(409, 'в финансах нет ни одного счёта — создайте счёт «Наличные»/«Безналичные»', 'NO_ACCOUNT'));
-        }
-        const incResp = await fetch(`${config.FINANCE_SERVICE_URL}/api/finance/operations/income`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...auth },
-          body: JSON.stringify({
-            account_id: account.id,
-            amount: pp.amount,
-            op_date: new Date().toISOString().slice(0, 10),
-            note: `Продажа: запись ${req.params.id.slice(0, 8)} (${pp.method})`,
-            source_type: `booking_sale:${pp.method}`,
-            source_id: req.params.id,
-          }),
-        });
-        if (!incResp.ok) {
-          await client.query('ROLLBACK');
-          return next(new HttpError(502, 'не удалось провести оплату в кассу — продажа не проведена, повторите', 'FINANCE_DOWN'));
-        }
-      }
+      await collectBookingPayment(req.auth!.company_id, req.auth!.sub, req.params.id, parts, paidAmount);
     }
 
     // Двигаем бонусный счёт клиента атомарно в той же транзакции + журнал.
