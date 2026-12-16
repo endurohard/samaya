@@ -5253,6 +5253,7 @@ import {
     const masters = cachedMasters.filter((m) => m.is_active);
     const { from, to } = monthRange(scheduleMonth);
     scheduleByMaster = new Map();
+    const loading = scheduleByMaster;
     // apiCall, а не call: у call нет прозрачного refresh. С протухшим
     // access-токеном каждый запрос падал в 401, ошибка глоталась молча, и
     // график рисовался пустым — со стороны неотличимо от «расписание не
@@ -5260,12 +5261,15 @@ import {
     const failed = [];
     for (const m of masters) {
       const { ok, data } = await apiCall('GET', `/api/salons/schedule/${m.id}?from=${from}&to=${to}${scheduleCity ? `&city=${encodeURIComponent(scheduleCity)}` : ''}`);
+      if (loading !== scheduleByMaster) return;
       const dayMap = new Map();
       if (!ok) failed.push(m.display_name || m.id);
       if (ok && data?.items) {
         data.items.forEach((it) => {
           dayMap.set(it.work_date, {
             work_date: it.work_date,
+            expected: { city: it.city ?? null, is_day_off: !!it.is_day_off,
+              start_time: it.start_time || null, end_time: it.end_time || null },
             city: it.city ?? null,
             start_time: it.start_time ? it.start_time.slice(0, 5) : '',
             end_time: it.end_time ? it.end_time.slice(0, 5) : '',
@@ -5569,6 +5573,11 @@ import {
       : 'Изменения сохраняются сразу при применении';
   }
 
+  function defaultShiftCity(mid) {
+    const cities = cachedMasters.find(m => m.id === mid)?.work_cities;
+    return scheduleCity || (cities?.length === 1 ? cities[0] : null);
+  }
+
   async function applyTemplate() {
     const { y, m, days } = monthRange(scheduleMonth);
     const masters = cachedMasters.filter((x) => x.is_active);
@@ -5590,18 +5599,26 @@ import {
       toast('Нет пустых дней для шаблона.');
       return;
     }
+    if (schSaving) return;
+    const source = scheduleByMaster;
+    const defaults = new Map(masters.map(mst => [mst.id, defaultShiftCity(mst.id)]));
+    if (masters.some(mst => !defaults.get(mst.id) && Array.from({ length: days }, (_, i) => isoOf(i+1))
+      .some(iso => isEmpty(source.get(mst.id) || new Map(), iso)))) {
+      toast('Выберите город графика: не у всех сотрудников указан один город работы.');
+      return;
+    }
     const ok = await confirmInline(els.schApplyTemplate,
       `Поставить 10:00–20:00 на ${touched} пустых дней у всех активных сотрудников `
       + `(${masters.length}) за ${MONTHS_RU[m - 1].toLowerCase()}?\n\nИзменения сохранятся сразу.`,
     );
-    if (!ok) return;
+    if (!ok || source !== scheduleByMaster || schSaving) return;
 
     masters.forEach((mst) => {
       const dayMap = scheduleByMaster.get(mst.id) || new Map();
       for (let d = 1; d <= days; d++) {
         const iso = isoOf(d);
         if (!isEmpty(dayMap, iso)) continue;
-        dayMap.set(iso, { work_date: iso, city: scheduleCity || null, cityChanged: true, start_time: '10:00', end_time: '20:00', is_day_off: false, saved: false, dirty: true });
+        dayMap.set(iso, { work_date: iso, city: defaults.get(mst.id), cityChanged: true, start_time: '10:00', end_time: '20:00', is_day_off: false, saved: false, dirty: true });
       }
       scheduleByMaster.set(mst.id, dayMap);
     });
@@ -5640,13 +5657,16 @@ import {
     // перезагрузки, иначе loadAllSchedules перетрёт их серверным состоянием
     // и работа человека молча исчезнет.
     const failedMasters = new Map();
+    const source = scheduleByMaster;
+    const month = scheduleMonth;
 
     for (const [masterId, dayMap] of scheduleByMaster.entries()) {
+      if (source !== scheduleByMaster || month !== scheduleMonth) return;
       const items = [];
       const pending = [];
       dayMap.forEach((it, iso) => {
         if (!it.dirty) return;
-        const obj = { work_date: it.work_date, is_day_off: it.is_day_off, ...(it.cityChanged ? { city: it.city ?? null } : {}) };
+        const obj = { work_date: it.work_date, expected: it.expected ?? null, is_day_off: it.is_day_off, ...(it.cityChanged ? { city: it.city ?? null } : {}) };
         if (!it.is_day_off) {
           obj.start_time = it.start_time;
           obj.end_time = it.end_time;
@@ -5664,12 +5684,25 @@ import {
         failedMasters.set(masterId, new Map(pending));
         continue;
       }
+      const dates = items.map(it => it.work_date).sort();
+      const verified = await apiCall('GET', `/api/salons/schedule/${masterId}?from=${dates[0]}&to=${dates.at(-1)}`);
+      if (source !== scheduleByMaster || month !== scheduleMonth) return;
+      if (!verified.ok || !Array.isArray(verified.data?.items) || !items.every(item => {
+        const row = verified.data.items.find(it => it.work_date === item.work_date);
+        return row && row.city === item.city && row.is_day_off === item.is_day_off
+          && (row.start_time || '').slice(0, 5) === (item.start_time || '')
+          && (row.end_time || '').slice(0, 5) === (item.end_time || '');
+      })) {
+        toast('Не удалось подтвердить смену. Проверьте график перед повтором.');
+        failedMasters.set(masterId, new Map(pending));
+        continue;
+      }
       savedDays += items.length;
     }
 
     // Ничего не ушло — перезагружать нечего, а несохранённое пусть остаётся
     // на экране красным: человек увидит, что именно не записалось.
-    if (savedDays === 0) return;
+    if (savedDays === 0 || source !== scheduleByMaster || month !== scheduleMonth) return;
 
     await loadAllSchedules();
     failedMasters.forEach((entries, mid) => {
@@ -5772,15 +5805,38 @@ import {
   // Применить к выделенным дням: либо рабочее время, либо выходной.
   function schApplyToSelection(patch) {
     if (!schSelected.size) return;
-    schSelected.forEach((key) => {
+    if (schSaving) { toast('Дождитесь сохранения графика.'); return; }
+    const selectedCity = document.getElementById('schEditCity').value;
+    const planned = [];
+    for (const key of schSelected) {
       const [mid, iso] = key.split('|');
       const dayMap = scheduleByMaster.get(mid) || new Map();
       const prev = dayMap.get(iso) || { work_date: iso, saved: false };
-      const selectedCity = document.getElementById('schEditCity').value;
-      const cityPatch = selectedCity === 'keep' ? {} : { city: selectedCity || null, cityChanged: true };
-      dayMap.set(iso, { ...prev, work_date: iso, ...patch, ...cityPatch, dirty: true });
-      scheduleByMaster.set(mid, dayMap);
-    });
+      const savedWorkday = prev.saved && prev.expected?.is_day_off === false && !prev.is_day_off;
+      const keepUnknown = selectedCity === 'keep' && savedWorkday && prev.expected.city === null && prev.city === null;
+      const city = selectedCity === 'keep'
+        ? prev.city || (patch.is_day_off || keepUnknown ? null : defaultShiftCity(mid))
+        : selectedCity || null;
+      if (!patch.is_day_off && !city && !keepUnknown && !(savedWorkday && prev.city && selectedCity === '')) {
+        toast('Выберите город смены: Москва или Каспийск.');
+        document.getElementById('schEditCity').focus();
+        return;
+      }
+      if (city && scheduleCity && city !== scheduleCity) {
+        toast('Город смены отличается от фильтра. Выберите «Все города».');
+        return;
+      }
+      if (city && prev.city && prev.city !== city) {
+        toast('У смены уже другой город. Чтобы заменить его, сначала выберите «Очистить город».');
+        return;
+      }
+      planned.push({ mid, iso, item: { ...prev, ...patch, city, cityChanged: true, dirty: true } });
+    }
+    // Не применяем даже часть выделения до проверки всех дней.
+    for (const { mid, iso, item } of planned) {
+      if (!scheduleByMaster.has(mid)) scheduleByMaster.set(mid, new Map());
+      scheduleByMaster.get(mid).set(iso, item);
+    }
     schSelected.clear();
     schLastPick = null;
     renderSchedule();
@@ -13682,6 +13738,8 @@ function waAttachChatToClient(phoneDigits, row) {
   // ===== Master Card Modal (Sprint Step 3 — full employee card) =====
   // 4 active tabs (Профиль/График/Услуги/Схемы ЗП) + 4 stub tabs (Phase 2/3).
   let mcCurrentMaster = null;
+  // Одного id недостаточно: до ответа можно заново открыть того же сотрудника.
+  let mcCardGeneration = 0;
   let mcCurrentTab = 'profile';
   let mcProfileClean = '';
   let mcProfileMessageTimer = null;
@@ -13696,7 +13754,10 @@ function waAttachChatToClient(phoneDigits, row) {
   }
 
   async function openMasterCard(masterId) {
+    if (mcProfileSaving) return;
+    const generation = ++mcCardGeneration;
     const r = await apiCall('GET', `/api/salons/masters/${masterId}`);
+    if (generation !== mcCardGeneration || (r.ok && r.data?.id !== masterId)) return;
     if (!r.ok) { toast('Не удалось загрузить сотрудника: ' + (r.data?.error || r.status)); return; }
     mcCurrentMaster = r.data;
     document.getElementById('mcBackdrop').hidden = false;
@@ -13721,6 +13782,7 @@ function waAttachChatToClient(phoneDigits, row) {
     }
     document.getElementById('mcBackdrop').hidden = true;
     document.getElementById('mcModal').hidden = true;
+    ++mcCardGeneration;
     mcCurrentMaster = null;
     mcProfileClean = '';
     document.getElementById('mcProfileDiscard').hidden = true;
@@ -14086,7 +14148,8 @@ function waAttachChatToClient(phoneDigits, row) {
         errEl.textContent = 'Не удалось подтвердить сохранение. Введённые данные оставлены в форме.';
         return;
       }
-      mcCurrentMaster = readback.data;
+      // Статус меняется отдельно: снимок профиля может предшествовать его обновлению.
+      mcCurrentMaster = { ...readback.data, is_active: mcCurrentMaster.is_active, dismissed_at: mcCurrentMaster.dismissed_at };
       mcProfileClean = submittedSnapshot;
       mcRenderHead();
       await loadMasters({ force: true });
@@ -14115,19 +14178,35 @@ function waAttachChatToClient(phoneDigits, row) {
     await loadMasters();
   }
 
+  let mcStatusPending = null;
   async function mcSetStatus(active) {
-    if (!mcCurrentMaster) return;
+    if (!mcCurrentMaster || mcProfileSaving) return;
+    const masterId = mcCurrentMaster.id;
+    const generation = mcCardGeneration;
+    if (mcStatusPending === generation) return;
+    mcStatusPending = generation;
     const payload = active
       ? { is_active: true, dismissed_at: null }
       : { is_active: false, dismissed_at: new Date().toISOString() };
-    const r = await apiCall('PATCH', `/api/salons/masters/${mcCurrentMaster.id}`, payload);
-    if (!r.ok) { toast('Ошибка: ' + (r.data?.error || r.status)); return; }
-    mcCurrentMaster = r.data;
-    if (!mcProfileDirty()) mcRenderProfile();
-    else document.querySelectorAll('.mc-status-btn').forEach((button) => {
-      button.classList.toggle('active', (button.dataset.mcStatus === 'active') === active);
-    });
-    await loadMasters();
+    try {
+      const r = await apiCall('PATCH', `/api/salons/masters/${masterId}`, payload);
+      if (generation !== mcCardGeneration || mcCurrentMaster?.id !== masterId) return;
+      if (!r.ok || r.data?.id !== masterId || r.data.is_active !== active || Boolean(r.data.dismissed_at) === active) {
+        toast(r.data?.error || 'Не удалось подтвердить статус сотрудника');
+        return;
+      }
+      // Поздний ответ статуса не должен возвращать старый город или стирать черновик.
+      mcCurrentMaster.is_active = r.data.is_active;
+      mcCurrentMaster.dismissed_at = r.data.dismissed_at;
+      document.querySelectorAll('.mc-status-btn').forEach((button) => {
+        button.classList.toggle('active', (button.dataset.mcStatus === 'active') === active);
+      });
+      await loadMasters({ force: true });
+    } catch {
+      if (generation === mcCardGeneration) toast('Не удалось подтвердить статус. Проверьте карточку сотрудника.');
+    } finally {
+      if (mcStatusPending === generation) mcStatusPending = null;
+    }
   }
 
   // ----- Tab: График (preview расписания мастера) -----

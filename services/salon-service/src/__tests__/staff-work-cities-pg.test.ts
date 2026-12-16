@@ -65,7 +65,7 @@ describe.skipIf(!enabled)('Города сотрудника: PostgreSQL + HTTP 
     try {
       for (const width of [1280,393]) {
         await pool.query(`DELETE FROM salons.masters WHERE company_id=$1 AND display_name='Повтор чтения'`, [company]);
-        await pool.query(`UPDATE salons.masters SET first_name='Анна',last_name='Тест',position='Врач',category='Врач',phone='+79990000000',email='fixture@example.test',work_cities=null WHERE id=$1`, [master]);
+        await pool.query(`UPDATE salons.masters SET first_name='Анна',last_name='Тест',position='Врач',category='Врач',phone='+79990000000',email='fixture@example.test',notes='Не менять',work_cities=null WHERE id=$1`, [master]);
         const page = await browser.newPage({ viewport: { width, height: 900 } });
         page.setDefaultTimeout(3000);
         await page.route('**/*', (route: any) => new URL(route.request().url()).origin === new URL(base).origin ? route.continue() : route.abort());
@@ -206,6 +206,72 @@ describe.skipIf(!enabled)('Города сотрудника: PostgreSQL + HTTP 
         await page.waitForFunction(() => !document.getElementById('addMasterBlock')?.hasAttribute('open'));
         expect(postCount).toBe(2);
         expect((await pool.query(`SELECT work_cities FROM salons.masters WHERE display_name='Повтор чтения' AND company_id=$1`, [company])).rows).toEqual([{ work_cities: ['Каспийск'] }]);
+        // Ответ A приходит после правки B. Проверяем адрес реального сохранения, а не только видимый черновик.
+        const urlA = `${base}/${created.id}`;
+        const rowA = page.locator(`[data-master-id="${created.id}"]`).first();
+        const rowB = page.locator(`[data-master-id="${master}"]`).first();
+        for (const method of ['PATCH', 'GET']) {
+          if (method === 'PATCH') {
+            await rowA.click();
+            await page.locator('#mcModal').waitFor({ state: 'visible' });
+          }
+          let release!: () => void;
+          const gate = new Promise<void>(resolve => { release = resolve; });
+          await page.route(urlA, async (route: any) => {
+            const response = await route.fetch();
+            await gate;
+            await route.fulfill({ response });
+          }, { times: 1 });
+          const delayed = (req: any) => req.url() === urlA && req.method() === method;
+          const started = page.waitForRequest(delayed);
+          const finished = page.waitForEvent('requestfinished', delayed);
+          if (method === 'PATCH') await page.locator('[data-mc-status="active"]').click();
+          else await rowA.click();
+          await started;
+          if (method === 'PATCH') await page.locator('#mcClose').click();
+          await rowB.click();
+          const value = method === 'PATCH' ? 'Москва' : 'Каспийск';
+          await city.selectOption(value);
+          release();
+          await finished;
+          const saved = page.waitForResponse((res: any) => res.url().startsWith(base + '/') && res.request().method() === 'PATCH');
+          await page.locator('#mcProfileForm [type="submit"]').click();
+          const result = await saved;
+          expect(result.url()).toBe(`${base}/${master}`);
+          expect(result.request().postDataJSON().work_cities).toEqual([value]);
+          await page.waitForFunction(() => document.getElementById('mcProfileError')?.textContent === 'Сохранено ✓');
+          expect((await call(`/${master}`)).body.work_cities).toEqual([value]);
+          expect((await call(`/${created.id}`)).body.work_cities).toEqual(['Москва','Каспийск']);
+          await page.locator('#mcClose').click();
+        }
+        // Задерживаем уже сформированный ответ статуса внутри одной карточки.
+        await rowB.click();
+        await city.waitFor();
+        const selfUrl = `${base}/${master}`;
+        let unblock!: () => void, captured!: () => void;
+        const hold = new Promise<void>(resolve => { unblock = resolve; });
+        const ready = new Promise<void>(resolve => { captured = resolve; });
+        await page.route(selfUrl, async (route: any) => {
+          const response = await route.fetch();
+          expect((await response.json()).work_cities).toEqual(['Каспийск']);
+          captured(); await hold; await route.fulfill({ response });
+        }, { times: 1 });
+        const statusDone = page.waitForEvent('requestfinished', (r: any) => r.url() === selfUrl && r.method() === 'PATCH' && 'is_active' in r.postDataJSON());
+        await page.locator('[data-mc-status="active"]').click();
+        await ready;
+        await city.selectOption('Москва');
+        const submitProfile = async () => {
+          const sent = page.waitForResponse((res: any) => res.url() === selfUrl && res.request().method() === 'PATCH');
+          await page.locator('#mcProfileForm [type="submit"]').click();
+          const body = (await sent).request().postDataJSON();
+          await page.waitForFunction(() => !document.querySelector<HTMLSelectElement>('#mcWorkCities')?.disabled && document.getElementById('mcProfileError')?.textContent === 'Сохранено ✓');
+          return body;
+        };
+        expect((await submitProfile()).work_cities).toEqual(['Москва']);
+        unblock(); await statusDone;
+        await page.locator('#mcNotes').fill('После смены статуса');
+        expect((await submitProfile()).work_cities).toEqual(['Москва']);
+        expect((await call(`/${master}`)).body.work_cities).toEqual(['Москва']);
         expect(errors).toEqual([]);
         await page.close();
       }

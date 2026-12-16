@@ -43,8 +43,10 @@ test('отказ автосохранения блокирует денежно�
 });
 test('keep графика сохраняет город, явное очищение записывает null',()=>{
  for (const [selected, expected] of [['keep','Каспийск'],['',null],['Москва','Москва']]) {
-  const days=new Map([['2026-12-10',{city:'Каспийск',saved:true}]]);
-  const ctx={schSelected:new Set(['m|2026-12-10']),scheduleByMaster:new Map([['m',days]]),document:{getElementById:()=>({value:selected})},renderSchedule(){},saveSchedule(){},schLastPick:null};
+  // Смена города с одного известного на другой требует предварительной очистки на сервере.
+  const city = selected === 'Москва' ? null : 'Каспийск';
+  const days=new Map([['2026-12-10',{city,saved:true,expected:{city,is_day_off:false}}]]);
+  const ctx={schSaving:false,scheduleCity:'',schSelected:new Set(['m|2026-12-10']),scheduleByMaster:new Map([['m',days]]),document:{getElementById:()=>({value:selected})},renderSchedule(){},saveSchedule(){},schLastPick:null};
   vm.runInNewContext(fn('schApplyToSelection',"\n  document.getElementById('schSelClear')")+"\nschApplyToSelection({start_time:'10:00',end_time:'20:00'});",ctx);
   assert.equal(days.get('2026-12-10').city,expected);
  }
