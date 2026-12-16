@@ -43,6 +43,8 @@ describe.skipIf(!enabled)('Города сотрудника: PostgreSQL + HTTP 
     const { default: router } = await import('../routes/masters');
     const { errorHandler } = await import('../middleware');
     const app = express(); app.use(express.json()); app.use('/api/salons/masters', router); app.use(errorHandler);
+    app.use('/api', (_req, res) => res.json({ items: [] }));
+    app.use(express.static('../frontend/dist'));
     server = app.listen(0, '127.0.0.1'); await new Promise<void>(resolve => server.once('listening', resolve));
     base = `http://127.0.0.1:${(server.address() as any).port}/api/salons/masters`;
   });
@@ -55,6 +57,160 @@ describe.skipIf(!enabled)('Города сотрудника: PostgreSQL + HTTP 
     if (pool) await pool.end();
     const db = await import('../db'); await db.pool.end();
   });
+
+  it.skipIf(!process.env.STAFF_CITIES_BROWSER)('built UI: legacy и выбор одного/обоих городов доступны на 1280/393', async () => {
+    const playwrightPath = process.env.SAMAYA_PLAYWRIGHT_PATH!;
+    const { chromium } = await import(playwrightPath);
+    const browser = await chromium.launch({ channel: 'chrome', headless: true });
+    try {
+      for (const width of [1280,393]) {
+        await pool.query(`DELETE FROM salons.masters WHERE company_id=$1 AND display_name='Повтор чтения'`, [company]);
+        await pool.query(`UPDATE salons.masters SET first_name='Анна',last_name='Тест',position='Врач',category='Врач',phone='+79990000000',email='fixture@example.test',work_cities=null WHERE id=$1`, [master]);
+        const page = await browser.newPage({ viewport: { width, height: 900 } });
+        page.setDefaultTimeout(3000);
+        await page.route('**/*', (route: any) => new URL(route.request().url()).origin === new URL(base).origin ? route.continue() : route.abort());
+        const writes: any[] = []; const reads: string[] = []; const errors: string[] = [];
+        page.on('request', (req: any) => {
+          if (req.url().startsWith(base + '/')) {
+            if (req.method() === 'PATCH') writes.push(req.postDataJSON());
+            if (req.method() === 'GET') reads.push(req.url());
+          }
+        });
+        page.on('dialog', (dialog: any) => { errors.push('native dialog: ' + dialog.type()); void dialog.dismiss(); });
+        page.on('pageerror', (error: Error) => errors.push(error.message));
+        const role = width === 393 ? 'admin' : 'owner';
+        const auth = await token(role);
+        await page.addInitScript(({ access, role }: { access: string; role: string }) => {
+          localStorage.setItem('access_token', access);
+          localStorage.setItem('user', JSON.stringify({ id: '30000000-0000-4000-8000-000000000001', role, full_name: 'Тест' }));
+        }, { access: auth, role });
+        await page.goto(base.replace('/api/salons/masters', '') + '/#masters', { waitUntil: 'domcontentloaded' });
+        await page.locator(`[data-master-id="${master}"]`).first().click();
+        await page.locator('#mcModal').waitFor({ state: 'visible' });
+        const city = page.locator('#mcProfileForm').getByLabel('Города работы', { exact: true });
+        expect(await city.count()).toBe(1);
+        expect(await city.inputValue()).toBe('');
+        expect(await city.locator('option').allTextContents()).toEqual(['Не указаны', 'Москва', 'Каспийск', 'Москва — Каспийск']);
+        await city.scrollIntoViewIfNeeded();
+        const box = await city.boundingBox();
+        expect(box.x).toBeGreaterThanOrEqual(0); expect(box.x + box.width).toBeLessThanOrEqual(width);
+        for (const [value, expected] of [['Москва', ['Москва']], ['both', ['Москва','Каспийск']], ['Каспийск',['Каспийск']], ['',null]] as const) {
+          await city.selectOption(value);
+          const readCount = reads.length;
+          const response = page.waitForResponse((r: any) => r.url().endsWith(`/api/salons/masters/${master}`) && r.request().method() === 'PATCH');
+          await page.locator('#mcProfileForm [type="submit"]').click();
+          expect((await response).status()).toBe(200);
+          expect(writes.at(-1)).toEqual({ first_name: 'Анна', last_name: 'Тест', position: 'Врач', category: 'Врач', phone: '+79990000000', email: 'fixture@example.test', notes: 'Не менять', provides_services: true, work_cities: expected });
+          await page.waitForFunction(() => document.getElementById('mcProfileError')?.textContent === 'Сохранено ✓');
+          expect(reads.length).toBe(readCount + 1);
+          expect((await call(`/${master}`)).body.work_cities).toEqual(expected);
+        }
+        let failure = 'pending';
+        let releasePatch!: () => void; let enteredPatch!: () => void;
+        const patchGate = new Promise<void>(resolve => { releasePatch = resolve; });
+        const patchEntered = new Promise<void>(resolve => { enteredPatch = resolve; });
+        await page.route(base + '/' + master, async (route: any) => {
+          if (route.request().method() === 'PATCH' && failure === 'pending') { enteredPatch(); await patchGate; }
+          if (route.request().method() === 'PATCH' && failure === 'patch') return route.fulfill({ status: 400, json: { error: 'fixture rejected' } });
+          if (route.request().method() === 'GET' && failure === 'read') return route.fulfill({ status: 503, json: { error: 'fixture readback unavailable' } });
+          return route.continue();
+        });
+        const beforePending = writes.length;
+        await page.locator('#mcProfileForm [type="submit"]').click();
+        await patchEntered;
+        const busy = await page.locator('#mcProfileForm [type="submit"]').isDisabled();
+        const cityBusy = await city.isDisabled();
+        await page.locator('#mcProfileForm').evaluate((form: HTMLFormElement) => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+        releasePatch();
+        expect(busy).toBe(true); expect(cityBusy).toBe(true);
+        await page.waitForFunction(() => document.getElementById('mcProfileError')?.textContent === 'Сохранено ✓');
+        expect(writes.length).toBe(beforePending + 1);
+        failure = 'patch';
+        await city.selectOption('both');
+        await page.locator('#mcProfileForm [type="submit"]').click();
+        await page.waitForFunction(() => document.getElementById('mcProfileError')?.textContent?.includes('fixture rejected'));
+        expect(await city.inputValue()).toBe('both');
+        expect(await page.locator('#mcProfileError').evaluate((el: HTMLElement) => el.style.color)).not.toBe('rgb(22, 163, 74)');
+        expect((await call(`/${master}`)).body.work_cities).toBeNull();
+        await page.waitForTimeout(1900);
+        expect(await page.locator('#mcProfileError').isVisible()).toBe(true);
+        failure = 'read';
+        await page.locator('#mcProfileForm [type="submit"]').click();
+        await page.waitForFunction(() => document.getElementById('mcProfileError')?.textContent?.includes('Не удалось подтвердить'));
+        expect(await city.inputValue()).toBe('both');
+        expect((await call(`/${master}`)).body.work_cities).toEqual(['Москва','Каспийск']);
+        failure = '';
+        await city.selectOption('');
+        await page.locator('#mcProfileForm [type="submit"]').click();
+        await page.waitForFunction(() => document.getElementById('mcProfileError')?.textContent === 'Сохранено ✓');
+        await city.selectOption('Москва');
+        await page.locator('#mcClose').click();
+        expect(await page.locator('#mcModal').isVisible()).toBe(true);
+        expect(await page.locator('#mcProfileDiscard').isVisible()).toBe(true);
+        await page.locator('#mcProfileKeep').click();
+        expect(await city.inputValue()).toBe('Москва');
+        await page.locator('[data-mc-tab="schedule"]').click();
+        await page.locator('[data-mc-tab="profile"]').click();
+        expect(await city.inputValue()).toBe('Москва');
+        const statusResponse = page.waitForResponse((r: any) => r.url().endsWith(`/api/salons/masters/${master}`) && r.request().method() === 'PATCH');
+        await page.locator('[data-mc-status="active"]').click();
+        await statusResponse;
+        expect(await city.inputValue()).toBe('Москва');
+        await page.locator('#mcClose').click();
+        await page.locator('#mcProfileDiscardConfirm').click();
+        expect(await page.locator('#mcModal').isVisible()).toBe(false);
+        expect((await call(`/${master}`)).body.work_cities).toBeNull();
+        await page.locator('#addMasterToggle').click();
+        await page.locator('#mDisplayName').fill('Новый сотрудник');
+        await page.locator('#mPosition').fill('Ассистент');
+        await page.locator('#mPhone').fill('+79990000001');
+        await page.locator('#mProvidesServices').uncheck();
+        const createCity = page.locator('#addMasterForm').getByLabel('Города работы', { exact: true });
+        expect(await createCity.count()).toBe(1);
+        expect(await createCity.inputValue()).toBe('');
+        await createCity.selectOption('both');
+        const createResponse = page.waitForResponse((r: any) => r.url().endsWith('/api/salons/masters') && r.request().method() === 'POST');
+        await page.locator('#addMasterForm [type="submit"]').click();
+        const createdResponse = await createResponse;
+        expect(createdResponse.request().postDataJSON()).toEqual({ display_name: 'Новый сотрудник', position: 'Ассистент', phone: '+79990000001', provides_services: false, work_cities: ['Москва','Каспийск'] });
+        expect(createdResponse.status()).toBe(201);
+        const created = await createdResponse.json();
+        await page.waitForFunction(() => !document.getElementById('addMasterBlock')?.hasAttribute('open'));
+        expect(reads.some(url => url.endsWith(`/${created.id}`))).toBe(true);
+        expect((await call(`/${created.id}`)).body).toMatchObject({ work_cities: ['Москва','Каспийск'], phone: '+79990000001', provides_services: false });
+        await page.locator('#addMasterToggle').click();
+        await page.locator('#mDisplayName').fill('Повтор чтения');
+        await createCity.selectOption('Каспийск');
+        let createFailure = 'post'; let postCount = 0;
+        await page.route(base, async (route: any) => {
+          if (route.request().method() === 'POST') {
+            postCount++;
+            if (createFailure === 'post') return route.fulfill({ status: 400, json: { error: 'fixture create rejected' } });
+          }
+          return route.continue();
+        });
+        await page.route(base + '/*', async (route: any) => {
+          if (route.request().method() === 'GET' && createFailure === 'read') return route.fulfill({ status: 503, json: { error: 'fixture create readback unavailable' } });
+          return route.continue();
+        });
+        await page.locator('#addMasterForm [type="submit"]').click();
+        await page.waitForFunction(() => document.getElementById('addMasterError')?.textContent?.includes('fixture create rejected'));
+        expect(await createCity.inputValue()).toBe('Каспийск');
+        createFailure = 'read';
+        await page.locator('#addMasterForm [type="submit"]').click();
+        await page.waitForFunction(() => document.getElementById('addMasterError')?.textContent?.includes('Не удалось подтвердить'));
+        expect(await createCity.inputValue()).toBe('Каспийск');
+        expect(postCount).toBe(2);
+        createFailure = '';
+        await page.locator('#addMasterForm [type="submit"]').click();
+        await page.waitForFunction(() => !document.getElementById('addMasterBlock')?.hasAttribute('open'));
+        expect(postCount).toBe(2);
+        expect((await pool.query(`SELECT work_cities FROM salons.masters WHERE display_name='Повтор чтения' AND company_id=$1`, [company])).rows).toEqual([{ work_cities: ['Каспийск'] }]);
+        expect(errors).toEqual([]);
+        await page.close();
+      }
+    } finally { await browser.close(); }
+  }, 30000);
 
   it('PATCH меняет города, отсутствие сохраняет, null очищает; прочие поля и услуги не меняются', async () => {
     await pool.query(`INSERT INTO salons.services(id,company_id,name) VALUES ('40000000-0000-4000-8000-000000000001',$1,'Услуга') ON CONFLICT DO NOTHING`, [company]);

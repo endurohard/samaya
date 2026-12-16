@@ -1945,15 +1945,25 @@ import {
   });
 
   // ===== Add master =====
+  let addMasterSaving = false;
+  let addMasterPending = null;
   els.addMasterToggle.addEventListener('click', () => {
+    if (addMasterSaving) return;
     els.addMasterBlock.open = !els.addMasterBlock.open;
   });
   els.addMasterCancel.addEventListener('click', () => {
+    if (addMasterSaving) return;
     els.addMasterBlock.open = false;
     els.addMasterForm.reset();
+    addMasterPending = null;
+    document.getElementById('addMasterError').hidden = true;
+    void loadMasters({ force: true });
   });
   els.addMasterForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (addMasterSaving) return;
+    const error = document.getElementById('addMasterError');
+    error.hidden = true;
     const fd = new FormData(els.addMasterForm);
     const body = { display_name: String(fd.get('display_name') || '').trim() };
     const position = String(fd.get('position') || '').trim();
@@ -1962,12 +1972,45 @@ import {
     if (phone) body.phone = phone;
     // Чекбокс: если снят — provides_services=false
     body.provides_services = document.getElementById('mProvidesServices').checked;
-    const { ok, data, status } = await apiCall('POST', '/api/salons/masters', body);
-    if (!ok) { toast(`Ошибка создания сотрудника: ${data?.error || status}`); return; }
-    els.addMasterForm.reset();
-    document.getElementById('mProvidesServices').checked = true; // reset checkbox
-    els.addMasterBlock.open = false;
-    await loadMasters();
+    const city = String(fd.get('work_cities') || '');
+    body.work_cities = city === 'both' ? ['Москва', 'Каспийск'] : city ? [city] : null;
+    if (addMasterPending && JSON.stringify(addMasterPending.body) !== JSON.stringify(body)) {
+      error.textContent = 'Сотрудник уже создан. Подтвердите прежние данные или отмените форму и откройте его в списке.';
+      error.hidden = false;
+      return;
+    }
+    const controls = [...els.addMasterForm.querySelectorAll('button, input, select')].map((el) => [el, el.disabled]);
+    addMasterSaving = true;
+    controls.forEach(([el]) => { el.disabled = true; });
+    try {
+      if (!addMasterPending) {
+        const { ok, data, status } = await apiCall('POST', '/api/salons/masters', body);
+        if (!ok) {
+          error.textContent = `Ошибка создания сотрудника: ${data?.error || status}`;
+          error.hidden = false;
+          return;
+        }
+        addMasterPending = { id: data.id, body };
+      }
+      const readback = await apiCall('GET', `/api/salons/masters/${addMasterPending.id}`);
+      if (!readback.ok || !addMasterPending.id || readback.data?.id !== addMasterPending.id ||
+          Object.entries(body).some(([key, value]) => JSON.stringify(readback.data[key]) !== JSON.stringify(value))) {
+        error.textContent = 'Не удалось подтвердить создание. Повторите проверку, не создавая сотрудника заново.';
+        error.hidden = false;
+        return;
+      }
+      addMasterPending = null;
+      els.addMasterForm.reset();
+      document.getElementById('mProvidesServices').checked = true;
+      els.addMasterBlock.open = false;
+      await loadMasters({ force: true });
+    } catch {
+      error.textContent = 'Не удалось подтвердить создание. Проверьте сотрудника в списке перед повтором.';
+      error.hidden = false;
+    } finally {
+      controls.forEach(([el, disabled]) => { el.disabled = disabled; });
+      addMasterSaving = false;
+    }
   });
 
   // ===== Journal (bookings) =====
@@ -13585,6 +13628,17 @@ function waAttachChatToClient(phoneDigits, row) {
   // 4 active tabs (Профиль/График/Услуги/Схемы ЗП) + 4 stub tabs (Phase 2/3).
   let mcCurrentMaster = null;
   let mcCurrentTab = 'profile';
+  let mcProfileClean = '';
+  let mcProfileMessageTimer = null;
+  let mcProfileSaving = false;
+
+  function mcProfileSnapshot() {
+    return JSON.stringify([...new FormData(document.getElementById('mcProfileForm')).entries()]);
+  }
+
+  function mcProfileDirty() {
+    return !!mcProfileClean && mcProfileSnapshot() !== mcProfileClean;
+  }
 
   async function openMasterCard(masterId) {
     const r = await apiCall('GET', `/api/salons/masters/${masterId}`);
@@ -13603,10 +13657,18 @@ function waAttachChatToClient(phoneDigits, row) {
     mcRenderHead();
   }
 
-  function closeMasterCard() {
+  function closeMasterCard(discard = false) {
+    if (mcProfileSaving) return;
+    if (discard !== true && mcProfileDirty()) {
+      mcSwitchTab('profile');
+      document.getElementById('mcProfileDiscard').hidden = false;
+      return;
+    }
     document.getElementById('mcBackdrop').hidden = true;
     document.getElementById('mcModal').hidden = true;
     mcCurrentMaster = null;
+    mcProfileClean = '';
+    document.getElementById('mcProfileDiscard').hidden = true;
     const errEl = document.getElementById('mcProfileError');
     if (errEl) errEl.hidden = true;
   }
@@ -13702,7 +13764,7 @@ function waAttachChatToClient(phoneDigits, row) {
       const panel = document.getElementById('mcPanel' + t.charAt(0).toUpperCase() + t.slice(1));
       if (panel) panel.hidden = (t !== tab);
     });
-    if (tab === 'profile') mcRenderProfile();
+    if (tab === 'profile' && !mcProfileDirty()) mcRenderProfile();
     if (tab === 'schedule') void mcLoadSchedule();
     if (tab === 'services') void mcLoadServices();
     if (tab === 'schemes') void mcLoadSchemes();
@@ -13905,6 +13967,8 @@ function waAttachChatToClient(phoneDigits, row) {
     set('mcPhone', m.phone);
     set('mcEmail', m.email);
     set('mcNotes', m.notes);
+    set('mcWorkCities', m.work_cities?.length === 2 ? 'both' : m.work_cities?.[0]);
+    document.getElementById('mcWorkCities').disabled = !['owner', 'admin'].includes(store.user?.role);
     const cb = document.getElementById('mcProvidesServices');
     if (cb) cb.checked = !!m.provides_services;
     // Status toggle
@@ -13913,12 +13977,16 @@ function waAttachChatToClient(phoneDigits, row) {
       const want = b.dataset.mcStatus === 'active';
       b.classList.toggle('active', want === isWorking);
     });
+    mcProfileClean = mcProfileSnapshot();
+    document.getElementById('mcProfileDiscard').hidden = true;
   }
 
   async function mcSaveProfile(e) {
     e.preventDefault();
-    if (!mcCurrentMaster) return;
+    if (!mcCurrentMaster || mcProfileSaving) return;
     const errEl = document.getElementById('mcProfileError');
+    clearTimeout(mcProfileMessageTimer);
+    errEl.style.color = ''; errEl.style.background = ''; errEl.style.borderColor = '';
     errEl.hidden = true;
     const get = (id) => document.getElementById(id)?.value?.trim() || '';
     const payload = {
@@ -13929,6 +13997,7 @@ function waAttachChatToClient(phoneDigits, row) {
       phone: get('mcPhone') || null,
       email: get('mcEmail') || null,
       notes: get('mcNotes') || null,
+      work_cities: get('mcWorkCities') === 'both' ? ['Москва', 'Каспийск'] : get('mcWorkCities') ? [get('mcWorkCities')] : null,
       provides_services: document.getElementById('mcProvidesServices').checked,
     };
     if (!payload.first_name) {
@@ -13940,22 +14009,46 @@ function waAttachChatToClient(phoneDigits, row) {
     if (!payload.category) {
       errEl.hidden = false; errEl.textContent = 'Выберите категорию'; return;
     }
-    const r = await apiCall('PATCH', `/api/salons/masters/${mcCurrentMaster.id}`, payload);
-    if (!r.ok) {
+    const masterId = mcCurrentMaster.id;
+    const submittedSnapshot = mcProfileSnapshot();
+    const controls = [...document.querySelectorAll('#mcModal button, #mcModal input, #mcModal select, #mcModal textarea')]
+      .map((el) => [el, el.disabled]);
+    mcProfileSaving = true;
+    controls.forEach(([el]) => { el.disabled = true; });
+    try {
+      const r = await apiCall('PATCH', `/api/salons/masters/${masterId}`, payload);
+      if (mcCurrentMaster?.id !== masterId) return;
+      if (!r.ok) {
+        errEl.hidden = false;
+        errEl.textContent = 'Ошибка: ' + (r.data?.error || r.status);
+        return;
+      }
+      const readback = await apiCall('GET', `/api/salons/masters/${masterId}`);
+      if (mcCurrentMaster?.id !== masterId) return;
+      if (!readback.ok || r.data?.id !== masterId || readback.data?.id !== masterId ||
+          Object.entries(payload).some(([key, value]) => JSON.stringify(readback.data[key]) !== JSON.stringify(value))) {
+        errEl.hidden = false;
+        errEl.textContent = 'Не удалось подтвердить сохранение. Введённые данные оставлены в форме.';
+        return;
+      }
+      mcCurrentMaster = readback.data;
+      mcProfileClean = submittedSnapshot;
+      mcRenderHead();
+      await loadMasters({ force: true });
+      // Успех показываем только после чтения сохранённого профиля.
+      errEl.style.color = '#16a34a'; errEl.style.background = '#f0fdf4'; errEl.style.borderColor = '#bbf7d0';
+      errEl.textContent = 'Сохранено ✓'; errEl.hidden = false;
+      mcProfileMessageTimer = setTimeout(() => {
+        errEl.hidden = true;
+        errEl.style.color = ''; errEl.style.background = ''; errEl.style.borderColor = '';
+      }, 1800);
+    } catch {
       errEl.hidden = false;
-      errEl.textContent = 'Ошибка: ' + (r.data?.error || r.status);
-      return;
+      errEl.textContent = 'Не удалось подтвердить сохранение. Введённые данные оставлены в форме.';
+    } finally {
+      controls.forEach(([el, disabled]) => { el.disabled = disabled; });
+      mcProfileSaving = false;
     }
-    mcCurrentMaster = r.data;
-    mcRenderHead();
-    await loadMasters();
-    // Лёгкий toast
-    errEl.style.color = '#16a34a'; errEl.style.background = '#f0fdf4'; errEl.style.borderColor = '#bbf7d0';
-    errEl.textContent = 'Сохранено ✓'; errEl.hidden = false;
-    setTimeout(() => {
-      errEl.hidden = true;
-      errEl.style.color = ''; errEl.style.background = ''; errEl.style.borderColor = '';
-    }, 1800);
   }
 
   async function mcDeleteMaster() {
@@ -13975,7 +14068,10 @@ function waAttachChatToClient(phoneDigits, row) {
     const r = await apiCall('PATCH', `/api/salons/masters/${mcCurrentMaster.id}`, payload);
     if (!r.ok) { toast('Ошибка: ' + (r.data?.error || r.status)); return; }
     mcCurrentMaster = r.data;
-    mcRenderProfile();
+    if (!mcProfileDirty()) mcRenderProfile();
+    else document.querySelectorAll('.mc-status-btn').forEach((button) => {
+      button.classList.toggle('active', (button.dataset.mcStatus === 'active') === active);
+    });
     await loadMasters();
   }
 
@@ -14136,6 +14232,10 @@ function waAttachChatToClient(phoneDigits, row) {
     if (e.target === backdrop) closeMasterCard(); // только по самому backdrop, не bubble
   });
   document.getElementById('mcProfileForm')?.addEventListener('submit', mcSaveProfile);
+  document.getElementById('mcProfileKeep')?.addEventListener('click', () => {
+    document.getElementById('mcProfileDiscard').hidden = true;
+  });
+  document.getElementById('mcProfileDiscardConfirm')?.addEventListener('click', () => closeMasterCard(true));
   document.getElementById('mcDelete')?.addEventListener('click', mcDeleteMaster);
   document.querySelectorAll('.mc-status-btn').forEach((b) => {
     b.addEventListener('click', () => mcSetStatus(b.dataset.mcStatus === 'active'));

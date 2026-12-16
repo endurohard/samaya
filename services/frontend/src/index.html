@@ -667,12 +667,21 @@
                     <label for="mPhone">Телефон</label>
                     <input id="mPhone" name="phone" type="text" placeholder="+7 900 000-00-00" />
                   </div>
+                  <div><label for="mWorkCities">Города работы</label>
+                    <select id="mWorkCities" name="work_cities">
+                      <option value="">Не указаны</option>
+                      <option value="Москва">Москва</option>
+                      <option value="Каспийск">Каспийск</option>
+                      <option value="both">Москва — Каспийск</option>
+                    </select>
+                  </div>
                 </div>
                 <label class="checkbox-row" style="margin-top:8px;">
                   <input type="checkbox" id="mProvidesServices" name="provides_services" checked />
                   <span>Оказывает услуги (мастер)</span>
                 </label>
                 <p class="hint" style="margin-top:6px;">Снимите галочку для менеджеров по продажам, администраторов и техничек.</p>
+                <div class="error" id="addMasterError" hidden></div>
                 <div class="form-actions" style="margin-top:12px;">
                   <button type="submit" class="btn-primary">Создать</button>
                   <button type="button" class="btn-ghost" id="addMasterCancel">Отмена</button>
@@ -4425,6 +4434,15 @@
                   </div>
                   <div><label for="mcPhone">Телефон</label><input id="mcPhone" name="phone" type="tel" placeholder="+7..." /></div>
                   <div><label for="mcEmail">Email</label><input id="mcEmail" name="email" type="email" placeholder="name@example.com" /></div>
+                  <div><label for="mcWorkCities">Города работы</label>
+                    <select id="mcWorkCities" name="work_cities">
+                      <option value="">Не указаны</option>
+                      <option value="Москва">Москва</option>
+                      <option value="Каспийск">Каспийск</option>
+                      <option value="both">Москва — Каспийск</option>
+                    </select>
+                    <p class="hint">Для выбора города новой записи; не меняет существующие смены и визиты.</p>
+                  </div>
                 </div>
                 <div style="margin-top: 12px;">
                   <label for="mcNotes">Сведения о сотруднике</label>
@@ -4435,6 +4453,13 @@
                   Оказывает услуги
                 </label>
                 <div class="error" id="mcProfileError" hidden></div>
+                <div class="error" id="mcProfileDiscard" hidden role="status">
+                  Есть несохранённые изменения профиля.
+                  <div class="form-actions">
+                    <button type="button" class="btn-ghost btn-sm" id="mcProfileKeep">Продолжить редактирование</button>
+                    <button type="button" class="btn-danger btn-sm" id="mcProfileDiscardConfirm">Не сохранять и закрыть</button>
+                  </div>
+                </div>
                 <div class="mc-actions">
                   <button type="button" class="btn-danger btn-sm" id="mcDelete">Удалить сотрудника</button>
                   <button type="submit" class="btn-primary">Сохранить профиль</button>
