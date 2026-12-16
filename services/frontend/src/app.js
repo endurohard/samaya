@@ -3697,23 +3697,41 @@ import {
     // На телефоне обычный focus уводил верх формы с нажатым временем за экран.
     if (els.addBookingForm) els.addBookingForm.scrollTop = 0;
     els.bClientSearch?.focus({ preventScroll: true });
-    // «Все города» не город. Только единственная реальная смена в этот момент
-    // позволяет заполнить его без догадки по сотруднику или соседней записи.
-    if (!document.getElementById('bCity').value) {
-      const cityReq = ++_bookingCityReq;
-      void apiCall('GET', `/api/salons/schedule/${encodeURIComponent(masterId)}?from=${encodeURIComponent(dateStr)}&to=${encodeURIComponent(dateStr)}`).then(response => {
-        if (cityReq !== _bookingCityReq || !isAddBookingOpen() || editingBookingId
-          || els.bMaster.value !== masterId || els.bDate.value !== dateStr
-          || document.getElementById('bCity').value) return;
-        const shifts = response.ok && Array.isArray(response.data?.items)
-          ? response.data.items.filter(item => item.work_date === dateStr) : [];
-        const shift = shifts.length === 1 ? shifts[0] : null;
-        if (!shift || shift.is_day_off || !['Москва', 'Каспийск'].includes(shift.city)
-          || !shift.start_time || !shift.end_time
-          || timeStr < shift.start_time.slice(0, 5) || timeStr >= shift.end_time.slice(0, 5)) return;
-        document.getElementById('bCity').value = shift.city;
-        void loadBookingSlots();
-      });
+    void refreshBookingCity();
+  }
+
+  async function refreshBookingCity() {
+    const cityReq = ++_bookingCityReq;
+    const city = document.getElementById('bCity');
+    const masterId = els.bMaster.value, date = els.bDate.value;
+    document.getElementById('bCityWarning')?.remove();
+    if (editingBookingId) return;
+    if (!bookingCityExplicit) city.value = '';
+    if (!masterId || !date) return;
+    const result = await apiCall('GET', `/api/salons/schedule/${encodeURIComponent(masterId)}?from=${date}&to=${date}`);
+    if (cityReq !== _bookingCityReq || !isAddBookingOpen() || editingBookingId
+      || els.bMaster.value !== masterId || els.bDate.value !== date) return;
+    if (!result.ok || !Array.isArray(result.data?.items)) return;
+    const shifts = result.data.items.filter(item => item.work_date === date);
+    const shift = shifts.length === 1 ? shifts[0] : null;
+    if (shift && !shift.is_day_off && !shift.city) {
+      const warning = document.createElement('p');
+      warning.id = 'bCityWarning';
+      warning.className = 'bk-slots-hint booking-only';
+      warning.hidden = addBookingMode === 'block';
+      warning.textContent = 'В смене не указан город. Укажите его в графике или обратитесь к администратору.';
+      if (canViewBookingSchedule()) appendScheduleLink(warning);
+      city.after(warning);
+      return;
+    }
+    // Фильтр журнала и ручной выбор (включая очистку во время GET) важнее подсказки.
+    if (bookingCityExplicit) return;
+    const profile = cachedMasters.find(m => m.id === masterId)?.work_cities;
+    const suggested = shift && !shift.is_day_off ? shift.city
+      : !shifts.length && Array.isArray(profile) && profile.length === 1 ? profile[0] : null;
+    if (['Москва', 'Каспийск'].includes(suggested)) {
+      city.value = suggested;
+      void loadBookingSlots();
     }
   }
 
@@ -3746,9 +3764,17 @@ import {
     }
     // Тот же фильтр, что и у колонок журнала: записать на сотрудника, которого
     // в журнале нет, значит потерять запись из виду.
+    const previousMaster = els.bMaster.value;
     els.bMaster.innerHTML = cachedMasters
       .filter(isJournalMaster)
       .map((m) => `<option value="${m.id}">${escapeHtml(m.display_name)}</option>`).join('');
+    // Поздняя загрузка списка не должна менять уже выбранного мастера и его город.
+    if (isAddBookingOpen() && !editingBookingId) {
+      if (previousMaster && Array.from(els.bMaster.options).some(option => option.value === previousMaster)) {
+        els.bMaster.value = previousMaster;
+      }
+      if (previousMaster !== els.bMaster.value) void refreshBookingCity();
+    }
     // Менеджеры: сотрудники с provides_services=false (не техничка) ИЛИ с должностью менеджер/администратор
     const managerPositions = ['менеджер', 'администратор'];
     const managers = cachedMasters.filter((m) => {
@@ -3972,6 +3998,7 @@ import {
   // Время выбирается только из подтверждённых сервером свободных окон.
   let _slotsReq = 0;
   let _bookingCityReq = 0;
+  let bookingCityExplicit = false;
   function bkSlotsBox() { return document.getElementById('bSlots'); }
   function bkSlotsMessage(html) {
     const box = bkSlotsBox();
@@ -3989,6 +4016,19 @@ import {
     return claims.role === 'owner' || (claims.role === 'admin' && hasPerm(claims.permissions, 'schedule.edit'));
   }
 
+  function canViewBookingSchedule() {
+    const claims = decodeJwt(store.access) || {};
+    return claims.role === 'owner' || hasPerm(claims.permissions, 'schedule.view');
+  }
+
+  function appendScheduleLink(container) {
+    const link = document.createElement('a');
+    link.href = '#schedule';
+    link.textContent = 'Открыть график';
+    link.addEventListener('click', () => closeAddBookingModal());
+    container?.append(' ', link);
+  }
+
   async function showBookingScheduleSetup({ masterId, date, reqId }) {
     const current = () => reqId === _slotsReq && els.bMaster.value === masterId && els.bDate.value === date;
     const addScheduleRetry = () => {
@@ -4000,22 +4040,16 @@ import {
       retry.addEventListener('click', () => {
         if (!current() || retry.disabled) return;
         retry.disabled = true;
+        void refreshBookingCity();
         void loadBookingSlots();
       });
       bkSlotsBox()?.append(' ', retry);
     };
-    const linkToSchedule = () => {
-      const link = document.createElement('a');
-      link.href = '#schedule';
-      link.textContent = 'Открыть график';
-      link.addEventListener('click', () => closeAddBookingModal());
-      bkSlotsBox()?.append(' ', link);
-    };
+    const linkToSchedule = () => appendScheduleLink(bkSlotsBox());
     if (!canSetBookingShift()) {
       bkSlotsMessage('Нет рабочей смены для выбранного города и даты. Обратитесь к администратору, чтобы проверить график.');
       addScheduleRetry();
-      const claims = decodeJwt(store.access) || {};
-      if (claims.role === 'owner' || hasPerm(claims.permissions, 'schedule.view')) linkToSchedule();
+      if (canViewBookingSchedule()) linkToSchedule();
       return;
     }
     bkSlotsMessage('Проверяем смену на выбранную дату…');
@@ -4284,8 +4318,8 @@ import {
     e.preventDefault();
   }, { passive: false });
 
-  document.getElementById('bCity')?.addEventListener('change', () => { ++_bookingCityReq; void loadBookingSlots(); });
-  els.bDate?.addEventListener('change', () => { ++_bookingCityReq; checkBookingOverlap(); void loadBookingSlots(); });
+  document.getElementById('bCity')?.addEventListener('change', () => { bookingCityExplicit = true; void loadBookingSlots(); });
+  els.bDate?.addEventListener('change', () => { void refreshBookingCity(); checkBookingOverlap(); void loadBookingSlots(); });
   els.bTime?.addEventListener('change', () => {
     if (els.bTime.value) els.bTime.dataset.preferred = els.bTime.value;
     updateBookingAvailability();
@@ -4294,9 +4328,8 @@ import {
     scrollSlotsToCurrent();
   });
   els.bMaster?.addEventListener('change', () => {
-    ++_bookingCityReq;
+    void refreshBookingCity();
     checkBookingOverlap();
-    void loadBookingSlots();
     // Перерисовываем строки услуг: у нового мастера свой набор процедур, и
     // выпадающий список обязан показать именно его. Уже выбранные услуги не
     // сбрасываем — менеджер мог сменить мастера на ту же процедуру, а молча
@@ -4964,6 +4997,8 @@ import {
     resetBookingForm();
     openAddBookingModal();
     if (svcRows.length === 0) addServiceRow();
+    els.bDate.value = els.journalDate.value || todayLocalISO();
+    void refreshBookingCity();
     setTimeout(() => els.bClientSearch?.focus(), 50);
   });
   els.addBookingCancel?.addEventListener('click', () => {
@@ -5027,6 +5062,8 @@ import {
     if (els.bTime) delete els.bTime.dataset.preferred;
     ++_slotsReq;
     ++_bookingCityReq;
+    document.getElementById('bCityWarning')?.remove();
+    bookingCityExplicit = Boolean(journalCity);
     document.getElementById('bCity').value = journalCity || '';
     // Иначе следующая «Новая запись» молча перезапишет ту, что правили до этого.
     editingBookingId = null;
