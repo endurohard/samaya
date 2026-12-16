@@ -3991,6 +3991,19 @@ import {
 
   async function showBookingScheduleSetup({ masterId, date, reqId }) {
     const current = () => reqId === _slotsReq && els.bMaster.value === masterId && els.bDate.value === date;
+    const addScheduleRetry = () => {
+      const retry = document.createElement('button');
+      retry.id = 'bScheduleRecheck';
+      retry.type = 'button';
+      retry.className = 'btn-secondary btn-sm';
+      retry.textContent = 'Проверить график ещё раз';
+      retry.addEventListener('click', () => {
+        if (!current() || retry.disabled) return;
+        retry.disabled = true;
+        void loadBookingSlots();
+      });
+      bkSlotsBox()?.append(' ', retry);
+    };
     const linkToSchedule = () => {
       const link = document.createElement('a');
       link.href = '#schedule';
@@ -4000,6 +4013,7 @@ import {
     };
     if (!canSetBookingShift()) {
       bkSlotsMessage('Нет рабочей смены для выбранного города и даты. Обратитесь к администратору, чтобы проверить график.');
+      addScheduleRetry();
       const claims = decodeJwt(store.access) || {};
       if (claims.role === 'owner' || hasPerm(claims.permissions, 'schedule.view')) linkToSchedule();
       return;
@@ -4011,6 +4025,7 @@ import {
     if (!current()) return;
     if (!result.ok || !Array.isArray(result.data?.items)) {
       bkSlotsMessage('Не удалось проверить график. Создание смены недоступно — повторите выбор даты или обратитесь к администратору.');
+      addScheduleRetry();
       linkToSchedule();
       return;
     }
@@ -4019,6 +4034,7 @@ import {
       bkSlotsMessage(shift.is_day_off
         ? `На эту дату в графике отмечен выходной${shift.city ? `: ${shift.city}` : ''}. Выходной сохранён. Для изменения откройте график.`
         : `На эту дату уже задана смена${shift.city ? `: ${shift.city}` : ''}. Проверьте город записи и график — существующая смена не изменена.`);
+      addScheduleRetry();
       linkToSchedule();
       return;
     }
@@ -4120,6 +4136,8 @@ import {
       }
     });
     bkSlotsBox()?.replaceChildren(panel);
+    updateBookingAvailability('Смена на эту дату не найдена в загруженном графике. Если её уже добавили, обновите проверку.');
+    addScheduleRetry();
     linkToSchedule();
   }
 
