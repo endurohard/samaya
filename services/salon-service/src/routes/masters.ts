@@ -12,7 +12,7 @@ router.get('/', async (req, res, next) => {
       `SELECT m.id, m.company_id, m.user_id, m.display_name, m.specialization,
               m.first_name, m.last_name, m.position, m.category,
               m.phone, m.email, m.notes, m.provides_services, m.in_commission_pool,
-              m.dismissed_at,
+              m.dismissed_at, m.work_cities,
               m.avatar_url, m.sort_order, m.is_active, m.created_at, m.updated_at,
               COALESCE(
                 json_agg(ms.service_id) FILTER (WHERE ms.service_id IS NOT NULL),
@@ -36,7 +36,7 @@ router.get('/:id', async (req, res, next) => {
       `SELECT m.id, m.company_id, m.user_id, m.display_name, m.specialization,
               m.first_name, m.last_name, m.position, m.category,
               m.phone, m.email, m.notes, m.provides_services, m.in_commission_pool,
-              m.dismissed_at,
+              m.dismissed_at, m.work_cities,
               m.avatar_url, m.sort_order, m.is_active, m.created_at, m.updated_at,
               COALESCE(
                 json_agg(ms.service_id) FILTER (WHERE ms.service_id IS NOT NULL),
@@ -65,6 +65,9 @@ const createSchema = z.object({
   phone: z.string().max(50).nullable().optional(),
   email: z.string().email().nullable().or(z.literal('')).optional(),
   notes: z.string().max(2000).nullable().optional(),
+  work_cities: z.array(z.enum(['Москва', 'Каспийск'])).min(1).max(2)
+    .refine((cities) => new Set(cities).size === cities.length, 'Города не должны повторяться')
+    .nullable().optional(),
   provides_services: z.boolean().optional(),
   in_commission_pool: z.boolean().optional(),
   avatar_url: z.string().url().nullable().or(z.literal('')).optional(),
@@ -87,8 +90,8 @@ router.post('/', requireRole(['owner', 'admin']), async (req, res, next) => {
          (company_id, user_id, display_name,
           first_name, last_name, position, category,
           specialization, phone, email, notes, provides_services,
-          avatar_url, sort_order)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+          avatar_url, sort_order, work_cities)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
        RETURNING *`,
       [
         req.auth!.company_id,
@@ -105,6 +108,7 @@ router.post('/', requireRole(['owner', 'admin']), async (req, res, next) => {
         input.provides_services ?? true,
         input.avatar_url === '' ? null : (input.avatar_url ?? null),
         input.sort_order ?? 0,
+        input.work_cities ?? null,
       ],
     );
     return res.status(201).json(rows[0]);
