@@ -128,8 +128,10 @@ const SERVICE_TOPICS = [
 export async function loadTemplates(companyId: string): Promise<Template[]> {
   const { rows } = await pool.query(
     `SELECT id, topic, title, matcher, body, autosend, enabled
-       FROM ai.reply_templates
+       FROM ai.reply_templates t
       WHERE company_id = $1
+        AND NOT EXISTS (SELECT 1 FROM ai.retired_services r WHERE r.company_id=t.company_id
+                        AND t.topic IN (r.zone_key,'price_' || r.zone_key))
         AND topic <> ALL ($2::text[])
       ORDER BY sort_order, title`,
     [companyId, SERVICE_TOPICS],

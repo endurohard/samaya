@@ -837,7 +837,8 @@ export async function saveDraft(threadId, draft, safe) {
   const r = await pool.query(
     `UPDATE instagram.threads
         SET ai_draft = $2, ai_draft_at = NOW(), ai_safe = $3, updated_at = NOW()
-      WHERE thread_id = $1 AND company_id = $4 AND ($2::text IS NOT NULL OR ai_draft IS NULL)`,
+      WHERE thread_id = $1 AND company_id = $4 AND ($2::text IS NOT NULL OR ai_draft IS NULL)
+        AND NOT ai.reply_is_unsafe($4,$2)`,
     [threadId, draft, safe, COMPANY_ID],
   );
   return r.rowCount;
@@ -857,7 +858,7 @@ export async function clearDraft(threadId) {
 export async function getDraft(threadId) {
   const r = await pool.query(
     `SELECT ai_draft, ai_draft_at, ai_safe FROM instagram.threads
-      WHERE thread_id = $1 AND company_id = $2`,
+      WHERE thread_id = $1 AND company_id = $2 AND NOT ai.reply_is_unsafe(company_id,ai_draft)`,
     [threadId, COMPANY_ID],
   );
   return r.rows[0] || null;
@@ -871,6 +872,7 @@ export async function pendingDrafts(limit = 50) {
        FROM instagram.threads t
        LEFT JOIN clients.clients c ON c.id = t.client_id
       WHERE t.company_id = $1 AND t.ai_draft IS NOT NULL
+        AND NOT ai.reply_is_unsafe(t.company_id,t.ai_draft)
       ORDER BY t.ai_draft_at DESC
       LIMIT $2`,
     [COMPANY_ID, limit],

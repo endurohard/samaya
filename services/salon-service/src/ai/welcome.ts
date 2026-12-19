@@ -38,8 +38,8 @@ export async function welcome(company:string, input:z.infer<typeof welcomeSchema
         AND t.enabled AND t.autosend AND w.approved_body=t.body
         AND NOT EXISTS (SELECT 1 FROM instagram.messages other
           WHERE other.company_id=w.company_id AND other.thread_id=$2 AND NOT (other.ig_id=ANY($3::text[]))
-            AND other.sent_at > (SELECT min(sent_at) FROM instagram.messages WHERE ig_id=ANY($3::text[]))
-                            - w.idle_days*interval '24 hours')
+            AND other.sent_at >= (SELECT min(sent_at) FROM instagram.messages WHERE company_id=w.company_id AND thread_id=$2 AND ig_id=ANY($3::text[]))
+                            - CASE WHEN other.from_me THEN interval '5 minutes' ELSE w.idle_days*interval '24 hours' END)
         AND NOT EXISTS (SELECT 1 FROM instagram.welcome_claims a WHERE a.company_id=w.company_id AND a.thread_id=$2
           AND a.claimed_at>clock_timestamp()-w.idle_days*interval '24 hours')
       FOR SHARE OF w,t,c,h`,[company,thread,ids]);

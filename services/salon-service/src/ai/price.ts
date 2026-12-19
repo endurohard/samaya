@@ -153,15 +153,6 @@ interface Zone {
 
 const ZONES: Zone[] = [
   {
-    key: 'chin', title: 'второй подбородок', byWeight: false,
-    flat: [150_000, 200_000],
-  },
-  {
-    key: 'contour_lift',
-    title: 'Contour Lift (средняя и нижняя треть, шея, Morpheus 8 и FaceTite)',
-    byWeight: false, flat: [300_000, 400_000],
-  },
-  {
     key: 'holka', title: 'холка', byWeight: false, flat: [200_000, 300_000],
     note: 'плечики в подарок 🎁',
   },
@@ -219,17 +210,11 @@ const ZONE_BY_KEY = new Map<ZoneKey, Zone>(ZONES.map(z => [z.key, z]));
 /**
  * Каталог зон с ценами: имя -> описание зоны.
  *
- * Прайс живёт в БД (`ai.price_zones` / `ai.price_steps`) и правится в
- * админке, а встроенный ZONES остаётся запасным: если таблица пуста или
- * недоступна, ассистент продолжает считать по последним известным ценам,
- * а не молчит на боевом вопросе.
- *
- * Гарантия «цену нельзя сочинить» от переезда не страдает: сумма
- * по-прежнему БЕРЁТСЯ ИЗ ТАБЛИЦЫ, просто таблица теперь редактируемая.
+ * Ответы клиентам используют только действующий каталог из БД.
  */
 export type ZoneCatalog = Map<ZoneKey, Zone>;
 
-/** Встроенный прайс — запасной вариант и источник переноса в БД. */
+/** Эталон для автономных проверок калькулятора, не резерв для ответов. */
 export const BUILTIN_ZONES: ZoneCatalog = ZONE_BY_KEY;
 
 /** Описание зоны для сборки каталога из строк БД. */
@@ -258,7 +243,7 @@ const ZONE_WORDS: { key: ZoneKey; words: string[]; generic?: string[] }[] = [
     words: ['круговая ног', 'ноги полностью', 'ног от колен', 'нога целиком', 'ляшк', 'ляжк', 'бедр', 'бедер', 'бёдер', 'бёдр', 'берда', 'берды'],
     generic: ['ног', 'ножк'],
   },
-  { key: 'chin', words: ['подбородок', 'подбородк', 'второй подбород', 'подборок', 'подбродо', 'подпород', 'подродк', 'овал лица', 'авал лица', 'брыл', 'брили', 'бриля', 'брилей'] },
+  { key: 'chin', words: ['подбородок', 'подбородк', 'второй подбород', 'подборок', 'подбродо', 'подпород', 'подродк', 'овал лица', 'овала лица', 'овалу лица', 'авал лица', 'брыл', 'брили', 'бриля', 'брилей'] },
   { key: 'holka', words: ['холк', 'загривок', 'вдовий горб', 'горбик'] },
   { key: 'arms', words: ['рук', 'ручк', 'предплеч', 'подмышк', 'под мышк'] },
   { key: 'belly', words: ['живот', 'жвот', 'пузо', 'эпигастр', 'фартук'] },
@@ -669,6 +654,7 @@ export function zonePrice(
   zone: ZoneKey, city: City, weight: number | null,
   catalog: ZoneCatalog = BUILTIN_ZONES,
 ): number | null {
+  if (zone === 'chin') return null;
   const z = catalog.get(zone);
   if (!z) return null;
   const idx = city === 'kaspiysk' ? 0 : 1;
@@ -791,7 +777,7 @@ export function buildQuote(opts: {
   const lines: QuoteLine[] = [];
   for (const zone of opts.zones) {
     const price = zonePrice(zone, opts.city, opts.weight, catalog);
-    if (price == null) continue;
+    if (price == null || !Number.isFinite(price) || price <= 0) return null;
     const z = catalog.get(zone)!;
     lines.push({ zone, title: z.title, price, note: z.note });
   }
@@ -857,11 +843,13 @@ export function renderPrices(body: string, catalog: ZoneCatalog): string {
   return String(body || '').replace(
     /\{цена:([a-z_]+)(?::(каспийск|москва))?\}/gi,
     (whole, key: string, city?: string) => {
+      if (key === 'chin') return whole;
       const z = catalog.get(key as ZoneKey);
       // Весовую зону в шаблон подставить нельзя: у неё нет одной суммы,
       // цена зависит от веса клиента. Такой вопрос ведёт опросник.
-      if (!z || z.byWeight || !z.flat) return whole;
+      if (!z || z.byWeight || !z.flat || z.flat.some(v => !Number.isFinite(v) || v <= 0)) return whole;
       const [kas, msk] = z.flat;
+      if (!city && key === 'contour_lift') return `Каспийск — ${formatMoney(kas)} / Москва — ${formatMoney(msk)}`;
       if (!city) return `${formatMoney(kas)} / ${formatMoney(msk)}`;
       return formatMoney(city.toLowerCase() === 'москва' ? msk : kas);
     },

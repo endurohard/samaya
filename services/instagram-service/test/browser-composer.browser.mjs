@@ -10,7 +10,10 @@ import puppeteer from 'puppeteer-core';
 process.env.DEFAULT_COMPANY_ID = 'chrome-fixture';
 let testMode = false;
 mock.module('pg', { defaultExport: { Pool: class {
-  async query(sql) { return { rows: sql.includes('channel_settings') ? [{ test_mode: testMode, test_users: [] }] : [{ username: 'client' }] }; }
+  async query(sql) {
+    if (sql.includes('ai.reply_is_unsafe')) return { rows: [] };
+    return { rows: sql.includes('channel_settings') ? [{ test_mode: testMode, test_users: [] }] : [{ username: 'client' }] };
+  }
 } } });
 process.env.INSTAGRAM_TEST_MODE = 'false';
 process.env.INSTAGRAM_ALLOWLIST = '';

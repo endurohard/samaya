@@ -70,8 +70,8 @@ check('118 → 700 000', zonePrice('waist', 'moscow', 118), 700_000);
 check('119 → 800 000', zonePrice('waist', 'moscow', 119), 800_000);
 
 console.log('— фиксированные цены —');
-check('подбородок Каспийск', zonePrice('chin', 'kaspiysk', null), 150_000);
-check('подбородок Москва', zonePrice('chin', 'moscow', null), 200_000);
+check('подбородок Каспийск', zonePrice('chin', 'kaspiysk', null), null);
+check('подбородок Москва', zonePrice('chin', 'moscow', null), null);
 check('круговая ног Москва', zonePrice('legs_circular', 'moscow', null), 800_000);
 check('лобок одинаков', zonePrice('pubis', 'moscow', null), 200_000);
 check('голень Москва', zonePrice('shin', 'moscow', null), 600_000);
@@ -98,15 +98,13 @@ check('живот с лобком = 400 000 + 50 000',
   q3?.text.includes('450 000 ₽'), true);
 
 const q4 = buildQuote({ city: 'moscow', weight: 80, zones: ['belly', 'chin'] });
-check('две зоны: есть итого', q4?.text.includes('Итого'), true);
-check('две зоны: сумма 400 000 + 200 000',
-  q4?.text.includes('600 000 ₽'), true);
+check('снятая зона исключает частичную сумму', q4, null);
 
 const q5 = buildQuote({ city: 'moscow', weight: null, zones: ['belly'] });
 check('живот без веса — нельзя посчитать', q5, null);
 
 const q6 = buildQuote({ city: 'moscow', weight: null, zones: ['chin'] });
-check('подбородок без веса — можно', q6?.text.includes('200 000 ₽'), true);
+check('снятая услуга не рассчитывается', q6, null);
 
 console.log('— разбор шаблона вопросов —');
 const TPL = `Здравствуйте 🌹
@@ -175,8 +173,8 @@ console.log('— прайс из каталога (правка цен в адм
 // Каталог той же формы, что строит loadZoneCatalog из БД: проверяем, что
 // подменённая цена доезжает до текста ответа, а встроенная не побеждает.
 const custom: ZoneCatalog = new Map(BUILTIN_ZONES);
-custom.set('chin', {
-  key: 'chin', title: 'подбородок (новый прайс)', byWeight: false,
+custom.set('holka', {
+  key: 'holka', title: 'холка (новый прайс)', byWeight: false,
   flat: [111_000, 222_000],
 });
 custom.set('belly', {
@@ -188,36 +186,36 @@ custom.set('belly', {
 });
 
 check('фикс. цена из каталога (Каспийск)',
-  zonePrice('chin', 'kaspiysk', null, custom), 111_000);
+  zonePrice('holka', 'kaspiysk', null, custom), 111_000);
 check('фикс. цена из каталога (Москва)',
-  zonePrice('chin', 'moscow', null, custom), 222_000);
+  zonePrice('holka', 'moscow', null, custom), 222_000);
 check('ступень из каталога: 70 кг', zonePrice('belly', 'moscow', 70, custom), 20_000);
 check('ступень из каталога: 120 кг', zonePrice('belly', 'moscow', 120, custom), 40_000);
-check('встроенный прайс не подменён', zonePrice('chin', 'kaspiysk', null), 150_000);
+check('встроенный прайс не подменён', zonePrice('chin', 'kaspiysk', null), null);
 
 const qc = buildQuote({ city: 'moscow', weight: 70, zones: ['belly'], catalog: custom });
 check('ответ собран по каталогу', qc?.text.includes('20 000 ₽'), true);
 check('название зоны из каталога',
-  zoneTitle('chin', custom), 'подбородок (новый прайс)');
+  zoneTitle('holka', custom), 'холка (новый прайс)');
 
 // Зона, выключенная в админке, из каталога исчезает: считать её нечем, и
 // вопрос обязан уйти администратору, а не получить цену из кода.
 const without: ZoneCatalog = new Map(BUILTIN_ZONES);
-without.delete('chin');
+without.delete('holka');
 check('выключенная зона не считается',
-  zonePrice('chin', 'moscow', null, without), null);
+  zonePrice('holka', 'moscow', null, without), null);
 check('нужен ли вес — по каталогу',
-  weightNeeded(['chin'], custom), false);
+  weightNeeded(['holka'], custom), false);
 
 console.log('— подстановка цен в текст шаблона —');
 check('цена по городу',
-  renderPrices('Каспийск — {цена:chin:каспийск}', custom), 'Каспийск — 111 000 ₽');
+  renderPrices('Каспийск — {цена:holka:каспийск}', custom), 'Каспийск — 111 000 ₽');
 check('цена по второму городу',
-  renderPrices('Москва — {цена:chin:москва}', custom), 'Москва — 222 000 ₽');
+  renderPrices('Москва — {цена:holka:москва}', custom), 'Москва — 222 000 ₽');
 check('обе цены без указания города',
-  renderPrices('{цена:chin}', custom), '111 000 ₽ / 222 000 ₽');
+  renderPrices('{цена:holka}', custom), '111 000 ₽ / 222 000 ₽');
 check('две метки в одной строке',
-  renderPrices('{цена:chin:каспийск} и {цена:galife:москва}', custom),
+  renderPrices('{цена:holka:каспийск} и {цена:galife:москва}', custom),
   '111 000 ₽ и 300 000 ₽');
 
 // Весовую зону подставить нельзя — у неё нет одной суммы. Метка остаётся

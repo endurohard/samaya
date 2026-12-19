@@ -45,8 +45,8 @@ describe('/reply: политика шаблонов', () => {
     return json.mock.calls[0][0];
   }
   it('плюс после доставленного приглашения даёт Contour Lift только черновиком при autosend=false', async () => {
-    mocks.query.mockResolvedValue({ rows: [{ topic: 'price_chin', action: 'sent',
-      reply: 'Если хотите узнать подробнее о Contour Lift— оставьте «+», и мы расскажем 🤍', delivered: true }] });
+    mocks.query.mockImplementation(async sql => ({ rows: sql.includes('ai.reply_is_unsafe') ? [] : [{ topic: 'price_chin', action: 'sent',
+      reply: 'Если хотите узнать подробнее о Contour Lift— оставьте «+», и мы расскажем 🤍', delivered: true }] }));
     mocks.templates.mockResolvedValue([{ id: 'contour', topic: 'contour_lift', title: 'Contour Lift',
       body: 'Одобренный текст Contour Lift', enabled: true, autosend: false }]);
     const result = await reply('+');
@@ -56,8 +56,8 @@ describe('/reply: политика шаблонов', () => {
     expect(mocks.notify).toHaveBeenCalled();
   });
   it('плюс при удалённом целевом шаблоне не возвращается в старый ценовой опрос', async () => {
-    mocks.query.mockResolvedValue({ rows: [{ topic: 'price_chin', action: 'sent',
-      reply: 'Подробнее о Contour Lift — оставьте «+»', delivered: true }] });
+    mocks.query.mockImplementation(async sql => ({ rows: sql.includes('ai.reply_is_unsafe') ? [] : [{ topic: 'price_chin', action: 'sent',
+      reply: 'Подробнее о Contour Lift — оставьте «+»', delivered: true }] }));
     const result = await reply('+');
     expect(result).toMatchObject({ topic: 'contour_lift', action: 'draft', reply: null });
     expect(mocks.price).not.toHaveBeenCalled();
@@ -65,8 +65,8 @@ describe('/reply: политика шаблонов', () => {
   it.each([
     [false, true, 'skipped'], [false, false, 'skipped'], [true, true, 'sent'],
   ])('плюс соблюдает enabled=%s, autosend=%s', async (enabled, autosend, action) => {
-    mocks.query.mockResolvedValue({ rows: [{ topic: 'price_chin', action: 'sent',
-      reply: 'Подробнее о Contour Lift — оставьте «+»', delivered: true }] });
+    mocks.query.mockImplementation(async sql => ({ rows: sql.includes('ai.reply_is_unsafe') ? [] : [{ topic: 'price_chin', action: 'sent',
+      reply: 'Подробнее о Contour Lift — оставьте «+»', delivered: true }] }));
     mocks.templates.mockResolvedValue([{ id: 'contour', topic: 'contour_lift', title: 'Contour Lift',
       body: 'Одобренный текст Contour Lift', enabled, autosend }]);
     expect(await reply('+')).toMatchObject({ topic: 'contour_lift', action,

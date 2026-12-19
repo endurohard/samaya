@@ -1,8 +1,11 @@
+import { activePrices } from './fixtures/active-prices';
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 
 // Подменяем только хранилище: разбор реплик, переходы и прайс настоящие.
 const store = vi.hoisted(() => ({ row: null as any }));
 vi.mock('../db', () => ({ pool: { query: async (sql: string, p: any[]) => {
+  const price = activePrices(sql);
+  if (price) return price;
   if (sql.includes('FROM ai.price_dialog')) return { rows: store.row ? [{ ...store.row,
     fresh: Date.now() - store.row.updated_at.getTime() < 24 * 3600_000 }] : [] };
   if (sql.includes('INSERT INTO ai.price_dialog')) {

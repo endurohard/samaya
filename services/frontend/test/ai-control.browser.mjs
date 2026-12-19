@@ -56,10 +56,10 @@ try {
   assert.equal(await days.inputValue(),'7');
   await panel.getByLabel('Разрешить всем').tap();
   await days.fill('10');
-  await panel.getByLabel('Текст приветствия').fill('Добрый день!');
+  assert.equal(await panel.getByLabel('Текст приветствия').isEditable(),false);
   await button('Сохранить приветствие').tap();
   await panel.getByText('Текст утверждён',{exact:true}).waitFor();
-  assert.deepEqual(writes,[['PUT',{enabled:true,idle_days:10,body:'Добрый день!'}]]);
+  assert.deepEqual(writes,[['PUT',{enabled:true,idle_days:10,body:'Здравствуйте!'}]]);
   assert.equal(await days.inputValue(),'10');
   const service=panel.locator('.aic-row').filter({hasText:'Услуга А'});
   const retire=service.getByRole('button',{name:'Снять с продажи',exact:true});

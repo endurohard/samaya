@@ -16,6 +16,7 @@ import { claimWelcome } from './welcome.js';
 import { AUTO_REPLY_BLOCKED, transportAllowed } from './auto-reply-policy.js';
 import { pool } from './store.js';
 
+import { unsafeReply, UNSAFE_REPLY } from './reply-safety.js';
 const COMPANY_ID = process.env.DEFAULT_COMPANY_ID || '';
 // Строка, которую Meta присылает при подключении webhook. Её же владелец
 // вписывает в кабинете приложения — она не секрет, а взаимная сверка.
@@ -321,6 +322,7 @@ async function sendMessageOnce(recipientIgsid, text, opts) {
   const target = viaInstagramLogin ? 'me' : cred.igId;
   const url = `https://${cred.host}/${cred.version}/${target}/messages`;
   try {
+    if (await unsafeReply(wireText)) return UNSAFE_REPLY;
     // Склейка не получает исключения: после захвата остаётся обычный
     // транспортный допуск. Без него разрешён только точный одиночный текст.
     if (opts.prefix && (text !== wireText || !wireText.startsWith(opts.prefix.body)
@@ -328,6 +330,7 @@ async function sendMessageOnce(recipientIgsid, text, opts) {
     if (opts.welcome) {
       if (text !== wireText || !await claimWelcome(opts.welcome, recipientIgsid, wireText)) return AUTO_REPLY_BLOCKED;
     } else if (!(await transportAllowed({ kind: 'dm', id: recipientIgsid }, {
+
       ...opts, payload: { type: 'text', text: wireText }, consumeScenario: true,
     }))) return AUTO_REPLY_BLOCKED;
     const r = await fetch(url, {
@@ -448,7 +451,19 @@ export async function graphCall(method, relPath, { query = {}, body = null, cont
   if (!cred) return { ok: false, error: 'токен Instagram не сохранён (Настройки → Интеграции)' };
   const target = cred.host.includes('graph.instagram.com') ? 'me' : cred.igId;
   const p = String(relPath).replace(/^me(?=\/|$)/, target);
-  const qs = new URLSearchParams(query).toString();
+  const params = new URLSearchParams(query);
+  const qs = params.toString();
+  const content = [];
+  // Универсальный POST принимает и query.message (комментарии), и вложенные
+  // строки в JSON. Сравниваем значения, а не экранированное тело запроса.
+  function collect(value) {
+    if (typeof value === 'string') content.push(value);
+    else if (value && typeof value === 'object') Object.values(value).forEach(collect);
+  }
+  if (deliveryTarget) {
+    collect(body?.message);
+    for (const [key, value] of params) if (/^message$/i.test(key)) content.push(value);
+  }
   const url = `https://${cred.host}/${cred.version}/${p}${qs ? `?${qs}` : ''}`;
   const once = async () => {
     try {
@@ -456,6 +471,7 @@ export async function graphCall(method, relPath, { query = {}, body = null, cont
         && Object.keys(body).length === 2 && Object.keys(body.message).length === 1
         && typeof body.message.text === 'string' && !Object.keys(query).length
         ? { type: 'text', text: body.message.text } : null;
+      if (deliveryTarget && await unsafeReply(content.join('\n'))) return UNSAFE_REPLY;
       if (deliveryTarget && !(await transportAllowed(deliveryTarget,
         { context, beforeSend, scenario, payload, consumeScenario: true }))) return AUTO_REPLY_BLOCKED;
       const r = await fetch(url, {

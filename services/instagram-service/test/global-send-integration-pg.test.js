@@ -87,6 +87,11 @@ test('real PostgreSQL + C signer → B HTTP → A mandatory Graph policy', {
   }
   await db.query('RESET search_path');
   t.diagnostic(`Applied real init + ${migrations.length} main migrations through 086; no 087/outbox`);
+  // Общая проверка содержимого обязательна и для старого транспорта без outbox.
+  for (const name of (await fs.readdir(path.join(root,'database/migrations'))).filter(n => /^(092|094)_.*\.sql$/.test(n)).sort()) {
+    await db.query('RESET search_path');
+    await db.query(await fs.readFile(path.join(root,'database/migrations',name),'utf8'));
+  }
   process.env.DATABASE_URL = url.href;
   process.env.DEFAULT_COMPANY_ID = company;
   process.env.JWT_SECRET = 'D-integration-fixture-only-not-production';

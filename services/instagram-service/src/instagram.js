@@ -20,6 +20,7 @@
 //    нельзя смешивать в одном статусе, иначе сервис будет бесконечно
 //    переподнимать браузер на экране «подтвердите, что это вы».
 import puppeteer from 'puppeteer-core';
+import { unsafeReply, UNSAFE_REPLY } from './reply-safety.js';
 import { transportAllowed, isManualContext } from './auto-reply-policy.js';
 import fs from 'fs';
 import path from 'path';
@@ -52,6 +53,13 @@ const COMPOSE_SELECTORS = [
   'div[aria-label*="Message"][contenteditable="true"]',
 ];
 const COMPOSE_SELECTOR = COMPOSE_SELECTORS.join(', ');
+
+async function unsafeComposer(page, suffix = '') {
+  const input = await page.$(COMPOSE_SELECTOR);
+  if (!input) return false; // Страница входа: не передаём введённые данные в БД.
+  const previous = await input.evaluate(el => el.tagName === 'TEXTAREA' ? el.value : el.textContent);
+  return unsafeReply((previous || '') + suffix);
+}
 
 // Человеческая пауза. Нужна и между символами, и между действиями: ровный
 // машинный темп — первое, по чему Instagram опознаёт автоматизацию.
@@ -570,6 +578,7 @@ class InstagramManager {
       // Переносы строк в Direct отправляют сообщение, поэтому многострочный
       // текст склеиваем в абзацы через пробел, а не шлём Enter внутри текста.
       const flat = body.replace(/\s*\n+\s*/g, ' ').trim();
+      if (await unsafeReply((await readComposer()) + flat)) return UNSAFE_REPLY;
       let ownsComposer = !manual;
       let policyBlocked = false;
       try {
@@ -582,6 +591,7 @@ class InstagramManager {
         // допуск нужен у самого Enter; исключение даёт только capability,
         // а optional callback может лишь дополнительно запретить отправку.
         if (!matchesRecipient()
+            || await unsafeReply(await readComposer())
             || (opts.beforeSend && !(await opts.beforeSend()))
             || !(await transportAllowed({ kind: 'dm', id: threadId }, { context: opts.context }))
             // Await политики отдаёт управление: перед Enter снова связываем URL.
@@ -666,6 +676,7 @@ class InstagramManager {
     if (!this.page) throw new Error('страница не поднята');
     return this._enqueue(async () => {
       if (!(await transportAllowed({ kind: 'live', id: 'page' }, opts))) return { ok: false, blocked: true };
+      if (await unsafeComposer(this.page)) return UNSAFE_REPLY;
       await this.page.mouse.click(x, y);
       return { ok: true, x, y };
     });
@@ -675,10 +686,12 @@ class InstagramManager {
     if (!this.page) throw new Error('страница не поднята');
     return this._enqueue(async () => {
       if (!(await transportAllowed({ kind: 'live', id: 'page' }, opts))) return { ok: false, blocked: true };
+      if (await unsafeComposer(this.page, String(text))) return UNSAFE_REPLY;
       for (const ch of String(text)) {
         await this.page.keyboard.type(ch, { delay: 0 });
         await sleep(rnd(18, 60));
       }
+      if (pressEnter && await unsafeComposer(this.page)) return UNSAFE_REPLY;
       if (pressEnter) await this.page.keyboard.press('Enter');
       return { ok: true };
     });

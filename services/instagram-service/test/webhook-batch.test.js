@@ -30,6 +30,7 @@ mock.module('../src/store.js', {
     threadHasName: async () => true,
     threadUsername: async () => username,
     pool: { query: async sql => {
+    if (sql.includes('ai.reply_is_unsafe')) return { rows: [] };
     if (sql.includes('ai.channel_settings')) {
       if (policy instanceof Error) throw policy;
       return { rows: [{ test_mode: policy.testMode, test_users: policy.testUsers }] };
@@ -91,6 +92,18 @@ test('сообщения подряд дают один вопрос ассис�
   assert.deepEqual(asked, ['Москва\n65']);
   assert.deepEqual(calls.send, ['Ответ']);
   assert.deepEqual(calls.mark, ['Ответ']);
+});
+
+test('запрещённая цена из очереди не отправляет даже вступление и не попадает в черновики', async () => {
+  for (const action of ['sent', 'draft']) {
+    assistant = async () => ({ ok: true, action, topic: 'price_chin', reply: '{цена:chin}',
+      reply_parts: [{ type: 'text', text: 'Вступление' }] });
+    await handleMessages([msg('цена')]);
+    await settle();
+  }
+  assert.deepEqual(calls.send, []);
+  assert.deepEqual(calls.parts, []);
+  assert.deepEqual(calls.draft, []);
 });
 
 test('черновик ничего не отправляет клиенту, даже если пришли части', async () => {

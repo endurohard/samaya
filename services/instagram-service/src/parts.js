@@ -12,6 +12,7 @@
 // что и вложение, отправленное администратором из админки.
 import { AUTO_REPLY_BLOCKED, transportAllowed } from './auto-reply-policy.js';
 import { persistScenarioPart } from './scenario-delivery.js';
+import { unsafeReply, UNSAFE_REPLY } from './reply-safety.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -166,6 +167,8 @@ export async function sendParts(threadId, parts, clientId, opts = {}) {
   // provider_ids фиксируют принятие, persisted — только успешную запись в БД.
   // На ошибке это диагностика, а не разрешение продолжить сценарий или ACK.
   const accepted = opts.scenario ? { provider_ids: providerIds, receipts } : {};
+  const text = parts.flatMap(p => p.type === 'text' ? [p.text] : []).join('\n');
+  if (await unsafeReply(text)) return { ...UNSAFE_REPLY, sent, ...accepted };
   try {
     for (const p of parts) {
       if (sent) await sleep(rnd(1500, 3500));

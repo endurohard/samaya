@@ -39,9 +39,10 @@ test('Приветствие: webhook → очередь → salon → Graph →
   const backend=root;
   await db.query('RESET search_path');
   await db.query(await fsp.readFile(path.join(backend,'database/migrations/089_ai_template_scenarios.sql'),'utf8'));
-  await db.query(`CREATE TABLE ai.welcome_settings(company_id uuid PRIMARY KEY, enabled boolean, idle_days integer DEFAULT 7, approved_body text, updated_at timestamptz DEFAULT now(), updated_by uuid)`);
+  await db.query(await fsp.readFile(path.join(root,'database/migrations/092_ai_service_control.sql'),'utf8'));
   const migration=path.join(root,'database/migrations/093_instagram_welcome.sql');
   await db.query(await fsp.readFile(migration,'utf8'));
+  await db.query(await fsp.readFile(path.join(root,'database/migrations/094_ai_retired_replies.sql'),'utf8'));
   const company='00000000-0000-4000-8000-000000000091';
   process.env.DATABASE_URL=u.href;process.env.DEFAULT_COMPANY_ID=company;
   process.env.INTERNAL_TOKEN='scenario-local-only';process.env.TYPESAFE_API_KEY='fixture-only';
@@ -94,7 +95,7 @@ test('Приветствие: webhook → очередь → salon → Graph →
     await db.query(`DELETE FROM ai.welcome_settings`);
     await db.query('TRUNCATE instagram.welcome_claims');
     await db.query(`INSERT INTO ai.reply_templates(company_id,topic,title,matcher,body,enabled,autosend) VALUES($1,'greeting','Приветствие','Приветствие',$2,true,true)`,[company,hello]);
-    await db.query(`INSERT INTO ai.welcome_settings(company_id,enabled,approved_body) VALUES($1,true,$2)`,[company,hello]);
+    await db.query(`INSERT INTO ai.welcome_settings(company_id,enabled,approved_body,updated_by) VALUES($1,true,$2,gen_random_uuid())`,[company,hello]);
   }
   await t.test('вне списка — только приветствие, вопрос и черновик остаются',async()=>{
     await reset();await store.saveDraft('123','Черновик',false);
@@ -135,12 +136,17 @@ test('Приветствие: webhook → очередь → salon → Graph →
     await hours();await db.query("UPDATE ai.reply_templates SET body='Открыто' WHERE topic='hours'");
     await handleMessages([msg('faq','Хочу узнать стоимость лазерной липосакции 🌼')]);await drain();assert.deepEqual(texts(),['Открыто']);
   });
-  await t.test('пауза по переписке в обе стороны; границы и выключение',async()=>{
+  await t.test('пауза по входящим; границы и выключение',async()=>{
     for (const [days,idle,expected] of [[6,7,false],[8,7,true],[2,1,true],[364,365,false],[8,0,false],[400,366,false]]) {
-      await reset();await db.query('UPDATE ai.welcome_settings SET idle_days=$1',[idle]);
-      await store.saveMessages('123',[{from_me:true,body:'старое',stamp:new Date(Date.now()-days*86400000).toISOString()}]);
+      await reset();
+      if(idle<1||idle>365){await assert.rejects(db.query('UPDATE ai.welcome_settings SET idle_days=$1',[idle]),{code:'23514'});continue;}
+      await db.query('UPDATE ai.welcome_settings SET idle_days=$1',[idle]);
+      await store.saveMessages('123',[{mid:'prev',from_me:false,body:'старое',stamp:new Date(Date.now()-days*86400000).toISOString()}]);
       await handleMessages([msg('new')]);await drain();assert.deepEqual(texts(),expected?[hello]:[]);
     }
+    await reset();
+    await store.saveMessages('123',[{from_me:true,body:'старое',stamp:new Date(Date.now()-6*86400000).toISOString()}]);
+    await handleMessages([msg('after-outgoing')]);await drain();assert.deepEqual(texts(),[hello]);
     for(const sql of ['DELETE FROM ai.welcome_settings','DELETE FROM ai.channel_settings','UPDATE ai.welcome_settings SET enabled=false',
       'UPDATE ai.reply_templates SET enabled=false','UPDATE ai.reply_templates SET autosend=false',"UPDATE ai.reply_templates SET body='Подмена'"]) {
       await reset();await db.query(sql);await handleMessages([msg('new')]);await drain();assert.deepEqual(texts(),[],sql);

@@ -10,6 +10,7 @@ let notices = [], marks = [], cleared = 0;
 let policy, username, calls, onText, onUpload, onMedia;
 mock.module('../src/store.js', { namedExports: {
   pool: { query: async sql => {
+    if (sql.includes('ai.reply_is_unsafe')) return { rows: [] };
     if (sql.includes('ai.channel_settings')) {
       if (policy instanceof Error) throw policy;
       return { rows: [{ test_mode: policy.testMode, test_users: policy.testUsers }] };

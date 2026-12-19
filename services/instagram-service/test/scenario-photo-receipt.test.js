@@ -20,6 +20,7 @@ let posts, checks, persisted, persistFails;
 beforeEach(() => {
   posts = []; checks = []; persisted = []; persistFails = false;
   mock.method(pool, 'query', async (sql, params) => {
+    if (sql.includes('ai.reply_is_unsafe')) return { rows: [] };
     if (sql.includes('integration_credentials')) return { rows: [{ token: 'fixture', meta: { host: 'graph.instagram.com' } }] };
     if (sql.includes('INSERT INTO instagram.messages')) {
       if (persistFails) throw new Error('fixture DB persist unavailable');

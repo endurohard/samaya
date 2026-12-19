@@ -16,7 +16,7 @@ import {
   wantsPubisWithBelly, zoneTitle, CITY_TITLE,
   AskParts, parseAskTemplate, askOnlyNeeded, asksPriceAnew,
   QuoteTexts, parseQuoteTexts, DEFAULT_QUOTE_TEXTS,
-  ZoneCatalog, BUILTIN_ZONES, Zone, looksLikeServiceInterest, isPoliteOnly,
+  ZoneCatalog, Zone, looksLikeServiceInterest, isPoliteOnly,
   parseConfirmation,
 } from './price';
 
@@ -98,12 +98,7 @@ export async function isPriceDialogEnabled(companyId: string): Promise<boolean> 
 /**
  * Загрузить прайс из БД.
  *
- * Пустая или недоступная таблица — не повод молчать на вопросе о цене:
- * возвращаем встроенный прайс. Но причину пишем в лог, иначе «правлю цены
- * в админке, а ассистент называет старые» превратится в долгий поиск.
- *
- * Для Contour вызывающий код задаёт strict: отсутствие DB-каталога не
- * разрешает встроенную цену. Остальные услуги сохраняют прежний контракт.
+ * Пустой и недоступный прайс не разрешают ответ по старой цене.
  *
  * Зона с `by_weight`, у которой нет ни одной ступени, пропускается: иначе
  * `steps!.find` в zonePrice упадёт на боевом вопросе. Такая строка —
@@ -111,16 +106,18 @@ export async function isPriceDialogEnabled(companyId: string): Promise<boolean> 
  * считать зону отсутствующей (вопрос уйдёт администратору), а не ронять
  * весь ответ.
  */
-export async function loadZoneCatalog(companyId: string, strict = false): Promise<ZoneCatalog> {
+export async function loadZoneCatalog(companyId: string): Promise<ZoneCatalog> {
   try {
     const { rows: zrows } = await pool.query(
       `SELECT zone_key, title, by_weight, price_kaspiysk, price_moscow, note
-         FROM ai.price_zones
-        WHERE company_id = $1 AND enabled = true
+         FROM ai.price_zones z
+        WHERE company_id = $1 AND enabled = true AND zone_key <> 'chin'
+          AND NOT EXISTS (SELECT 1 FROM ai.retired_services r
+                           WHERE r.company_id = z.company_id AND r.zone_key = z.zone_key)
         ORDER BY sort_order, title`,
       [companyId],
     );
-    if (!zrows.length) return strict ? new Map() : BUILTIN_ZONES;
+    if (!zrows.length) return new Map();
 
     const { rows: srows } = await pool.query(
       `SELECT zone_key, max_weight, price_kaspiysk, price_moscow
@@ -160,10 +157,10 @@ export async function loadZoneCatalog(companyId: string, strict = false): Promis
         note: z.note ?? undefined,
       } as Zone);
     }
-    return catalog.size || strict ? catalog : BUILTIN_ZONES;
+    return catalog;
   } catch (e) {
     console.error('[AI][цена] прайс не прочитан:', (e as Error).message);
-    return strict ? new Map() : BUILTIN_ZONES;
+    return new Map();
   }
 }
 
@@ -523,14 +520,13 @@ export async function handleMessage(opts: {
 
   const newZones = parsePriceZones(text);
   const catalog = await loadZoneCatalog(companyId);
-  // Встроенный прайс остаётся совместимым с ручным калькулятором, но не
-  // разрешает авторасчёт замещённой услуги, в том числе из старого state.
-  const retired = (zone: ZoneKey) => zone === 'chin' || zone === 'contour_lift';
+  // Старый state не даёт права на частичный расчёт даже при пустом каталоге.
+  const retired = (zone: ZoneKey) => zone === 'chin' || zone === 'contour_lift' || !catalog.has(zone);
   const replacesRetired = prev.zones.some(retired) && newZones.length > 0;
-  if (newZones.some(retired) || (prev.zones.some(retired) && !newZones.length)) {
+  if (newZones.some(z => z === 'chin' || z === 'contour_lift') || (prev.zones.some(retired) && !newZones.length)) {
     return {
       kind: 'handover', reply: null,
-      reason: 'услуга заменена на Contour Lift — нужен выбор шаблона, не расчёт старой цены',
+      reason: 'услуга снята или недоступна — нужен выбор шаблона, не расчёт старой цены',
     };
   }
 

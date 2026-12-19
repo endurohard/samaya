@@ -14,6 +14,7 @@ import { autoReplyAllowed } from './auto-reply-policy.js';
 import { prepareWelcome, combineWelcome, topicStillEnabled } from './welcome.js';
 import { persistScenarioPart, confirmScenarioDelivery } from './scenario-delivery.js';
 import { sendParts } from './parts.js';
+import { unsafeReply } from './reply-safety.js';
 import { createThreadQueue, joinTexts } from './queue.js';
 
 const SALON_URL = process.env.SALON_SERVICE_URL || 'http://salon-service:3002';
@@ -310,6 +311,10 @@ async function answerBatch(threadId, batch) {
     if (greetingOnly || scenarioOnly || d.action !== 'sent') return;
   }
   if (d.action === 'skipped') return;
+
+  // Не начинаем вступление, если уже известен запрет на следующую часть.
+  const partsText = Array.isArray(d.reply_parts) ? d.reply_parts.flatMap(p => p.type === 'text' ? [p.text] : []) : [];
+  if (await unsafeReply([...partsText, d.reply].filter(Boolean).join('\n'), d.topic)) return;
 
   if (d.scenario_delivery) {
     // Dedicated configured flow: no legacy intro/state write, and no success

@@ -43,6 +43,10 @@ test('real PostgreSQL scenario issuer → authenticated authorize → actual Gra
   const backend=process.env.INSTAGRAM_SCENARIO_BACKEND_ROOT || root;
   await db.query('RESET search_path');
   await db.query(await fsp.readFile(path.join(backend,'database/migrations/089_ai_template_scenarios.sql'),'utf8'));
+  for (const name of (await fsp.readdir(path.join(backend,'database/migrations'))).filter(n => /^(092|094)_.*\.sql$/.test(n)).sort()) {
+    await db.query('RESET search_path');
+    await db.query(await fsp.readFile(path.join(backend,'database/migrations',name),'utf8'));
+  }
   const company='00000000-0000-4000-8000-000000000091';
   process.env.DATABASE_URL=u.href;process.env.DEFAULT_COMPANY_ID=company;
   process.env.INTERNAL_TOKEN='scenario-local-only';process.env.TYPESAFE_API_KEY='fixture-only';

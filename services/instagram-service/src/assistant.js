@@ -143,6 +143,8 @@ export async function prepareReply(history) {
   // Длина ответа. Direct технически примет и больше, но простыня от «живого
   // администратора» читается как бот сильнее любой формулировки.
   if (draft.length > 600) draft = draft.slice(0, 600).replace(/\s+\S*$/, '…');
+  const { unsafeReply, UNSAFE_REPLY } = await import('./reply-safety.js');
+  if (await unsafeReply(draft)) return { ...UNSAFE_REPLY, reason: UNSAFE_REPLY.error };
 
   return {
     ok: true,

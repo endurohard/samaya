@@ -13,6 +13,7 @@ let providerId='provider-1',persistFails=false,cleared=0;
 let decision={ok:true,action:'sent',reply:'approved',reply_in_parts:true,reply_parts:[{type:'text',text:'approved'}],scenario_delivery:{permit:'a'.repeat(64)}};
 mock.module('../src/store.js',{namedExports:{
   pool:{query:async(sql,params)=>{
+    if (sql.includes('ai.reply_is_unsafe')) return { rows: [] };
     if(sql.includes('integration_credentials'))return {rows:[{token:'fixture',meta:{host:'graph.instagram.com'}}]};
     if(sql.includes('ai.channel_settings'))return {rows:[{test_mode:true,test_users:[]}]};
     if(sql.includes('INSERT INTO instagram.messages')){if(persistFails)throw persistFails instanceof Error?persistFails:new Error('fixture persistence unavailable');persisted.push(params);return {rows:[{ig_id:params[0]}],rowCount:1};}

@@ -12,6 +12,7 @@ process.env.INSTAGRAM_SESSION_DIR = fileURLToPath(new URL('.', import.meta.url))
 let policy, db, page, ig, monitor, onType, onGoto, onPolicyRead;
 class MockPool {
   async query(sql, params) {
+    if (sql.startsWith('SELECT true AS blocked WHERE ai.reply_is_unsafe')) return { rows: /овал лица/i.test(params[1]) ? [{blocked:true}] : [] };
     if (sql.includes('FROM ai.channel_settings')) {
       db.policyReads++;
       await onPolicyRead();
@@ -438,6 +439,14 @@ test('browser egress: ручная отправка без callback не зав�
   assert.equal(db.policyReads, 0);
   assert.equal(db.clears, 0);
   assert.equal(monitor.stats.autosent, 0);
+});
+
+test('снятое предложение не отправляется из браузера, включая накопленный ручной текст', async () => {
+  page.composer = 'Овал лица';
+  assert.equal((await ig.sendToThread('123', ' 150 000 ₽', manual('123'))).blocked, true);
+  assert.equal((await ig.typeText(' 150 000 ₽', true, live())).blocked, true);
+  assert.equal((await ig.clickAt(10, 20, live())).blocked, true);
+  assert.deepEqual(page.sent, []);
 });
 
 test('composer: blocked auto → manual → allowed auto не переносит запрещённый текст', async () => {

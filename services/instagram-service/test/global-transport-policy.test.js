@@ -5,6 +5,7 @@ process.env.DEFAULT_COMPANY_ID = 'company-a';
 let policy, peers, comments, requests, credentialRead, networkFailure;
 mock.module('../src/store.js', { namedExports: {
   pool: { query: async (sql, params) => {
+    if (sql.includes('ai.reply_is_unsafe')) return { rows: [] };
     if (sql.includes('integration_credentials')) {
       await credentialRead(); return { rows: [{ token: 'fixture', meta: { host: 'graph.instagram.com' } }] };
     }

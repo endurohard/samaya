@@ -1,3 +1,4 @@
+import { activePrices } from './fixtures/active-prices';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => {
@@ -17,6 +18,7 @@ const template = (topic: string, extra: Partial<Template> = {}): Template => ({
   id: topic, topic, title: topic, matcher: `Тема ${topic}`, body: `DB ${topic}`,
   enabled: true, autosend: true, ...extra,
 });
+let priced: boolean;
 let templates: Template[];
 let state: Record<string, any>;
 let jev: ReturnType<typeof vi.fn>;
@@ -31,10 +33,13 @@ async function request(text: string) {
 }
 const writes = () => mocks.query.mock.calls.filter(([sql]) => /INSERT INTO ai.price_dialog/.test(sql));
 beforeEach(() => {
+  priced = false;
   vi.clearAllMocks();
   templates = ['liposakciya_ruk', 'contour_lift', 'price_belly', 'price_arms', 'booking', 'medical'].map(t => template(t));
   state = { fresh: true, zones: ['chin'], asked_at: new Date(), updated_at: new Date() };
   mocks.query.mockImplementation(async (sql: string, p: any[] = []) => {
+    const price = priced && activePrices(sql);
+    if (price) return price;
     if (sql.includes('FROM ai.reply_templates')) return { rows: templates.filter(t => sql.includes('topic <> ALL') ? !p[1].includes(t.topic) : t.topic === p[1]) };
     if (sql.includes('FROM ai.price_dialog')) return { rows: [state] };
     if (sql.includes('INSERT INTO ai.price_dialog')) state = {
@@ -49,6 +54,7 @@ afterEach(() => { vi.unstubAllGlobals(); });
 
 describe('подтверждение с активной зоной проходит Jev до безопасного fallback', () => {
   const pending = () => {
+    priced = true;
     state = { fresh: true, zones: ['belly'], confirm_asked_at: new Date(),
       prior_city: 'moscow', prior_weight: 70, updated_at: new Date() };
   };
@@ -134,6 +140,7 @@ describe('замещённая услуга не оживает из состо�
   it.each([
     ['живот', 'price_belly', 'belly'], ['ноги', 'liposakciya_ruk', 'legs_circular'], ['руки', 'price_arms', 'arms'],
   ])('явное новое намерение %s после chin остаётся рабочим', async (text, topic, zone) => {
+    priced = true;
     choose(topic);
     const result = await request(`${text} Москва 70`);
     expect(jev).toHaveBeenCalledTimes(1);

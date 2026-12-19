@@ -1,3 +1,4 @@
+import { checkedDecision, unsafeReply, unsafeReason } from '../ai/reply-safety';
 import { Router } from 'express';
 import express from 'express';
 import path from 'node:path';
@@ -257,7 +258,8 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
       });
     const classifiedDecision=configured?.legacy?configured.decision:undefined;
     if (configured && !configured.legacy) {
-      let d=configured.decision;
+      let d=await checkedDecision(companyId, configured.decision);
+      if (d.action !== 'sent') configured.delivery = undefined;
       const logId=await logDecision(companyId,d,{channel:ch,threadId:thread_id??null,incoming:text});
       if(configured.delivery) {
         if(!logId) {d={...d,action:'draft',reply:null,reason:'решение сценария не сохранено'};configured.delivery=undefined;}
@@ -283,8 +285,8 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
      * спросивший про внутреннюю поверхность бедра, получал схемы круговой
      * процедуры раньше, чем администратор успевал увидеть вопрос.
      */
-    const respond = async (d: Decision) => {
-      const intro: ReplyPart[] = thread_id && d.action === 'sent' && d.legsIntro
+    const prepareIntro = async (d: Decision): Promise<ReplyPart[]> => {
+      return thread_id && d.action === 'sent' && d.legsIntro
         ? await legsIntroFor({ companyId, channel: ch, threadId: thread_id, text, force: true })
           .catch((e) => {
             // Сбой вступления не должен превращаться в молчание: обычный
@@ -293,6 +295,8 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
             return [] as ReplyPart[];
           })
         : [];
+    };
+    const respond = async (d: Decision, intro: ReplyPart[]) => {
       // Фото в самом шаблоне («--- фото: имя», добавляются в админке).
       // Текстом их отправлять нельзя — клиент получил бы служебную строку.
       // Отправляемый ответ уходит частями в порядке шаблона, а в reply
@@ -473,6 +477,9 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
       const current = !scenarioUnavailable && await scenarioCurrent(scenario).catch(() => false);
       if (!current) d = { ...d, action:'draft', reply:null, reason:'текущий сценарий не подтверждён — нужен администратор' };
     }
+    // В журнал не должно попасть sent, если запрещена даже одна часть вступления.
+    const intro = await prepareIntro(d);
+    d = await checkedDecision(companyId, d, intro.flatMap(p => p.type === 'text' ? [p.text] : []));
     await logDecision(companyId, d, {
       channel: channel ?? 'instagram',
       threadId: thread_id ?? null,
@@ -520,7 +527,7 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
       });
     }
 
-    return await respond(d);
+    return await respond(d, d.action === 'sent' ? intro : []);
   } catch (e) { return next(e); }
 });
 
@@ -634,12 +641,16 @@ router.get('/shortcut/:code', serviceOrUser, async (req: ExpressRequest, res, ne
       p.type === 'text' ? { ...p, text: renderPrices(p.text, catalog) } : p
     ));
 
+    const text = rendered.flatMap(p => p.type === 'text' ? [p.text] : []).join('\n\n');
+    if (await unsafeReply(req.auth!.company_id, text, t.topic)) {
+      throw new HttpError(409, unsafeReason, 'unsafe_reply');
+    }
     return res.json({
       ok: true,
       topic: t.topic,
       title: t.title,
       // Текст для подстановки в поле ответа — все текстовые части подряд.
-      text: rendered.flatMap(p => (p.type === 'text' ? [p.text] : [])).join('\n\n'),
+      text,
       parts: rendered,
       images: rendered.filter(p => p.type === 'image').length,
       filled: !/^\(текст не заполнен/.test(String(t.body || '').trim()),
@@ -1102,7 +1113,7 @@ router.post('/try', manage, async (req: ExpressRequest, res, next) => {
     }).parse(req.body);
 
     const companyId = req.auth!.company_id;
-    const d = await contourCityDecision(companyId, text, await classify(companyId, text, client_name), client_name);
+    const d = await checkedDecision(companyId, await contourCityDecision(companyId, text, await classify(companyId, text, client_name), client_name));
 
     // Та же развилка, что в /reply: классификатор не понял тему, но
     // сообщение похоже на интерес к услуге — ведём в опросник цены.
@@ -1121,7 +1132,7 @@ router.post('/try', manage, async (req: ExpressRequest, res, next) => {
       // оставляла бы мусор в ai.price_dialog.
       await resetPriceState(companyId, 'try', tryThread).catch(() => {});
       if (out.kind !== 'none') {
-        const decision = priceOutcomeToDecision(out, d.ok ? d : undefined);
+        const decision = await checkedDecision(companyId, priceOutcomeToDecision(out, d.ok ? d : undefined));
         if (!pricePolicy.autosend && decision.action === 'sent') {
           decision.action = 'draft';
           decision.reason = 'автоотправка выключена — нужен администратор';

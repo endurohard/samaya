@@ -8,7 +8,7 @@ const CITY_ONLY = /^\s*(?:а\s+)?(?:в\s+)?(?:москв[ае]?|каспийск
 
 /** Меняем ровно один денежный токен, а не цифры в описании Morpheus 8. */
 export function renderContourCity(body: string, amount: number): string | null {
-  const money = /(?<![\d.,])\d+(?:[ .,\u00a0\u202f]\d{3})*\s*(?:₽|руб(?:лей|ля|ль)?\.?)(?![а-яё])/giu;
+  const money = /\{цена:contour_lift\}|(?<![\d.,])\d+(?:[ .,\u00a0\u202f]\d{3})*\s*(?:₽|руб(?:лей|ля|ль)?\.?)(?![а-яё])/giu;
   if ((body.match(money) ?? []).length !== 1) return null;
   return body.replace(money, `${amount.toLocaleString('ru-RU').replace(/\u00a0/g, ' ')} ₽`);
 }
@@ -25,7 +25,7 @@ export async function contourCityDecision(companyId: string, text: string, d: De
   const city = parseCity(text);
   if (!city) return { ...d, reply: (await loadAskParts(companyId)).city };
   // Для новой услуги встроенный прайс запрещён: отсутствие DB-цены — человек.
-  const zone = (await loadZoneCatalog(companyId, true)).get('contour_lift');
+  const zone = (await loadZoneCatalog(companyId)).get('contour_lift');
   const amount = zone?.flat?.[city === 'kaspiysk' ? 0 : 1];
   const reply = zone && !zone.byWeight && amount != null && Number.isFinite(amount) && amount > 0
     ? renderContourCity(d.template.body, amount) : null;

@@ -6,6 +6,7 @@ process.env.INSTAGRAM_AUTOREPLY = 'true';
 process.env.SALON_SERVICE_URL = 'http://salon.fixture';
 let posts, checks, credentialRead;
 mock.module('../src/store.js', { namedExports: { pool: { query: async sql => {
+  if (sql.includes('ai.reply_is_unsafe')) return { rows: [] };
   if (sql.includes('integration_credentials')) {
     await credentialRead(); return { rows: [{ token:'fixture', meta:{host:'graph.instagram.com'} }] };
   }

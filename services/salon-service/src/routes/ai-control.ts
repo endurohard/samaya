@@ -28,7 +28,7 @@ function matches(text:string,aliases:string[]) {
   const haystack=norm(text);
   return aliases.some(a=>haystack.includes(norm(a)));
 }
-const eligible=(t:any)=>!!(t?.enabled && t.autosend && t.body.trim() && !/---|\{цена:|\(текст не заполнен/i.test(t.body));
+const eligible=(t:any)=>!!(t?.enabled && t.autosend && t.body.trim() && t.body.length<=1000 && !/---|\{цена:|\(текст не заполнен/i.test(t.body));
 const survey=new Set((process.env.AI_LL_PRICE_TOPICS||'price_belly,price_arms,arms_interest,price_all_zones').split(',').map(s=>s.trim()));
 const parts=new Set(['legs_intro','legs_method','price_quote_texts']);
 router.get('/',requirePermission('ai.view','ai.manage'),async(req,res,next)=>{
@@ -53,7 +53,7 @@ router.get('/',requirePermission('ai.view','ai.manage'),async(req,res,next)=>{
       const links=ts.flatMap(t=>Object.entries({matcher:t.matcher,body:t.body,scenario:JSON.stringify(t.variants),title:t.title})
         .filter(([,v])=>v && (matches(v,aliases)||v.includes(`{цена:${z.zone_key}:`)))
         .map(([field])=>({topic:t.topic,title:t.title,field})));
-      return {...z,aliases,links,draft_count:drafts.filter(d=>matches(d.ai_draft,aliases)).length};
+      return {...z,aliases:z.aliases??[],links,draft_count:drafts.filter(d=>matches(d.ai_draft,aliases)).length};
     });
     const templates=ts.map(({topic,title,enabled,autosend,shortcut,variants})=>{
       const kind=parts.has(topic)?'part':topic==='holka_shoulders'?'manual':survey.has(topic)||topic==='liposakciya_ruk'?'survey':'direct';

@@ -1,3 +1,4 @@
+import { unsafeReply, unsafeReason } from './reply-safety';
 import { createHash, randomBytes } from 'node:crypto';
 import { pool } from '../db';
 import { classify, type Decision } from './classifier';
@@ -74,7 +75,7 @@ export async function configuredReply(args:{company:string;channel:string;thread
   const weight=parseWeight(text)??(continuing?flow.state.weight:null)??null;
   const zone=continuing && flow.state.expected==='zone' ? parsePriceZones(text)[0] : continuing ? flow.state.zone??null : null;
   const prices:{zone_key:string;city:string;weight:number|null;amount:number}[]=[];
-  const catalog=variant.steps.some(s=>s.type==='price')?await loadZoneCatalog(company,true):new Map();
+  const catalog=variant.steps.some(s=>s.type==='price')?await loadZoneCatalog(company):new Map();
   if (city==='unknown' && variant.steps.some(s=>s.type==='price')) {
     const cityQuestion=variant.steps.find(s=>s.type==='question'&&s.expected==='city'&&(s.after==='city'||s.after==='reply'));
     if(!cityQuestion) return blocked(d,'нет утверждённого вопроса города');
@@ -97,6 +98,7 @@ export async function configuredReply(args:{company:string;channel:string;thread
     if (after!=='auto') {cursor++;break;}
   }
   if (!parts.length) return blocked(d,'сценарий изменён');
+
   // В разрешённом сценарии меняем части ДО выпуска permit. Иначе точная
   // проверка payload и ACK не подтвердит доставленный вопрос.
   const request=welcomeSchema.safeParse({company_id:company,thread_id:thread,ids:args.welcomeIds});
@@ -115,6 +117,8 @@ export async function configuredReply(args:{company:string;channel:string;thread
       greeting={ids:request.data.ids,body};
     }
   }
+  const renderedText = parts.flatMap(p => p.type === 'text' ? [p.text] : []).join('\n\n');
+  if (await unsafeReply(company, renderedText, d.topic)) return blocked(d, unsafeReason);
   const permit=randomBytes(32).toString('hex');
   const payloads=await Promise.all(parts.map(async p=>p.type==='text'?p:{type:'photo',asset:p.asset,sha256:createHash('sha256').update(await assetBytes(p.asset)).digest('hex')}));
   const db=await pool.connect();
@@ -131,5 +135,5 @@ export async function configuredReply(args:{company:string;channel:string;thread
     VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8::jsonb,$13::jsonb,$9,$10,$11::jsonb,$12)`,[permit,company,channel,thread,config.template_id,config.version,variant.city,JSON.stringify(parts),owner.version,flowVersion,JSON.stringify({city:variant.city,resolved_city:city==='unknown'?null:city,cursor,after,expected,question,weight,zone,prices,greeting}),d.confidence,JSON.stringify(payloads)]);
     await db.query('COMMIT');
   } catch(e) {await db.query('ROLLBACK');throw e;} finally {db.release();}
-  return {decision:{...d,reply:parts.flatMap(p=>p.type==='text'?[p.text]:[]).join('\n\n')||null},parts,delivery:{permit}};
+  return {decision:{...d,reply:renderedText||null},parts,delivery:{permit}};
 }

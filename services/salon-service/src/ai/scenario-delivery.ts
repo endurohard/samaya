@@ -1,3 +1,4 @@
+import { unsafeReply } from './reply-safety';
 import { z } from 'zod';
 import type { PoolClient } from 'pg';
 import { isDeepStrictEqual } from 'node:util';
@@ -19,7 +20,7 @@ const ackSchema=identity.extend({parts:z.array(z.unknown()).min(1).max(40),provi
 async function current(db:PoolClient,company:string,p:any) {
   const latest=(await db.query('SELECT id::text,action,template_id FROM ai.reply_log WHERE company_id=$1 AND channel=$2 AND thread_id=$3 ORDER BY id DESC LIMIT 1',[company,p.channel,p.thread_id])).rows[0];
   if(!p.decision_log_id||latest?.id!==String(p.decision_log_id)||latest.action!=='sent'||latest.template_id!==p.template_id) throw deny();
-  const t=(await db.query('SELECT enabled,autosend FROM ai.reply_templates WHERE company_id=$1 AND id=$2 FOR SHARE',[company,p.template_id])).rows[0];
+  const t=(await db.query('SELECT enabled,autosend,topic FROM ai.reply_templates WHERE company_id=$1 AND id=$2 FOR SHARE',[company,p.template_id])).rows[0];
   const s=(await db.query('SELECT version,variants FROM ai.template_scenarios WHERE company_id=$1 AND template_id=$2 FOR SHARE',[company,p.template_id])).rows[0];
   const o=(await db.query(`SELECT version::text,NOT historical AND expires_at>clock_timestamp() AS active FROM ai.dialog_scenario
     WHERE company_id=$1 AND channel=$2 AND thread_id=$3 FOR UPDATE`,[company,p.channel,p.thread_id])).rows[0];
@@ -29,6 +30,8 @@ async function current(db:PoolClient,company:string,p:any) {
   const v=s?.variants?.find((x:any)=>x.city===p.city);
   if (!t?.enabled||!t.autosend||s?.version!==p.settings_version||!v||!o?.active||o.version!==String(p.owner_version)
     ||!Number.isFinite(p.confidence)||p.confidence<Number(process.env.AI_AUTO_CONFIDENCE||0.85)) throw deny();
+  const text = p.payloads.flatMap((part: {text?: string}) => part.text ? [part.text] : []).join('\n');
+  if (await unsafeReply(company, text, t.topic, db)) throw deny();
   const variant=variantSchema.parse(v);
   if(!variant.enabled||!variant.autosend) throw deny();
   const policy=(await db.query('SELECT test_mode,test_users FROM ai.channel_settings WHERE company_id=$1 AND channel=$2 FOR SHARE',[company,p.channel])).rows[0];
@@ -41,7 +44,9 @@ async function current(db:PoolClient,company:string,p:any) {
   const whitelisted=username.length>0&&users.includes(username);
   if(policy.test_mode&&!whitelisted&&!variant.test_exempt) throw deny();
   for(const price of p.next_state.prices??[]) {
-    const zone=(await db.query('SELECT by_weight,price_moscow,price_kaspiysk FROM ai.price_zones WHERE company_id=$1 AND zone_key=$2 AND enabled FOR SHARE',[company,price.zone_key])).rows[0];
+    const zone=(await db.query(`SELECT by_weight,price_moscow,price_kaspiysk FROM ai.price_zones
+      WHERE company_id=$1 AND zone_key=$2 AND enabled AND zone_key <> 'chin'
+        AND NOT EXISTS (SELECT FROM ai.retired_services WHERE company_id=$1 AND zone_key=$2) FOR SHARE`,[company,price.zone_key])).rows[0];
     if(!zone||!['moscow','kaspiysk'].includes(price.city)) throw deny();
     let row=zone;
     if(zone.by_weight) {

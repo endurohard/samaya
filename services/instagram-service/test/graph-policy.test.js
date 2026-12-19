@@ -5,6 +5,7 @@ process.env.DEFAULT_COMPANY_ID = 'graph-fixture';
 let allowed, requests, credentialRead, networkFailure;
 mock.module('../src/store.js', { namedExports: {
   pool: { query: async sql => {
+    if (sql.includes('ai.reply_is_unsafe')) return { rows: [] };
     if (sql.includes('integration_credentials')) { await credentialRead(); return { rows: [{ token: 'fixture', meta: { host: 'graph.instagram.com' } }] }; }
     if (sql.includes('channel_settings')) return { rows: [{ test_mode: !allowed, test_users: [] }] };
     return { rows: [{ username: 'client' }] };
