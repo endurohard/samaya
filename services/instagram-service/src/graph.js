@@ -422,7 +422,7 @@ export async function sendMediaMessage(recipientIgsid, file, kind = 'image', opt
  * Токен идёт заголовком, а не в адресе: адрес попадает в логи прокси и в
  * тексты ошибок. Сетевые сбои повторяются тем же порядком, что отправка.
  */
-export async function graphCall(method, relPath, { query = {}, body = null, context, beforeSend, commentId, scenario } = {}) {
+export async function graphCall(method, relPath, { query = {}, body = null, context, beforeSend, commentId, scenario, readSignal } = {}) {
   // Snapshot before any await: the policy and wire must see identical bytes.
   const wireBody = body ? JSON.stringify(body) : null;
   body = wireBody ? JSON.parse(wireBody) : null;
@@ -487,7 +487,7 @@ export async function graphCall(method, relPath, { query = {}, body = null, cont
           ...(body ? { 'Content-Type': 'application/json' } : {}),
         },
         ...(wireBody ? { body: wireBody } : {}),
-        signal: AbortSignal.timeout(20_000),
+        signal: verb === 'GET' && readSignal || AbortSignal.timeout(20_000),
         dispatcher,
       });
       const data = await r.json().catch(() => ({}));
@@ -502,7 +502,7 @@ export async function graphCall(method, relPath, { query = {}, body = null, cont
       return { ok: false, error: `сеть: ${e.cause?.code || e.message}` };
     }
   };
-  return scenario ? once() : withRetry(`Graph ${method} ${p.split('?')[0]}`, once);
+  return scenario || (verb === 'GET' && readSignal) ? once() : withRetry(`Graph ${method} ${p.split('?')[0]}`, once);
 }
 
 /**

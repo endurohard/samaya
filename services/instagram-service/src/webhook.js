@@ -304,14 +304,17 @@ async function answerBatch(threadId, batch) {
   if (batch.length > 1) console.log(`[IG][ии] ${threadId}: пачка из ${batch.length} сообщ.`);
 
   const scenarioOnly = batch.some(b => b.scenarioOnly) || !(await autoReplyAllowed(threadId));
-  const ids = AUTOREPLY && batch.every(b => b.inbound) ? batch.map(b => b.inbound) : undefined;
+  // Без подтверждения Meta не передаём разрешение даже встроенному приветствию сценария.
+  const prepared = AUTOREPLY && await prepareWelcome(threadId, batch);
+  const ids = prepared ? batch.map(b => b.inbound) : undefined;
   const d = text ? await askAssistant(text, threadId, who, scenarioOnly, ids) : { ok: true, action: 'skipped' };
   if (!d.ok) {
     console.warn(`[IG][ии] ${threadId}: ${d.reason}`);
     return;
   }
 
-  const welcome = AUTOREPLY && !d.scenario_delivery && await prepareWelcome(threadId, batch);
+  const welcome = !d.scenario_delivery && prepared;
+  if (!welcome && d.topic === 'greeting' && d.action === 'sent') return;
   const greetingOnly = welcome && d.reply === welcome.body && !d.reply_parts?.length;
   const prefix = welcome && !greetingOnly && !scenarioOnly && d.action === 'sent'
     && combineWelcome(d, welcome.body) ? welcome : null;

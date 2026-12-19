@@ -304,7 +304,8 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
       // остаётся чистый текст: для черновика, журнала и канала без частей.
       // Приветствие первого ответа: перед фото — отдельной частью, иначе —
       // в начале текста.
-      const greet = d.action === 'sent' && d.greeting ? d.greeting : null;
+      // В Instagram приветствие добавляет только webhook после проверки истории Meta.
+      const greet = ch !== 'instagram' && d.action === 'sent' && d.greeting ? d.greeting : null;
       const dReply = greet && !intro.length && d.reply ? `${greet}\n\n${d.reply}` : d.reply;
       const lead: ReplyPart[] = greet && intro.length ? [{ type: 'text', text: greet }, ...intro] : intro;
       const tplParts = dReply ? parseParts(dReply) : [];

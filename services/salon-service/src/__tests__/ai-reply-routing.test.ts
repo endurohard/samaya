@@ -165,9 +165,9 @@ describe('/reply: незавершённый опрос не перехваты�
 // сообщения. Материалы — часть ответа и уходят только вместе с ним.
 describe('/reply: вступление про ноги только вместе с отправленным ответом', () => {
   const INTRO = [{ type: 'image', asset: 'legs-zones-front' }, { type: 'text', text: 'Описание' }];
-  async function reply(text: string) {
+  async function reply(text: string, channel = 'instagram') {
     const json = vi.fn(); const next = vi.fn();
-    await replyHandler({ body: { text, thread_id: 'test', channel: 'instagram' }, auth: { company_id: 'test' } }, { json }, next);
+    await replyHandler({ body: { text, thread_id: 'test', channel }, auth: { company_id: 'test' } }, { json }, next);
     expect(next).not.toHaveBeenCalled();
     return json.mock.calls[0][0];
   }
@@ -212,13 +212,16 @@ describe('/reply: вступление про ноги только вместе
     expect(r.reply).toBe('Какой город?');
     expect(r.reply_parts).toEqual([]);
   });
-  it('первый ответ сразу с ценой: приветствие идёт ДО фото', async () => {
+  it('Instagram: цена и фото без отдельного приветствия опросника; в probe оно остаётся', async () => {
     mocks.collecting.mockResolvedValue(false);
     mocks.intro.mockResolvedValue(INTRO);
     mocks.price.mockResolvedValue({ ...LEGS_QUOTE, greeting: 'Здравствуйте 🌹' });
     mocks.classify.mockResolvedValue({ ok: true, topic: 'liposakciya_ruk',
       template: { id: 'price', enabled: true, autosend: true }, action: 'sent', confidence: 0.95, reply: 'Опрос' });
-    const r = await reply('Ноги Каспийск');
+    const ig = await reply('Ноги Каспийск');
+    expect(ig.reply_parts).toEqual(INTRO);
+    expect(ig.reply).toBe('Цена 700 000 ₽');
+    const r = await reply('Ноги Каспийск', 'probe');
     expect(r.reply_parts[0]).toEqual({ type: 'text', text: 'Здравствуйте 🌹' });
     expect(r.reply_parts.slice(1)).toEqual(INTRO);
     expect(r.reply).toBe('Цена 700 000 ₽');
@@ -230,13 +233,16 @@ describe('/reply: вступление про ноги только вместе
     expect(r.reply).toBe('Цена 700 000 ₽');
     expect(r.reply_parts).toEqual([]);
   });
-  it('первый ответ с ценой не про ноги: приветствие в начале текста', async () => {
+  it('Instagram: цена без повторного приветствия в начале текста; в probe оно остаётся', async () => {
     mocks.collecting.mockResolvedValue(false);
     mocks.price.mockResolvedValue({ kind: 'quote', reply: 'Холка — 200 000 ₽', reason: 'цена',
       state: { zones: ['holka'] }, greeting: 'Здравствуйте 🌹' });
     mocks.classify.mockResolvedValue({ ok: true, topic: 'liposakciya_ruk',
       template: { id: 'price', enabled: true, autosend: true }, action: 'sent', confidence: 0.95, reply: 'Опрос' });
-    const r = await reply('Холка Каспийск');
+    const ig = await reply('Холка Каспийск');
+    expect(ig.reply).toBe('Холка — 200 000 ₽');
+    expect(ig.reply_parts).toEqual([]);
+    const r = await reply('Холка Каспийск', 'probe');
     expect(r.reply).toBe('Здравствуйте 🌹\n\nХолка — 200 000 ₽');
     expect(r.reply_parts).toEqual([]);
   });

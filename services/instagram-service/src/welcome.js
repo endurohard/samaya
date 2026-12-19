@@ -1,3 +1,4 @@
+import { firstContact } from './first-contact.js';
 import { pool } from './store.js';
 
 // Создаётся только для сохранённых входящих webhook. Ни HTTP body,
@@ -23,6 +24,8 @@ export async function prepareWelcome(threadId, batch) {
   const input = { company_id: process.env.DEFAULT_COMPANY_ID, thread_id: threadId, ids: batch.map(b => b.inbound) };
   const body = await check(input);
   if (!body) return null;
+  const { graphCall } = await import('./graph.js');
+  if (!await firstContact(input.company_id, threadId, input.ids, graphCall)) return null;
   const context = Object.freeze({ body });
   snapshots.set(context, { ...input, body });
   return context;

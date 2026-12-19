@@ -65,11 +65,29 @@ test('Приветствие: webhook → очередь → salon → Graph →
   const base=`http://127.0.0.1:${server.address().port}`;process.env.SALON_SERVICE_URL=base;
   const store=await import('../src/store.js');t.after(()=>store.pool.end());
   let choice='hours',confidence=0.99;
+  let history='new', mids=[], historyRead=false;
   const nativeFetch=globalThis.fetch;const posts=[];let onProvider=async()=>{};
   globalThis.fetch=async(url,opts={})=>{
     const host=new URL(String(url)).hostname;
     if(host==='127.0.0.1')return nativeFetch(url,opts);
     if(host==='graph.instagram.com'){
+      if(opts.method==='GET') {
+        const u=new URL(String(url));
+        const reply=data=>({ok:true,status:200,json:async()=>data});
+        const older={id:'june',from:{id:'987'}};
+        if(u.pathname.endsWith('/messages')) {
+          historyRead=true;
+          if(u.searchParams.get('after')!=='cursor'||history==='unavailable')return reply({});
+          return reply({data:history==='paged'?[older]:[],paging:{next:'https://graph.instagram.com/more?after=cursor',cursors:{after:'cursor'}}});
+        }
+        if(!u.pathname.endsWith('/me/conversations')||u.searchParams.get('user_id')!=='123')return reply({});
+        const data=mids.map(id=>({id,from:{id:'123'}}));
+        if(history==='old')data.push(older);
+        if(history==='missing')data.pop();
+        if(history==='error')return {ok:false,status:403,json:async()=>({error:{code:10}})};
+        return reply({data:[{id:'thread',participants:{data:[{id:'987'},{id:history==='wrong'?'456':'123'}]},
+          messages:{data,paging:{next:'https://graph.instagram.com/thread/messages?after=cursor',cursors:{after:'cursor'}}}}]});
+      }
       posts.push(opts.body);const result=await onProvider();
       return {ok:true,status:200,json:async()=>result??({message_id:`provider-${posts.length}`})};
     }
@@ -80,14 +98,14 @@ test('Приветствие: webhook → очередь → salon → Graph →
   const {handleMessages,replyQueueSize}=await import('../src/webhook.js');
   const {parseWebhook,sendMessage}=await import('../src/graph.js');
   const hello='Здравствуйте! Рады вас видеть 💖 Подскажите, что вас интересует — услуга, стоимость или запись?';
-  const msg=(mid,text='Когда открыто?',timestamp=Date.now()-500)=>parseWebhook({entry:[{messaging:[{timestamp,sender:{id:'123'},recipient:{id:'987'},message:{mid,text}}]}]})[0];
+  const msg=(mid,text='Когда открыто?',timestamp=Date.now()-500)=>{if(mid)mids.push(mid);return parseWebhook({entry:[{messaging:[{timestamp,sender:{id:'123'},recipient:{id:'987'},message:{mid,text}}]}]})[0];};
   async function drain(){
     for(let n=0;n<500&&replyQueueSize();n++)await new Promise(r=>setTimeout(r,15));
     assert.equal(replyQueueSize(),0);
   }
   const texts=()=>posts.map(p=>JSON.parse(p).message.text);
   async function reset(){
-    posts.length=0;onProvider=async()=>{};process.env.DEFAULT_COMPANY_ID=company;
+    mids=[];history='new';historyRead=false;posts.length=0;onProvider=async()=>{};process.env.DEFAULT_COMPANY_ID=company;
     await db.query('TRUNCATE ai.scenario_flows,ai.scenario_deliveries,ai.template_scenarios,ai.dialog_scenario,ai.reply_log,instagram.messages,instagram.threads,ai.reply_templates CASCADE');
     await db.query(`INSERT INTO instagram.threads(thread_id,company_id,username) VALUES('123',$1,'outside')`,[company]);
     await db.query(`INSERT INTO ai.channel_settings(company_id,channel,test_mode,test_users) VALUES($1,'instagram',true,'{}') ON CONFLICT(company_id,channel) DO UPDATE SET test_mode=true,test_users='{}'`,[company]);
@@ -97,6 +115,20 @@ test('Приветствие: webhook → очередь → salon → Graph →
     await db.query(`INSERT INTO ai.reply_templates(company_id,topic,title,matcher,body,enabled,autosend) VALUES($1,'greeting','Приветствие','Приветствие',$2,true,true)`,[company,hello]);
     await db.query(`INSERT INTO ai.welcome_settings(company_id,enabled,approved_body,updated_by) VALUES($1,true,$2,gen_random_uuid())`,[company,hello]);
   }
+  for(const mode of ['old','paged','missing','wrong','error','unavailable']) {
+    await t.test(`CRM пустая, Meta не подтверждает первый контакт: ${mode}`,async()=>{
+      await reset();history=mode;
+      await handleMessages([msg('current')]);await drain();
+      assert.deepEqual(texts(),[]);
+      assert.equal((await db.query('SELECT * FROM instagram.welcome_claims')).rowCount,0);
+    });
+  }
+  await t.test('старая переписка: greeting Jev не обходит Meta, разрешённый ответ остаётся',async()=>{
+    await hours();choice='greeting';history='old';
+    await handleMessages([msg('g','Здравствуйте')]);await drain();assert.deepEqual(texts(),[]);
+    await hours();history='old';await handleMessages([msg('h')]);await drain();
+    assert.deepEqual(texts(),['Здравствуйте! Работаем ежедневно.']);
+  });
   await t.test('вне списка — только приветствие, вопрос и черновик остаются',async()=>{
     await reset();await store.saveDraft('123','Черновик',false);
     await handleMessages([msg('a')]);await drain();assert.deepEqual(texts(),[hello]);
@@ -151,15 +183,15 @@ test('Приветствие: webhook → очередь → salon → Graph →
     await db.query('DELETE FROM instagram.welcome_claims');
     assert.deepEqual(await context(),expected);
   });
-  for(const exempt of [false,true]) await t.test(`сценарий вне списка: test_exempt=${exempt}`,async()=>{
-    await reset();choice='scenario_fixture';
+  for(const [exempt,old] of [[false,false],[true,false],[true,true]]) await t.test(`сценарий вне списка: test_exempt=${exempt}, история=${old}`,async()=>{
+    await reset();choice='scenario_fixture';if(old) history='old';
     const template=(await db.query(`INSERT INTO ai.reply_templates(company_id,topic,title,matcher,body,enabled,autosend) VALUES($1,'scenario_fixture','Услуга','Услуга','Legacy',true,true) RETURNING id`,[company])).rows[0].id;
     const variants=[{city:'moscow',matcher:'Вопрос об услуге',enabled:true,autosend:true,test_exempt:exempt,
       steps:[{type:'text',text:'Здравствуйте! Услуга',after:'auto'},{type:'text',text:'Вторая часть',after:'stop'}]}];
     await db.query('INSERT INTO ai.template_scenarios(company_id,template_id,version,variants) VALUES($1,$2,1,$3::jsonb)',[company,template,JSON.stringify(variants)]);
     await handleMessages([msg('f','Расскажите об услуге в Москве')]);await drain();
     assert.equal((await db.query('SELECT topic FROM ai.reply_log')).rows[0].topic,choice);
-    assert.deepEqual(texts(),exempt?[hello+'\n\nУслуга','Вторая часть']:[hello]);
+    assert.deepEqual(texts(),exempt?[old?'Здравствуйте! Услуга':hello+'\n\nУслуга','Вторая часть']:[hello]);
     assert.equal((await db.query('SELECT * FROM ai.scenario_flows')).rowCount,exempt?1:0);
     if(!exempt) assert.equal((await db.query('SELECT * FROM ai.scenario_deliveries')).rowCount,0);
   });
@@ -178,7 +210,7 @@ test('Приветствие: webhook → очередь → salon → Graph →
       const transport=globalThis.fetch,events=[];
       globalThis.fetch=async(url,opts)=>{
         const {pathname,hostname}=new URL(url);
-        if(hostname==='graph.instagram.com') events.push('Graph');
+        if(hostname==='graph.instagram.com' && opts.method==='POST') events.push('Graph');
         const consume=pathname.endsWith('/scenario-authorize')&&JSON.parse(opts.body).consume;
         // Меняем прайс после предварительной проверки, перед расходованием permit.
         if(change&&consume) events.push((await db.query(`UPDATE ai.price_zones SET price_moscow=410000
@@ -272,6 +304,7 @@ test('Приветствие: webhook → очередь → salon → Graph →
       {mid,body:'Вопрос',stamp:new Date(start+(tie?0:i*1000)).toISOString()},
     ])));
     if(tie) await db.query('UPDATE instagram.messages SET created_at=sent_at');
+    mids=[tie&&batches[1].inbound<batches[0].inbound?'second':'first'];
     const tokens=await Promise.all(batches.map(b=>prepareWelcome('123',[b])));
     assert.equal(tokens.filter(Boolean).length,1);
     if(!tie) assert.ok(tokens[0]);
@@ -292,7 +325,7 @@ test('Приветствие: webhook → очередь → salon → Graph →
   });
   await t.test('конкурентный захват и подмена на реальном Graph sink',async()=>{
     const {prepareWelcome}=await import('../src/welcome.js');
-    await reset();const batch=[await store.saveMessages('123',[{mid:'a',body:'Вопрос',stamp:new Date().toISOString()}])];
+    await reset();mids=['a'];const batch=[await store.saveMessages('123',[{mid:'a',body:'Вопрос',stamp:new Date().toISOString()}])];
     const one=await prepareWelcome('123',batch),two=await prepareWelcome('123',batch);
     for(const [id,text,token] of [['123',hello+' чужой текст',one],['456',hello,one],['123',hello,{...one}]]) {
       assert.equal((await sendMessage(id,text,{welcome:token})).blocked,true);
@@ -304,7 +337,7 @@ test('Приветствие: webhook → очередь → salon → Graph →
     await reset();const query=store.pool.query.bind(store.pool);
     const hook=mock.method(store.pool,'query',async(sql,...rest)=>{
       const r=await query(sql,...rest);
-      if(sql.includes('integration_credentials'))await db.query("UPDATE ai.reply_templates SET body='Другой текст'");
+      if(historyRead && sql.includes('integration_credentials'))await db.query("UPDATE ai.reply_templates SET body='Другой текст'");
       return r;
     });
     try {await handleMessages([msg('a')]);await drain();assert.deepEqual(texts(),[]);}
@@ -319,7 +352,7 @@ test('Приветствие: webhook → очередь → salon → Graph →
       await hours();const query=store.pool.query.bind(store.pool);
       const hook=mock.method(store.pool,'query',async(statement,...params)=>{
         const r=await query(statement,...params);
-        if(statement.includes('integration_credentials'))await db.query(sql);
+        if(historyRead && statement.includes('integration_credentials'))await db.query(sql);
         return r;
       });
       try {await handleMessages([msg('revoke')]);await drain();assert.deepEqual(texts(),[]);}
