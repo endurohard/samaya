@@ -67,6 +67,8 @@ app.use('/api/salons/schedule-templates', authenticate, gate('schedule.view', 's
 app.use('/api/salons/integrations', integrationsRoutes);
 // ИИ-ассистент: шаблоны ответов и классификация тем. Роль проверяется
 // внутри роутера; /reply открыт для сервисов каналов по их JWT.
+import controlRoutes from './routes/ai-control';
+app.use('/api/salons/ai/control', authenticate, controlRoutes);
 app.use('/api/salons/ai', aiRoutes);
 
 app.use(errorHandler);
