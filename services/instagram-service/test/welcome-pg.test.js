@@ -223,56 +223,28 @@ test('Приветствие: webhook → очередь → salon → Graph →
     await hours();await db.query("UPDATE ai.reply_templates SET body='Открыто' WHERE topic='hours'");
     await handleMessages([msg('faq','Хочу узнать стоимость лазерной липосакции 🌼')]);await drain();assert.deepEqual(texts(),['Открыто']);
   });
-  await t.test('ровно 7 суток между входящими достаточно, за микросекунду до — нет',async()=>{
-    const {prepareWelcome}=await import('../src/welcome.js');
-    for(const early of [1,0]) {
+  await t.test('Старое обращение или исходящее исключает приветствие навсегда',async()=>{
+    for(const days of [1,7,8,400]) for(const from_me of [false,true]) {
       await reset();
-      const batch=[await store.saveMessages('123',[{mid:'now',body:'Вопрос',stamp:new Date().toISOString()}])];
-      await db.query(`INSERT INTO instagram.messages(ig_id,company_id,thread_id,from_me,body,sent_at)
-        SELECT 'prev',company_id,thread_id,false,'Раньше',sent_at-interval '168 hours'+$1::int*interval '1 microsecond'
-        FROM instagram.messages`,[early]);
-      assert.equal(Boolean(await prepareWelcome('123',batch)),early===0);
-      // После удаления истории та же граница должна работать по одному резерву.
-      await db.query(`INSERT INTO instagram.welcome_claims(company_id,thread_id,inbound_at,claimed_at)
-        SELECT company_id,thread_id,sent_at,sent_at+interval '1 minute' FROM instagram.messages WHERE ig_id='prev'`);
-      await db.query("DELETE FROM instagram.messages WHERE ig_id='prev'");
-      const token=await prepareWelcome('123',batch);
-      assert.equal(Boolean(token),early===0);
-      if(token) assert.ok((await sendMessage('123',hello,{welcome:token})).ok);
+      await db.query('UPDATE ai.welcome_settings SET idle_days=1');
+      await store.saveMessages('123',[{mid:'prev',from_me,body:'старое',stamp:new Date(Date.now()-days*86400000).toISOString()}]);
+      await handleMessages([msg('new')]);await drain();assert.deepEqual(texts(),[]);
     }
   });
-  await t.test('захват через минуту не сдвигает возврат через 7 суток и 30 секунд',async()=>{
-    const {prepareWelcome,claimWelcome}=await import('../src/welcome.js');
+  await t.test('Даже после удаления сообщений старое приветствие не повторяется',async()=>{
     await reset();
-    const now=Date.now()-2000;
-    const prev=new Date(now-7*86400000-30000);
-    await store.saveMessages('123',[{mid:'prev',body:'Первый',stamp:prev.toISOString()}]);
     await db.query(`INSERT INTO instagram.welcome_claims(company_id,thread_id,inbound_at,claimed_at)
-      SELECT company_id,thread_id,sent_at,sent_at+interval '1 minute' FROM instagram.messages`);
-    const batch=[await store.saveMessages('123',[{mid:'return',body:'Снова',stamp:new Date(now).toISOString()}])];
-    const tokens=await Promise.all([prepareWelcome('123',batch),prepareWelcome('123',batch)]);
-    assert.ok(tokens.every(Boolean));
-    const claims=await Promise.all(tokens.map(token=>claimWelcome(token,'123',hello)));
-    assert.equal(claims.filter(Boolean).length,1);
-    const saved=(await db.query('SELECT inbound_at,claimed_at FROM instagram.welcome_claims')).rows[0];
-    assert.equal(saved.inbound_at.getTime(),now);
-    assert.ok(saved.claimed_at>saved.inbound_at);
-    assert.equal(await prepareWelcome('123',batch),null);
-    await db.query('DELETE FROM instagram.messages');
-    const next=await store.saveMessages('123',[{mid:'next',body:'Ещё',stamp:new Date(now+1000).toISOString()}]);
-    assert.equal(await prepareWelcome('123',[next]),null);
+      VALUES ($1,'123',now()-interval '400 days',now()-interval '400 days')`,[company]);
+    await handleMessages([msg('again')]);await drain();assert.deepEqual(texts(),[]);
   });
-  await t.test('пауза по входящим; границы и выключение',async()=>{
-    for (const [days,idle,expected] of [[6,7,false],[8,7,true],[2,1,true],[364,365,false],[8,0,false],[400,366,false]]) {
-      await reset();
-      if(idle<1||idle>365){await assert.rejects(db.query('UPDATE ai.welcome_settings SET idle_days=$1',[idle]),{code:'23514'});continue;}
-      await db.query('UPDATE ai.welcome_settings SET idle_days=$1',[idle]);
-      await store.saveMessages('123',[{mid:'prev',from_me:false,body:'старое',stamp:new Date(Date.now()-days*86400000).toISOString()}]);
-      await handleMessages([msg('new')]);await drain();assert.deepEqual(texts(),expected?[hello]:[]);
-    }
-    await reset();
-    await store.saveMessages('123',[{from_me:true,body:'старое',stamp:new Date(Date.now()-6*86400000).toISOString()}]);
-    await handleMessages([msg('after-outgoing')]);await drain();assert.deepEqual(texts(),[hello]);
+  await t.test('Повторное обращение не запускает приветствие через год',async()=>{
+    await reset();await handleMessages([msg('first')]);await drain();
+    assert.deepEqual(texts(),[hello]);
+    await db.query(`UPDATE instagram.messages SET sent_at=sent_at-interval '1 year',created_at=created_at-interval '1 year'`);
+    await db.query(`UPDATE instagram.welcome_claims SET inbound_at=inbound_at-interval '1 year',claimed_at=claimed_at-interval '1 year'`);
+    await handleMessages([msg('return')]);await drain();assert.deepEqual(texts(),[hello]);
+  });
+  await t.test('Выключение приветствия и отзыв одобрения',async()=>{
     for(const sql of ['DELETE FROM ai.welcome_settings','DELETE FROM ai.channel_settings','UPDATE ai.welcome_settings SET enabled=false',
       'UPDATE ai.reply_templates SET enabled=false','UPDATE ai.reply_templates SET autosend=false',"UPDATE ai.reply_templates SET body='Подмена'"]) {
       await reset();await db.query(sql);await handleMessages([msg('new')]);await drain();assert.deepEqual(texts(),[],sql);

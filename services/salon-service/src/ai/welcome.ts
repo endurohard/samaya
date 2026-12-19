@@ -26,7 +26,7 @@ export async function welcome(company:string, input:z.infer<typeof welcomeSchema
   const db = tx ?? await pool.connect();
   try {
     if (!tx) await db.query('BEGIN');
-    const result = await db.query(`SELECT t.body,w.idle_days,c.test_users,c.test_mode,
+    const result = await db.query(`SELECT t.body,c.test_users,c.test_mode,
       -- Через JS Date потерялись бы микросекунды на границе паузы.
       first_in.sent_at::text AS inbound_at,
       (SELECT array_agg(m.body) FROM instagram.messages m
@@ -41,17 +41,16 @@ export async function welcome(company:string, input:z.infer<typeof welcomeSchema
         WHERE company_id=w.company_id AND thread_id=$2 AND NOT from_me AND ig_id=ANY($3::text[])
         ORDER BY sent_at,created_at,ig_id LIMIT 1
       ) AS first_in
-      WHERE w.company_id=$1 AND w.enabled AND w.idle_days BETWEEN 1 AND 365
+      WHERE w.company_id=$1 AND w.enabled
         AND t.enabled AND t.autosend AND w.approved_body=t.body
-        -- Позднее входящее другого воркера не отменяет старт. При равных датах
-        -- порядок задаёт MID. Исходящее блокирует и после начала пачки.
-        AND NOT EXISTS (SELECT 1 FROM instagram.messages other
-          WHERE other.company_id=w.company_id AND other.thread_id=$2
-            AND ((other.from_me AND other.sent_at >= first_in.sent_at - interval '5 minutes')
-              OR (NOT other.from_me AND other.sent_at > first_in.sent_at - w.idle_days*interval '24 hours'
-                AND (other.sent_at,other.created_at,other.ig_id) < (first_in.sent_at,first_in.created_at,first_in.ig_id))))
-        AND NOT EXISTS (SELECT 1 FROM instagram.welcome_claims a WHERE a.company_id=w.company_id AND a.thread_id=$2
-          AND a.inbound_at > first_in.sent_at - w.idle_days*interval '24 hours')
+        -- Только первое обращение. Более поздние входящие из соседней пачки
+      -- не отменяют первое, но любое исходящее означает уже начатый диалог.
+      AND NOT EXISTS (SELECT 1 FROM instagram.messages other
+        WHERE other.company_id=w.company_id AND other.thread_id=$2
+          AND (other.from_me OR (other.sent_at,other.created_at,other.ig_id)
+            < (first_in.sent_at,first_in.created_at,first_in.ig_id)))
+      AND NOT EXISTS (SELECT 1 FROM instagram.welcome_claims a
+        WHERE a.company_id=w.company_id AND a.thread_id=$2)
       FOR SHARE OF w,t,c,h`,[company,thread,ids]);
     const row=result.rows[0];
     let allowed = result.rowCount===1 && row.incoming?.length===ids.length
@@ -64,9 +63,7 @@ export async function welcome(company:string, input:z.infer<typeof welcomeSchema
     if(allowed && body!==undefined) {
       const claim=await db.query(`INSERT INTO instagram.welcome_claims(company_id,thread_id,inbound_at)
         VALUES($1,$2,$3::timestamptz)
-        ON CONFLICT(company_id,thread_id) DO UPDATE SET inbound_at=EXCLUDED.inbound_at,claimed_at=clock_timestamp()
-        WHERE instagram.welcome_claims.inbound_at <= EXCLUDED.inbound_at - $4::int*interval '24 hours'`,
-        [company,thread,row.inbound_at,row.idle_days]);
+        ON CONFLICT(company_id,thread_id) DO NOTHING`,[company,thread,row.inbound_at]);
       allowed=claim.rowCount===1;
     }
     if (!tx) await db.query('COMMIT');

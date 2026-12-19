@@ -12,7 +12,7 @@ try {
   page.on('pageerror',e=>errors.push(e.message));
   const base={enabled:true,retired:false,aliases:[],replacement_key:null,links:[],draft_count:0,archived_count:0};
   const state={can_manage:true,test_mode:true,test_count:2,
-   welcome:{enabled:false,idle_days:7,approved:false,available:true,body:'Здравствуйте!'},
+   welcome:{enabled:false,first_only:true,approved:false,available:true,body:'Здравствуйте!'},
    templates:['direct','part','survey','manual'].map(kind=>({topic:kind,title:'Тема '+kind,kind,enabled:true,autosend:true,audience:'Только тестовые',shortcut:null})),
    services:[{...base,zone_key:'old',title:'Прежняя',enabled:false,links:[{topic:'part',title:'Связанный',field:'body'}],archived_count:3},
     {...base,zone_key:'a',title:'Услуга А',aliases:['Первое'],draft_count:2},
@@ -53,14 +53,14 @@ try {
   assert.match(await panel.innerText(),/Связанный · Текст · Часть ответа/);
   const button=name=>panel.getByRole('button',{name,exact:true});
   const days=panel.getByLabel('Пауза, дней');
-  assert.equal(await days.inputValue(),'7');
+  assert.equal(await days.count(),0);
+  assert.match(await panel.innerText(),/Только при первом обращении/);
   await panel.getByLabel('Разрешить всем').tap();
-  await days.fill('10');
   assert.equal(await panel.getByLabel('Текст приветствия').isEditable(),false);
   await button('Сохранить приветствие').tap();
   await panel.getByText('Текст утверждён',{exact:true}).waitFor();
-  assert.deepEqual(writes,[['PUT',{enabled:true,idle_days:10,body:'Здравствуйте!'}]]);
-  assert.equal(await days.inputValue(),'10');
+  assert.deepEqual(writes,[['PUT',{enabled:true,body:'Здравствуйте!'}]]);
+  assert.equal(await days.count(),0);
   const service=panel.locator('.aic-row').filter({hasText:'Услуга А'});
   const retire=service.getByRole('button',{name:'Снять с продажи',exact:true});
   await retire.tap();

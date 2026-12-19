@@ -8,7 +8,7 @@ const router = Router();
 const owner = requireRole(['owner']);
 const conflict = (message: string) => new HttpError(409, message);
 const zone = z.string().regex(/^[a-z0-9_]{1,80}$/);
-const welcome = z.object({ enabled:z.boolean(), idle_days:z.number().int().min(1).max(365), body:z.string().max(8000) }).strict();
+const welcome = z.object({ enabled:z.boolean(), body:z.string().max(8000) }).strict();
 const retire = z.object({ zone_key:zone, replacement_key:zone.nullable(), confirm:z.literal(true),
   aliases:z.array(z.string().trim().min(3).max(100).regex(/^[\p{L}\p{N}][\p{L}\p{N} .()—-]+$/u)).max(25) }).strict();
 
@@ -38,12 +38,12 @@ router.get('/',requirePermission('ai.view','ai.manage'),async(req,res,next)=>{
     await c.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
     const query=async (q:string)=>(await c.query(q,[id])).rows;
     const [policy]=await query(`SELECT test_mode,cardinality(test_users) AS test_count FROM ai.channel_settings WHERE company_id=$1 AND channel='instagram'`);
-    const [setting]=await query('SELECT enabled,idle_days,approved_body FROM ai.welcome_settings WHERE company_id=$1');
+    const [setting]=await query('SELECT enabled,approved_body FROM ai.welcome_settings WHERE company_id=$1');
     const ts=await query(`SELECT t.topic,t.title,t.enabled,t.autosend,t.body,t.matcher,t.shortcut,s.variants
       FROM ai.reply_templates t LEFT JOIN ai.template_scenarios s ON s.company_id=t.company_id AND s.template_id=t.id WHERE t.company_id=$1 ORDER BY t.title`);
     const greeting=ts.find(t=>t.topic==='greeting');
     const approved=!!(setting?.enabled && eligible(greeting) && setting.approved_body===greeting.body);
-    const welcome={enabled:!!setting?.enabled,idle_days:setting?.idle_days??7,approved,available:eligible(greeting),body:greeting?.body??''};
+    const welcome={enabled:!!setting?.enabled,first_only:true,approved,available:eligible(greeting),body:greeting?.body??''};
     const zones=await query(`SELECT z.zone_key,z.title,z.enabled,r.zone_key IS NOT NULL AS retired,r.aliases,r.replacement_key,
        (SELECT count(*)::int FROM ai.retired_drafts d WHERE d.company_id=z.company_id AND d.zone_key=z.zone_key) AS archived_count
        FROM ai.price_zones z LEFT JOIN ai.retired_services r USING(company_id,zone_key) WHERE z.company_id=$1 ORDER BY z.title`);
@@ -74,8 +74,8 @@ router.put('/welcome',owner,async(req,res,next)=>{
   await transaction(async c=>{
    const {rows:[t]}=await c.query(`SELECT enabled,autosend,body FROM ai.reply_templates WHERE company_id=$1 AND topic='greeting' FOR UPDATE`,[id]);
    if(input.enabled && (!eligible(t)||input.body!==t.body)) throw conflict('Проверьте актуальный текст и разрешение автоотправки приветствия');
-   await c.query(`INSERT INTO ai.welcome_settings(company_id,enabled,idle_days,approved_body,updated_by) VALUES($1,$2,$3,$4,$5)
-    ON CONFLICT(company_id) DO UPDATE SET enabled=excluded.enabled,idle_days=excluded.idle_days,approved_body=excluded.approved_body,updated_by=excluded.updated_by,updated_at=now()`,[id,input.enabled,input.idle_days,input.enabled?t.body:'',sub]);
+   await c.query(`INSERT INTO ai.welcome_settings(company_id,enabled,approved_body,updated_by) VALUES($1,$2,$3,$4)
+    ON CONFLICT(company_id) DO UPDATE SET enabled=excluded.enabled,approved_body=excluded.approved_body,updated_by=excluded.updated_by,updated_at=now()`,[id,input.enabled,input.enabled?t.body:'',sub]);
   });res.json({ok:true});
  }catch(e){next(e);}
 });

@@ -24,7 +24,6 @@ export async function loadAiControl(root, api, isOwner) {
   }
   const {services, templates, welcome} = data;
   const manage = data.can_manage === true && isOwner();
-  const days = welcome.idle_days ?? 7;
   const policy = typeof data.test_mode !== 'boolean' ? 'Статус обкатки неизвестен' : data.test_mode
     ? `Обкатка включена · аккаунтов в списке: ${esc(data.test_count)}` : 'Обкатка выключена';
   const fields = {body:'Текст', matcher:'Условие', title:'Название'};
@@ -42,16 +41,15 @@ export async function loadAiControl(root, api, isOwner) {
       <h2 class="card-title">Приветствие · Instagram</h2>
       <div class="aic-line"><strong>${!welcome.available ? 'Недоступно' : welcome.enabled ? 'Исключение включено' : 'Исключение выключено'}</strong>
         <span>${welcome.approved ? 'Текст утверждён' : 'Текст не утверждён'}</span></div>
-      <p class="hint">При новом входящем сообщении в начале диалога или после паузы (по умолчанию 7 дней). Исключение из обкатки действует только на текст приветствия. Если остальной ответ разрешён, он объединяется с приветствием.</p>
+      <p class="hint">Только при первом обращении в новом диалоге. После перерыва приветствие не повторяется. Исключение из обкатки действует только на текст приветствия. Если остальной ответ разрешён, он объединяется с приветствием.</p>
       ${manage && (welcome.available || welcome.enabled) ? `<form class="aic-editor" data-welcome>
         <label>Текст приветствия<textarea readonly name="body" rows="3">${esc(welcome.body)}</textarea></label>
         <div class="hint">Текст меняется в шаблоне «Приветствие». После правки подтвердите его здесь заново.</div>
-        <label>Пауза, дней <input name="days" type="number" min="1" max="365" required value="${esc(days)}"></label>
         <label><input type="checkbox" name="enabled" ${welcome.enabled ? 'checked' : ''}> Разрешить всем получать это приветствие даже при обкатке</label>
         <div class="hint">Перед сохранением проверьте текст приветствия.</div>
         <div><button class="btn-primary btn-sm">Сохранить приветствие</button></div>
         <div role="alert"></div>
-      </form>` : `<span class="hint">Пауза: ${esc(days)} д. · Только просмотр</span>`}
+      </form>` : `<span class="hint">Только просмотр</span>`}
     </div>
     <div class="card">
       <h2 class="card-title">Услуги и связанные шаблоны</h2>
@@ -120,11 +118,11 @@ export async function loadAiControl(root, api, isOwner) {
   const greeting = box.querySelector('[data-welcome]');
   if (greeting) greeting.onsubmit = e => {
     e.preventDefault();
-    const {enabled, days, body} = greeting.elements;
+    const {enabled, body} = greeting.elements;
     if (enabled.checked && !body.value.trim()) {
       greeting.querySelector('[role=alert]').textContent = 'Введите текст приветствия.';
       return;
     }
-    void save(greeting, 'PUT', 'welcome', {enabled:enabled.checked, idle_days:days.valueAsNumber, body:welcome.body});
+    void save(greeting, 'PUT', 'welcome', {enabled:enabled.checked, body:welcome.body});
   };
 }

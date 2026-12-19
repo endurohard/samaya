@@ -33,11 +33,12 @@ it.skipIf(process.env.CONTROL_PG!=='1')('изоляция, подтвержде�
  async function call(path='',data?:object,role='owner'){
  const token=await new SignJWT({company_id:id,sub:id,type:'access',role,permissions:{'ai.manage':true}}).setProtectedHeader({alg:'HS256'}).sign(new TextEncoder().encode(config.JWT_SECRET));
  const res=await fetch('http://127.0.0.1:'+(server.address() as any).port+'/'+path,{method:data?path==='welcome'?'PUT':'POST':'GET',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(data)});return {status:res.status,...await res.json() as any};}
- const welcome={enabled:true,idle_days:7,body:'Здравствуйте!'};
+ const welcome={enabled:true,body:'Здравствуйте!'};
  expect((await call('welcome',welcome,'admin')).status).toBe(403);
  expect((await call('welcome',{...welcome,body:'Другой текст'})).status).toBe(409);
  expect((await call('welcome',welcome)).status).toBe(200);
- expect((await call()).welcome.approved).toBe(true);
+ expect((await call()).welcome).toMatchObject({approved:true,first_only:true});
+ expect((await call()).welcome).not.toHaveProperty('idle_days');
  await db.query(`update ai.reply_templates set body='Новый' where topic='greeting'`);
  expect((await call()).welcome.approved).toBe(false);
  const payload={zone_key:'arms',aliases:['руки'],replacement_key:null,confirm:true};
