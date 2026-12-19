@@ -158,10 +158,40 @@ async function confirmIntro(threadId, introKey) {
  * от webhook только 200, и любая задержка здесь приводит к повторной
  * доставке того же события.
  */
-export async function handleMessages(items) {
+export async function handleMessages(items, receivedAt = Date.now()) {
   const stats = { saved: 0, queued: 0, drafts: 0, skipped: 0 };
 
   for (const it of items) {
+    const archive = it.missingTimestamp || receivedAt - it.at > 300_000;
+    const hasMedia = !!it.mediaUrl || ['image', 'audio', 'video', 'file', 'voice', 'media'].includes(it.type);
+    const preview = it.text || (hasMedia ? '[вложение]' : null);
+    // До решения ON CONFLICT создаём только сам диалог (FK), без превью.
+    const clientId = await upsertThread({ thread_id: it.threadId });
+    const res = await saveMessages(it.threadId, [{
+      from_me: it.fromMe,
+      mid: it.mid,
+      archive,
+      body: it.text,
+      // Без времени и MID ключ не должен зависеть от минуты повтора.
+      stamp: it.missingTimestamp ? null : it.at.toISOString(),
+      has_media: hasMedia,
+      media_kind: it.type,
+      // Ссылка на файл: store скачает его сразу. Ссылки Meta живут часы,
+      // поэтому отложенная загрузка «при открытии в админке» не работает.
+      media_url: it.mediaUrl || null,
+    }], clientId);
+    stats.saved += res.saved;
+
+    if (!res.saved) continue;
+    if (archive) {
+      if (!it.missingTimestamp) await upsertThread({
+        thread_id: it.threadId, last_at: it.at,
+        last_body: preview,
+      });
+      stats.skipped++;
+      continue;
+    }
+
     // Ник собеседника: webhook его не присылает, только IGSID, и в списке
     // диалогов строка выглядит как «без имени». Запрашиваем профиль, но
     // ТОЛЬКО если ника ещё нет — иначе лишний вызов к Meta на каждое
@@ -181,34 +211,17 @@ export async function handleMessages(items) {
 
     // Эхо собственных сообщений сохраняем в историю, но не отвечаем:
     // иначе бот ответит сам себе, а при автоотправке — зациклится.
-    const clientId = await upsertThread({
+    await upsertThread({
       thread_id: it.threadId,
       unread: it.fromMe ? 0 : 1,
-      last_body: it.text || (it.mediaUrl ? '[вложение]' : null),
+      last_body: preview,
       last_at: it.at,
       username: profile?.username ?? null,
       full_name: profile?.fullName ?? null,
       avatar_url: profile?.avatarUrl ?? null,
     });
 
-    const res = await saveMessages(it.threadId, [{
-      from_me: it.fromMe,
-      mid: it.mid,
-      body: it.text,
-      stamp: it.at.toISOString(),
-      has_media: !!it.mediaUrl,
-      media_kind: it.type,
-      // Ссылка на файл: store скачает его сразу. Ссылки Meta живут часы,
-      // поэтому отложенная загрузка «при открытии в админке» не работает.
-      media_url: it.mediaUrl || null,
-    }], clientId);
-    stats.saved += res.saved;
-
     if (it.fromMe) continue;
-    // Повторная доставка того же события — штатное поведение Meta при
-    // медленном ответе webhook. Если сообщение не новое, отвечать второй
-    // раз нельзя.
-    if (!res.saved) continue;
 
     // Вне списка обычный расчёт по-прежнему запрещён. Вложение ждёт
     // вместе с текстом: у всей пачки один кандидат на приветствие.

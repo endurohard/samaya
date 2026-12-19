@@ -40,6 +40,7 @@ export const app = express();
 app.post('/api/instagram/webhook',
   express.raw({ type: '*/*', limit: '1mb' }),
   async (req, res) => {
+    const receivedAt = Date.now();
     const sig = verifySignature(req.body, req.get('x-hub-signature-256'));
     if (!sig.ok) {
       console.warn('[IG][webhook] отклонён:', sig.reason);
@@ -81,7 +82,7 @@ app.post('/api/instagram/webhook',
       return;
     }
     try {
-      const stats = await handleMessages(items);
+      const stats = await handleMessages(items, receivedAt);
       console.log('[IG][webhook]', JSON.stringify(stats));
     } catch (e) {
       console.error('[IG][webhook] обработка:', e.message);

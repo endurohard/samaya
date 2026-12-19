@@ -152,9 +152,11 @@ export function parseWebhook(body) {
       if (!peer) continue;
 
       const attachments = msg.attachments ?? [];
+      const at = new Date(Number(m.timestamp));
+      const missingTimestamp = !(at.getTime() > 0);
       out.push({
         mid: msg.mid || null,
-        ...(!m.timestamp ? { missingTimestamp: true } : {}),
+        ...(missingTimestamp ? { missingTimestamp: true } : {}),
         threadId: String(peer),
         fromMe,
         text: msg.text || '',
@@ -162,7 +164,7 @@ export function parseWebhook(body) {
         type: attachments.length ? (attachments[0].type || 'media') : 'text',
         mediaUrl: attachments[0]?.payload?.url || null,
         unsupported: !!msg.is_unsupported,
-        at: m.timestamp ? new Date(Number(m.timestamp)) : new Date(),
+        at: missingTimestamp ? new Date() : at,
       });
     }
   }

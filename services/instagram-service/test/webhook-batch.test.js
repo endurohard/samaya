@@ -203,3 +203,17 @@ for (const [label, change] of [
   assert.deepEqual(calls.send, []); assert.deepEqual(calls.mark, []);
   assert.deepEqual(notices, []); assert.deepEqual(calls.draft, []);
 });
+
+test('архив: задержка более пяти минут или нет времени — только история', async () => {
+  const received = Date.now();
+  const old = await handleMessages([{ ...msg('архив'), mid: 'a', missingTimestamp: true }], received);
+  const media = await handleMessages([{ ...msg(''), mid: 'b', type: 'image', mediaUrl: 'fixture',
+    at: new Date(received - 300_001) }], received);
+  await settle();
+  assert.deepEqual([old.saved, media.saved, old.queued, media.queued, media.drafts], [1, 1, 0, 0, 0]);
+  assert.deepEqual([asked, notices, calls.send, calls.parts, calls.draft], [[], [], [], [], []]);
+  assert.equal(calls.saved.length, 2);
+  await handleMessages([{ ...msg('свежее'), at: new Date(received - 300_000) }], received);
+  await settle();
+  assert.deepEqual(asked, ['свежее']);
+});

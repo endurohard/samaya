@@ -16552,30 +16552,99 @@ function waAttachChatToClient(phoneDigits, row) {
     _igSearchTimer = setTimeout(() => void loadIgThreadsInner(), 300);
   });
 
+  // Высота ленты меняется и после ответа: появляются черновик, фото и метаданные видео.
+  const igList = document.getElementById('igChatList');
+  let igFollow = true;
+  let igParts = [];
+  function resetIgList() {
+    igParts = [];
+    igResize.disconnect();
+    igList.querySelectorAll('[data-media][src]').forEach(el => URL.revokeObjectURL(el.src));
+  }
+  igList?.addEventListener('scroll', () => {
+    igFollow = igList.scrollHeight - igList.scrollTop - igList.clientHeight <= 2;
+  });
+  const igResize = new ResizeObserver(() => {
+    if (igFollow) igList.scrollTop = igList.scrollHeight;
+  });
+
+  function renderIgParts(list, parts) {
+    if (parts.length === igParts.length && parts.every((html, i) => html === igParts[i])) return;
+    // При сдвиге окна сохраняем и сами медиа, и положение первой видимой строки.
+    const keep = new Set(parts);
+    const rows = Array.from(list.children);
+    const top = list.getBoundingClientRect().top;
+    const anchor = !igFollow && rows.find((row, i) => keep.has(igParts[i]) && row.getBoundingClientRect().bottom > top);
+    const before = anchor && anchor.getBoundingClientRect().top;
+    const existing = new Map();
+    rows.forEach((row, i) => {
+      const html = igParts[i];
+      if (keep.has(html) && !existing.has(html)) {
+        existing.set(html, row);
+        return;
+      }
+      const media = row.querySelector('[data-media]');
+      if (media) {
+        igResize.unobserve(media.parentElement);
+        if (media.src) URL.revokeObjectURL(media.src);
+      }
+      row.remove();
+    });
+    igResize.observe(list);
+    const fresh = [];
+    parts.forEach((html, i) => {
+      const row = existing.get(html);
+      const next = list.children[i] || null;
+      if (row) {
+        existing.delete(html);
+        if (row !== next) list.insertBefore(row, next);
+      } else {
+        if (next) next.insertAdjacentHTML('beforebegin', html);
+        else list.insertAdjacentHTML('beforeend', html);
+        fresh.push(list.children[i]);
+      }
+    });
+    igParts = parts;
+    if (anchor?.isConnected) list.scrollTop += anchor.getBoundingClientRect().top - before;
+    void igLoadMedia(fresh);
+  }
+
+  let igRequest = 0;
+  let igLoading = false;
   async function openIgThread(threadId) {
     _igThread = threadId;
     document.querySelectorAll('.ig-thread').forEach((el) => {
       el.classList.toggle('is-active', el.dataset.id === threadId);
     });
-    await loadIgMessages();
+    document.getElementById('igDraft').hidden = true;
     // Пока диалог открыт — подтягиваем новые сообщения. Читаем из базы,
     // поэтому опрос дешёвый и сеанс Instagram не трогает.
     if (_igTimer) clearInterval(_igTimer);
     _igTimer = setInterval(() => void loadIgMessages(true), 7000);
+    await loadIgMessages();
   }
 
   async function loadIgMessages(silent = false) {
     const list = document.getElementById('igChatList');
     const head = document.getElementById('igChatHead');
-    if (!list || !_igThread) return;
-    if (!silent) list.innerHTML = '<div class="ig-empty">Загрузка…</div>';
+    if (!list || !_igThread || (silent && igLoading)) return;
+    // Даже при A → B → A ответ первого открытия уже не относится к текущей ленте.
+    const request = ++igRequest;
+    igLoading = true;
+    if (!silent) {
+      resetIgList();
+      list.innerHTML = '<div class="ig-empty">Загрузка…</div>';
+    }
     try {
       const r = await apiCall('GET', '/api/instagram/threads/' + encodeURIComponent(_igThread) + '/messages');
+      if (request !== igRequest) return;
       const items = r.data || [];
       // Автообновление не должно дёргать администратора вниз, если он
       // отлистал переписку вверх.
-      const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
+      if (!silent) igFollow = true;
+      if (!r.ok || !Array.isArray(items)) throw new Error('Ошибка загрузки переписки');
       if (!items.length) {
+        resetIgList();
         list.innerHTML = '<div class="ig-empty">Сообщений нет</div>';
       } else {
         let lastDay = '';
@@ -16629,17 +16698,13 @@ function waAttachChatToClient(phoneDigits, row) {
                 : '<span class="ig-msg-empty">стикер, реакция или пост — откройте в Instagram</span>'));
           // Подпись — под пузырём, как «Просмотрено» в Direct: кто из
           // администраторов ответил и во сколько.
-          parts.push('<div class="ig-msg' + (out ? ' ig-msg--out' : ' ig-msg--in') + '">'
+          parts.push('<div data-ig-id="' + escapeHtml(String(m.ig_id ?? m.id ?? '')) + '" class="ig-msg' + (out ? ' ig-msg--out' : ' ig-msg--in') + '">'
             + '<div class="ig-msg-body">' + body + '</div>'
             + '<div class="ig-msg-time">' + (out ? who + ' · ' : '') + time + '</div></div>');
         }
-        list.innerHTML = parts.join('');
-        // Вложения тянем с токеном и подставляем как blob: <img>/<video> сами
-        // заголовок Authorization не отправляют, и прямой src вернул бы 401.
-        void igLoadMedia(list);
-      }
-      if (atBottom || !silent) list.scrollTop = list.scrollHeight;
+        renderIgParts(list, parts);
 
+      }
       if (head && !silent) {
         const el = document.querySelector('.ig-thread.is-active');
         const name = el?.dataset.name || 'Диалог';
@@ -16647,21 +16712,26 @@ function waAttachChatToClient(phoneDigits, row) {
         head.innerHTML = igAvatar(name, false)
           + '<div>' + escapeHtml(name) + (nick ? '<small>' + escapeHtml(nick) + '</small>' : '') + '</div>';
       }
+      if (igFollow) list.scrollTop = list.scrollHeight;
       await loadIgDraft();
     } catch (e) {
+      if (silent || request !== igRequest) return;
       list.innerHTML = '<div class="ig-empty">Не удалось загрузить: ' + escapeHtml(String(e.message || e)) + '</div>';
+    } finally {
+      if (request === igRequest) igLoading = false;
     }
   }
 
   // Черновик ИИ для текущего диалога. Берём из списка диалогов, а не
   // отдельным запросом: он уже приходит вместе с ними.
-  async function loadIgDraft() {
+  async function loadIgDraft(request = igRequest) {
     const box = document.getElementById('igDraft');
     const text = document.getElementById('igDraftText');
     const safe = document.getElementById('igDraftSafe');
     if (!box || !text) return;
     try {
       const r = await apiCall('GET', '/api/instagram/drafts');
+      if (request !== igRequest) return;
       const d = (r.data || []).find((x) => x.thread_id === _igThread);
       if (!d?.ai_draft) { box.hidden = true; return; }
       box.hidden = false;
@@ -16672,7 +16742,7 @@ function waAttachChatToClient(phoneDigits, row) {
         safe.className = 'pill ' + (d.ai_safe ? 'pill-success' : 'pill-warn');
         safe.textContent = d.ai_safe ? 'простой вопрос' : 'нужен администратор';
       }
-    } catch { box.hidden = true; }
+    } catch { if (request === igRequest) box.hidden = true; }
   }
 
   async function sendIg(message, fromDraft = false) {
@@ -17117,23 +17187,22 @@ function waAttachChatToClient(phoneDigits, row) {
   // blob и подставляем. Один blob на элемент; созданные ссылки освобождаем
   // при повторной отрисовке списка, иначе за день переписки накопятся
   // десятки мегабайт в памяти вкладки.
-  const _igBlobs = new Map();
-  async function igLoadMedia(root) {
-    // Отзываем blob'ы прошлой отрисовки: элементы уже уничтожены.
-    for (const [, url] of _igBlobs) URL.revokeObjectURL(url);
-    _igBlobs.clear();
-
-    const nodes = root.querySelectorAll('[data-media]');
+  async function igLoadMedia(rows) {
+    igBindSave(rows);
+    const nodes = rows.map(row => row.querySelector('[data-media]')).filter(Boolean);
+    nodes.forEach(el => igResize.observe(el.parentElement));
     for (const el of nodes) {
+      // Опрос может удалить часть очереди, не затронув следующие сообщения.
+      if (!el.isConnected) continue;
       const src = el.getAttribute('data-media');
       try {
         const res = await fetch(src, { headers: { Authorization: `Bearer ${store.access}` } });
         if (!res.ok) throw new Error(String(res.status));
         const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        _igBlobs.set(src, url);
-        el.src = url;
+        if (!el.isConnected) continue;
+        el.src = URL.createObjectURL(blob);
       } catch {
+        if (!el.isConnected) continue;
         // Файла нет или нет доступа — показываем честную подпись вместо
         // битой картинки.
         const note = document.createElement('span');
@@ -17143,8 +17212,11 @@ function waAttachChatToClient(phoneDigits, row) {
       }
     }
 
-    // Сохранение в архив: тем же токеном, с принудительным скачиванием.
-    root.querySelectorAll('[data-save]').forEach((a) => {
+  }
+
+  // Сохранение в архив: тем же токеном, с принудительным скачиванием.
+  function igBindSave(rows) {
+    rows.map(row => row.querySelector('[data-save]')).filter(Boolean).forEach((a) => {
       a.addEventListener('click', async (e) => {
         e.preventDefault();
         const src = a.getAttribute('data-save');

@@ -129,7 +129,7 @@ export async function upsertThread(t) {
   const r = await pool.query(
     `INSERT INTO instagram.threads
        (thread_id, company_id, username, full_name, avatar_url, unread, last_at, last_body)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+     VALUES ($1,$2,$3,$4,$5,COALESCE($6::integer, 0),$7,$8)
      ON CONFLICT (thread_id) DO UPDATE SET
        -- COALESCE, а не прямое присваивание: обход списка диалогов не всегда
        -- видит ник (строка виртуализирована, в DOM только аватар), и без
@@ -139,10 +139,12 @@ export async function upsertThread(t) {
        avatar_url = COALESCE(EXCLUDED.avatar_url, instagram.threads.avatar_url),
        -- NULL означает «не трогать счётчик»: догрузка имён обновляет только
        -- профиль, и обнулять непрочитанные при этом нельзя.
-       unread     = COALESCE(EXCLUDED.unread, instagram.threads.unread),
+       unread     = CASE WHEN EXCLUDED.last_at < instagram.threads.last_at THEN instagram.threads.unread
+                         ELSE COALESCE($6::integer, instagram.threads.unread) END,
        last_at    = GREATEST(COALESCE(EXCLUDED.last_at, instagram.threads.last_at),
                              COALESCE(instagram.threads.last_at, EXCLUDED.last_at)),
-       last_body  = COALESCE(EXCLUDED.last_body, instagram.threads.last_body),
+       last_body  = CASE WHEN EXCLUDED.last_at < instagram.threads.last_at THEN instagram.threads.last_body
+                         ELSE COALESCE(EXCLUDED.last_body, instagram.threads.last_body) END,
        updated_at = NOW()
      RETURNING client_id`,
     [
@@ -428,8 +430,9 @@ export async function saveMessages(threadId, items, clientId) {
   for (const it of items) {
     // MID переживает повтор webhook с другой датой. Хеш не даёт пути файла
     // зависеть от спецсимволов MID и разделяет компании при глобальном PK.
-    const provider = !it.from_me && typeof it.mid === 'string' && it.mid.trim();
-    const igId = provider ? 'dm:' + crypto.createHash('sha256').update(`${COMPANY_ID}:${it.mid}`).digest('hex')
+    const provider = typeof it.mid === 'string' && it.mid.trim();
+    const igId = provider
+      ? (it.from_me ? 'echo:' : 'dm:') + crypto.createHash('sha256').update(`${COMPANY_ID}:${it.mid}`).digest('hex')
       : messageKey(threadId, it);
     const type = it.has_media ? (it.media_kind === 'voice' ? 'voice' : 'media') : 'text';
 
@@ -447,7 +450,30 @@ export async function saveMessages(threadId, items, clientId) {
     }
 
     const r = await pool.query(
-      `INSERT INTO instagram.messages
+      `WITH scenario_sent AS (
+         -- Сценарий хранит исходный MID для ACK. Не меняем ни его, ни соседнюю отправку.
+         SELECT 1 FROM instagram.messages
+          WHERE ig_id = $16 AND company_id = $2 AND thread_id = $3 AND from_me
+       ), matched AS (
+         -- Закрепляем MID за одной локальной отправкой: следующий MID уже
+         -- не должен поглощаться той же строкой. Для пустого тела только точный ключ.
+         UPDATE instagram.messages SET ig_id = $1
+          WHERE $14::text IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM scenario_sent)
+            AND NOT EXISTS (SELECT 1 FROM instagram.messages WHERE ig_id = $1)
+            AND ig_id = (
+              SELECT m.ig_id FROM instagram.messages m
+               WHERE m.company_id = $2 AND m.thread_id = $3 AND m.from_me
+                 AND m.body = $6 AND (m.ig_id = $14 OR (
+                   $6 <> '' AND starts_with(m.ig_id, $3 || '_')
+                   AND m.ig_id ~ '_[0-9a-f]{20}$'
+                   AND m.sent_at BETWEEN $8::timestamptz - interval '2 min'
+                                     AND $8::timestamptz + interval '2 min'))
+               ORDER BY abs(extract(epoch FROM m.sent_at - $8::timestamptz)), m.ig_id
+               LIMIT 1)
+          RETURNING 1
+       )
+       INSERT INTO instagram.messages
          (ig_id, company_id, thread_id, client_id, from_me, body, msg_type, sent_at,
           media_path, media_name, media_mime, media_size)
        SELECT $1,$2,$3,$4,$5,$6,$7,$8::timestamptz,$9,$10,$11,$12
@@ -459,13 +485,19 @@ export async function saveMessages(threadId, items, clientId) {
        -- ключа и двоится в переписке. Клиенту при этом уходит одно
        -- сообщение — расходится только история, и владелец читает это
        -- как «бот ответил дважды».
-       WHERE NOT EXISTS (
+       -- Для архива с MID одинаковый текст не означает повтор.
+       WHERE NOT EXISTS (SELECT 1 FROM scenario_sent)
+         AND NOT EXISTS (SELECT 1 FROM matched)
+         AND ($13::boolean OR NOT EXISTS (
          SELECT 1 FROM instagram.messages m
           WHERE m.company_id = $2 AND m.thread_id = $3
             AND m.from_me = $5 AND m.body = $6
-            AND coalesce($6, '') <> ''
-            AND m.sent_at BETWEEN $8::timestamptz - interval '2 min'
-                              AND $8::timestamptz + interval '2 min')
+            AND ((coalesce($6, '') <> ''
+                  AND m.sent_at BETWEEN $8::timestamptz - interval '2 min'
+                                    AND $8::timestamptz + interval '2 min')
+                 -- Пустое эхо пришло раньше локальной записи: прежнее окно messageKey.
+                 OR ($15::boolean AND m.ig_id LIKE 'echo:%'
+                     AND date_trunc('minute', m.sent_at) = date_trunc('minute', $8::timestamptz)))))
        ON CONFLICT (ig_id) DO NOTHING`,
       [
         igId, COMPANY_ID, threadId, clientId || null,
@@ -474,10 +506,14 @@ export async function saveMessages(threadId, items, clientId) {
         media ? path.basename(media.rel) : null,
         media?.mime || null,
         media?.size || null,
+        !!(provider && it.archive),
+        provider && it.from_me ? messageKey(threadId, it) : null,
+        !!(it.from_me && !provider && !it.body && !it.local_media?.rel),
+        provider && it.from_me ? it.mid : null,
       ],
     );
     saved += r.rowCount;
-    if (provider && r.rowCount) inbound = igId;
+    if (provider && !it.from_me && r.rowCount) inbound = igId;
   }
   return inbound ? { saved, inbound } : { saved };
 }
