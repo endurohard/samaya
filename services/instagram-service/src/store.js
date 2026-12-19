@@ -424,8 +424,13 @@ export async function mediaOf(igId) {
 export async function saveMessages(threadId, items, clientId) {
   if (!COMPANY_ID || !items?.length) return { saved: 0 };
   let saved = 0;
+  let inbound;
   for (const it of items) {
-    const igId = messageKey(threadId, it);
+    // MID переживает повтор webhook с другой датой. Хеш не даёт пути файла
+    // зависеть от спецсимволов MID и разделяет компании при глобальном PK.
+    const provider = !it.from_me && typeof it.mid === 'string' && it.mid.trim();
+    const igId = provider ? 'dm:' + crypto.createHash('sha256').update(`${COMPANY_ID}:${it.mid}`).digest('hex')
+      : messageKey(threadId, it);
     const type = it.has_media ? (it.media_kind === 'voice' ? 'voice' : 'media') : 'text';
 
     // Файл качаем ДО вставки: ссылки Meta живут часы, и откладывать нельзя.
@@ -472,8 +477,9 @@ export async function saveMessages(threadId, items, clientId) {
       ],
     );
     saved += r.rowCount;
+    if (provider && r.rowCount) inbound = igId;
   }
-  return { saved };
+  return inbound ? { saved, inbound } : { saved };
 }
 
 // Привязать диалог к карточке клиента. Проставляем и во все его сообщения:
@@ -831,7 +837,7 @@ export async function saveDraft(threadId, draft, safe) {
   const r = await pool.query(
     `UPDATE instagram.threads
         SET ai_draft = $2, ai_draft_at = NOW(), ai_safe = $3, updated_at = NOW()
-      WHERE thread_id = $1 AND company_id = $4`,
+      WHERE thread_id = $1 AND company_id = $4 AND ($2::text IS NOT NULL OR ai_draft IS NULL)`,
     [threadId, draft, safe, COMPANY_ID],
   );
   return r.rowCount;

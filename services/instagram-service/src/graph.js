@@ -12,6 +12,7 @@
 // Причина — один источник правды: токен перевыпускают в админке, и
 // закэшированная копия пережила бы перевыпуск и начала бы молча отказывать.
 import crypto from 'crypto';
+import { claimWelcome } from './welcome.js';
 import { AUTO_REPLY_BLOCKED, transportAllowed } from './auto-reply-policy.js';
 import { pool } from './store.js';
 
@@ -152,6 +153,7 @@ export function parseWebhook(body) {
       const attachments = msg.attachments ?? [];
       out.push({
         mid: msg.mid || null,
+        ...(!m.timestamp ? { missingTimestamp: true } : {}),
         threadId: String(peer),
         fromMe,
         text: msg.text || '',
@@ -319,7 +321,13 @@ async function sendMessageOnce(recipientIgsid, text, opts) {
   const target = viaInstagramLogin ? 'me' : cred.igId;
   const url = `https://${cred.host}/${cred.version}/${target}/messages`;
   try {
-    if (!(await transportAllowed({ kind: 'dm', id: recipientIgsid }, {
+    // Склейка не получает исключения: после захвата остаётся обычный
+    // транспортный допуск. Без него разрешён только точный одиночный текст.
+    if (opts.prefix && (text !== wireText || !wireText.startsWith(opts.prefix.body)
+        || !await claimWelcome(opts.prefix, recipientIgsid, opts.prefix.body))) return AUTO_REPLY_BLOCKED;
+    if (opts.welcome) {
+      if (text !== wireText || !await claimWelcome(opts.welcome, recipientIgsid, wireText)) return AUTO_REPLY_BLOCKED;
+    } else if (!(await transportAllowed({ kind: 'dm', id: recipientIgsid }, {
       ...opts, payload: { type: 'text', text: wireText }, consumeScenario: true,
     }))) return AUTO_REPLY_BLOCKED;
     const r = await fetch(url, {
@@ -390,7 +398,7 @@ async function withRetry(what, attempt) {
 // Проверка стоит внутри попытки, после credentials и прямо перед fetch:
 // повтор после сетевой паузы тоже не должен обходить новую обкатку.
 export async function sendMessage(recipientIgsid, text, opts = {}) {
-  if (opts.scenario) return sendMessageOnce(recipientIgsid, text, opts);
+  if (opts.scenario || opts.welcome || opts.prefix) return sendMessageOnce(recipientIgsid, text, opts);
   return withRetry('отправка текста', () => sendMessageOnce(recipientIgsid, text, opts));
 }
 

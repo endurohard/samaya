@@ -6,6 +6,7 @@ import { loadZoneCatalog } from './price-dialog';
 import { assetBytes, variantSchema, type Variant } from './template-scenarios';
 import { loadScenario, advanceScenario } from './dialog-scenario';
 import { humanTakeoverReason } from './human-takeover';
+import { welcome, welcomeSchema } from './welcome';
 import { contextualContourCity } from './contour-city';
 import type { ReplyPart } from './parts';
 
@@ -21,7 +22,7 @@ export interface ScenarioResult {decision:Decision;parts:ReplyPart[];delivery?:{
 const blocked=(decision:Decision,reason:string):ScenarioResult=>({decision:{...decision,action:decision.action==='skipped'?'skipped':'draft',reply:null,reason},parts:[]});
 
 /** Изолированный runtime: до callback сохраняется только предложение, не cursor. */
-export async function configuredReply(args:{company:string;channel:string;thread?:string|null;text:string;name?:string|null;only?:boolean}):Promise<ScenarioResult|null> {
+export async function configuredReply(args:{company:string;channel:string;thread?:string|null;text:string;name?:string|null;only?:boolean;welcomeIds?:unknown}):Promise<ScenarioResult|null> {
   const {company,channel,thread,text,name,only}=args;
   const {rows}=await pool.query(`SELECT s.template_id,s.version,s.variants,t.topic FROM ai.template_scenarios s
     JOIN ai.reply_templates t ON t.id=s.template_id AND t.company_id=s.company_id WHERE s.company_id=$1`,[company]);
@@ -96,6 +97,24 @@ export async function configuredReply(args:{company:string;channel:string;thread
     if (after!=='auto') {cursor++;break;}
   }
   if (!parts.length) return blocked(d,'сценарий изменён');
+  // В разрешённом сценарии меняем части ДО выпуска permit. Иначе точная
+  // проверка payload и ACK не подтвердит доставленный вопрос.
+  const request=welcomeSchema.safeParse({company_id:company,thread_id:thread,ids:args.welcomeIds});
+  const body=request.success ? await welcome(company,request.data).catch(()=>null) : null;
+  let greeting;
+  if (body && request.success) {
+    const first=parts[0];
+    const rest=first.type!=='text' ? '' : first.text.startsWith(body) ? first.text.slice(body.length).trimStart()
+      : first.text.replace(/^\s*(?:здравствуйте|здравствуй|добрый (?:день|вечер)|доброе утро|привет)(?=[\s!.,)]|$)[\s!.,)🌷🌹💖🤍❤️]*/iu,'');
+    const joined=rest ? `${body}\n\n${rest}` : body;
+    if (first.type==='text' && joined.length<=1000) {
+      parts[0]={type:'text',text:joined};
+      greeting={ids:request.data.ids,body};
+    } else if (parts.length<40) {
+      parts.unshift({type:'text',text:body});
+      greeting={ids:request.data.ids,body};
+    }
+  }
   const permit=randomBytes(32).toString('hex');
   const payloads=await Promise.all(parts.map(async p=>p.type==='text'?p:{type:'photo',asset:p.asset,sha256:createHash('sha256').update(await assetBytes(p.asset)).digest('hex')}));
   const db=await pool.connect();
@@ -109,7 +128,7 @@ export async function configuredReply(args:{company:string;channel:string;thread
     }
     const owner=await advanceScenario(ownerSnapshot,d.topic==='contour_lift'?'contour':'other',!continuing,db);
     await db.query(`INSERT INTO ai.scenario_deliveries(permit,company_id,channel,thread_id,recipient_id,template_id,settings_version,city,parts,payloads,owner_version,flow_version,next_state,confidence)
-    VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8::jsonb,$13::jsonb,$9,$10,$11::jsonb,$12)`,[permit,company,channel,thread,config.template_id,config.version,variant.city,JSON.stringify(parts),owner.version,flowVersion,JSON.stringify({city:variant.city,resolved_city:city==='unknown'?null:city,cursor,after,expected,question,weight,zone,prices}),d.confidence,JSON.stringify(payloads)]);
+    VALUES($1,$2,$3,$4,$4,$5,$6,$7,$8::jsonb,$13::jsonb,$9,$10,$11::jsonb,$12)`,[permit,company,channel,thread,config.template_id,config.version,variant.city,JSON.stringify(parts),owner.version,flowVersion,JSON.stringify({city:variant.city,resolved_city:city==='unknown'?null:city,cursor,after,expected,question,weight,zone,prices,greeting}),d.confidence,JSON.stringify(payloads)]);
     await db.query('COMMIT');
   } catch(e) {await db.query('ROLLBACK');throw e;} finally {db.release();}
   return {decision:{...d,reply:parts.flatMap(p=>p.type==='text'?[p.text]:[]).join('\n\n')||null},parts,delivery:{permit}};

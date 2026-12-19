@@ -175,13 +175,17 @@ export async function sendParts(threadId, parts, clientId, opts = {}) {
           && !(await transportAllowed({ kind: 'dm', id: threadId }, partOpts))) return { ...AUTO_REPLY_BLOCKED, sent, ...accepted };
 
       if (p.type === 'text') {
-        const r = await sendMessage(threadId, p.text, partOpts);
+        const r = await sendMessage(threadId, p.text, sent && partOpts.prefix
+          ? { ...partOpts, prefix: null } : partOpts);
         if (!r.ok) return { ...r, sent, ...accepted };
         if (opts.scenario) {
           providerIds.push(r.messageId);
           receipts.push({ messageId: r.messageId, part_index: sent, part: { type: 'text', text: p.text }, persisted: false });
           await persistScenarioPart(threadId, p, r.messageId, clientId);
           receipts.at(-1).persisted = true;
+        } else if (opts.prefix && !sent) {
+          if (!r.messageId) return { ok: false, blocked: true, sent };
+          await persistScenarioPart(threadId, p, r.messageId, clientId);
         } else await saveMessages(threadId, [{
           from_me: true, body: p.text, stamp: new Date().toISOString(),
         }], clientId).catch(e => console.warn('[IG][части] запись текста:', e.message));

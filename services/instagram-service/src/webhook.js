@@ -11,7 +11,8 @@
 import { upsertThread, saveMessages, saveDraft, clearDraft, findClientByPhone, linkThreadToClient, threadHasName, threadUsername, markBot } from './store.js';
 import { sendMessage, fetchProfile } from './graph.js';
 import { autoReplyAllowed } from './auto-reply-policy.js';
-import { confirmScenarioDelivery } from './scenario-delivery.js';
+import { prepareWelcome, combineWelcome, topicStillEnabled } from './welcome.js';
+import { persistScenarioPart, confirmScenarioDelivery } from './scenario-delivery.js';
 import { sendParts } from './parts.js';
 import { createThreadQueue, joinTexts } from './queue.js';
 
@@ -98,7 +99,7 @@ async function notifyUndelivered(threadId, clientName, reason, draft) {
 }
 
 /** Спросить у ассистента, что ответить. */
-async function askAssistant(text, threadId, clientName, scenarioOnly = false) {
+async function askAssistant(text, threadId, clientName, scenarioOnly = false, welcomeIds) {
   try {
     const r = await fetch(`${SALON_URL}/api/salons/ai/reply`, {
       method: 'POST',
@@ -109,7 +110,7 @@ async function askAssistant(text, threadId, clientName, scenarioOnly = false) {
         Authorization: `Bearer ${INTERNAL_TOKEN}`,
       },
       body: JSON.stringify({ text, thread_id: threadId, channel: 'instagram', client_name: clientName,
-        ...(scenarioOnly ? { scenario_only: true } : {}) }),
+        ...(scenarioOnly ? { scenario_only: true } : {}), welcome_ids: welcomeIds }),
       // 60 с, а не 25: классификатор при сетевом сбое делает до трёх
       // попыток (мост до TypeSafe моргает), и на это у него свой бюджет
       // в 50 с. Прежние 25 с обрывали запрос снаружи посреди второй
@@ -191,6 +192,7 @@ export async function handleMessages(items) {
 
     const res = await saveMessages(it.threadId, [{
       from_me: it.fromMe,
+      mid: it.mid,
       body: it.text,
       stamp: it.at.toISOString(),
       has_media: !!it.mediaUrl,
@@ -198,8 +200,6 @@ export async function handleMessages(items) {
       // Ссылка на файл: store скачает его сразу. Ссылки Meta живут часы,
       // поэтому отложенная загрузка «при открытии в админке» не работает.
       media_url: it.mediaUrl || null,
-      // mid от Meta устойчив и уникален — он лучше вычисленного хеша,
-      // но saveMessages считает ключ сам, поэтому передаём его в stamp.
     }], clientId);
     stats.saved += res.saved;
 
@@ -209,14 +209,10 @@ export async function handleMessages(items) {
     // раз нельзя.
     if (!res.saved) continue;
 
-    // Режим обкатки: отвечаем только аккаунтам из белого списка.
-    // Сообщение уже сохранено выше — администратор увидит переписку
-    // целиком, просто ассистент в неё не вмешивается.
+    // Вне списка обычный расчёт по-прежнему запрещён. Вложение ждёт
+    // вместе с текстом: у всей пачки один кандидат на приветствие.
     const scenarioOnly = !(await autoReplyAllowed(it.threadId));
-    if (scenarioOnly && !it.text) {
-      stats.skipped += 1;
-      continue;
-    }
+    const inbound = !it.missingTimestamp && !it.unsupported && res.inbound;
 
     // Связывание по номеру из текста.
     if (!scenarioOnly && !clientId && it.text) {
@@ -235,6 +231,11 @@ export async function handleMessages(items) {
     // незамеченным до тех пор, пока кто-нибудь не откроет CRM. Классификатор
     // не зовём (ему нечего разбирать), шлём уведомление напрямую.
     if (!it.text) {
+      if (AUTOREPLY && inbound && (it.mediaUrl || ['image','audio','video','file','voice'].includes(it.type))) {
+        replyQueue.push(it.threadId, { text: '', clientId, scenarioOnly, inbound });
+        stats.queued++;
+      }
+      if (scenarioOnly) { stats.skipped++; continue; }
       await saveDraft(it.threadId, null, false);
       stats.drafts++;
       const whoMedia = profile?.username || await threadUsername(it.threadId);
@@ -249,7 +250,7 @@ export async function handleMessages(items) {
     // Ответ готовится не сразу, а по пачке: клиент часто пишет несколькими
     // сообщениями подряд, и отвечать надо на всё написанное, а не на первую
     // реплику (см. queue.js).
-    replyQueue.push(it.threadId, { text: it.text, who: who ? '@' + who : null, clientId, scenarioOnly });
+    replyQueue.push(it.threadId, { text: it.text, who: who ? '@' + who : null, clientId, scenarioOnly, inbound });
     stats.queued++;
   }
 
@@ -284,18 +285,30 @@ export function replyQueueSize() {
  */
 async function answerBatch(threadId, batch) {
   const text = joinTexts(batch.map(b => b.text));
-  if (!text) return;
-  const last = batch[batch.length - 1];
+  const last = batch.findLast(b => b.text) || batch.at(-1);
   const { who, clientId } = last;
   if (batch.length > 1) console.log(`[IG][ии] ${threadId}: пачка из ${batch.length} сообщ.`);
 
   const scenarioOnly = batch.some(b => b.scenarioOnly) || !(await autoReplyAllowed(threadId));
-  const d = await askAssistant(text, threadId, who, scenarioOnly);
+  const ids = AUTOREPLY && batch.every(b => b.inbound) ? batch.map(b => b.inbound) : undefined;
+  const d = text ? await askAssistant(text, threadId, who, scenarioOnly, ids) : { ok: true, action: 'skipped' };
   if (!d.ok) {
     console.warn(`[IG][ии] ${threadId}: ${d.reason}`);
     return;
   }
 
+  const welcome = AUTOREPLY && !d.scenario_delivery && await prepareWelcome(threadId, batch);
+  const greetingOnly = welcome && d.reply === welcome.body && !d.reply_parts?.length;
+  const prefix = welcome && !greetingOnly && !scenarioOnly && d.action === 'sent'
+    && combineWelcome(d, welcome.body) ? welcome : null;
+  if (welcome && !prefix) {
+    if (d.action === 'draft' && d.reply) await saveDraft(threadId, d.reply, false);
+    const sent = await sendMessage(threadId, welcome.body, { welcome });
+    if (sent.ok && sent.messageId) {
+      await persistScenarioPart(threadId, { type: 'text', text: welcome.body }, sent.messageId, clientId);
+    }
+    if (greetingOnly || scenarioOnly || d.action !== 'sent') return;
+  }
   if (d.action === 'skipped') return;
 
   if (d.scenario_delivery) {
@@ -332,11 +345,11 @@ async function answerBatch(threadId, batch) {
   // его только вместе с отправляемым ответом и только при autosend шаблона,
   // поэтому для черновика частей нет. Общий выключатель канала тоже уважаем:
   // при INSTAGRAM_AUTOREPLY=false сервис не пишет клиенту ничего.
+  const beforeSend = async () => (!welcome || await topicStillEnabled(d.topic)) && autoReplyAllowed(threadId);
   let introSent = false;
   if (AUTOREPLY && d.action === 'sent' && Array.isArray(d.reply_parts) && d.reply_parts.length) {
-    const beforeSend = () => autoReplyAllowed(threadId);
     if (!(await beforeSend())) return;
-    const r = await sendParts(threadId, d.reply_parts, clientId, { beforeSend });
+    const r = await sendParts(threadId, d.reply_parts, clientId, { beforeSend, prefix });
     // Подпись «Ассистент» на текстах вступления: иначе salon-service примет
     // их за ручные сообщения менеджера и бот заглушит сам себя.
     for (const p of d.reply_parts.slice(0, r.sent)) {
@@ -381,10 +394,16 @@ async function answerBatch(threadId, batch) {
 
   // Между вступлением и ответом — та же пауза, что внутри связки.
   if (introSent) await sleep(rnd(1500, 3500));
-  const beforeSend = () => autoReplyAllowed(threadId);
   if (!(await beforeSend())) return;
-  const sent = await sendMessage(threadId, d.reply, { beforeSend });
+  const sent = await sendMessage(threadId, d.reply, { beforeSend, prefix: introSent ? null : prefix });
   if (sent.blocked) return;
+  if (prefix && !introSent && sent.ok) {
+    // HTTP 200 без provider MID не доказывает доставку и не снимает черновик.
+    if (!sent.messageId) return;
+    await persistScenarioPart(threadId, { type: 'text', text: d.reply }, sent.messageId, clientId);
+    await clearDraft(threadId);
+    return;
+  }
   if (sent.ok) {
     await clearDraft(threadId);
     await saveMessages(threadId, [{

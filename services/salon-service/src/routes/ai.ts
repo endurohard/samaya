@@ -21,6 +21,7 @@ import {
 } from '../ai/price-dialog';
 import { looksLikeServiceInterest, renderPrices, isSurveyAnswer, parsePriceZones } from '../ai/price';
 import { legsIntroFor, markIntroSent, LEGS_INTRO_TOPIC } from '../ai/intro';
+import { welcome, welcomeSchema } from '../ai/welcome';
 import { humanTakeoverReason } from '../ai/human-takeover';
 import { parseParts } from '../ai/parts';
 import type { ReplyPart } from '../ai/parts';
@@ -210,6 +211,13 @@ router.post('/scenario-delivered', serviceOrUser, async (req: ExpressRequest,res
     return res.json(await acknowledgeScenario(req.auth.company_id,req.body));
   } catch(e) {return next(e);}
 });
+router.post('/welcome', serviceOrUser, async (req: ExpressRequest,res,next) => {
+  try {
+    if(req.auth?.role!=='service') throw new HttpError(403,'Только сервис канала');
+    const body=await welcome(req.auth.company_id,welcomeSchema.parse(req.body));
+    return res.json({ok:body!==null,body});
+  } catch(e) {return next(e);}
+});
 router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
   try {
     const { text, thread_id, channel, client_name } = z.object({
@@ -241,7 +249,8 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
         console.warn('[ai] текущий сценарий недоступен:', (e as Error).message);
       }
     }
-    const configured = await configuredReply({company:companyId,channel:ch,thread:thread_id,text,name:client_name,only:scenarioOnly})
+    const welcomeIds = req.auth?.role==='service' && ch==='instagram' ? req.body.welcome_ids : undefined;
+    const configured = await configuredReply({company:companyId,channel:ch,thread:thread_id,text,name:client_name,only:scenarioOnly,welcomeIds})
       .catch((e): ScenarioResult => {
         console.warn('[ai] конфигурация сценария не подтверждена:',(e as Error).message);
         return {decision:{ok:true,topic:null,template:null,confidence:0,action:'draft' as const,reply:null,reason:'сценарий недоступен — нужен администратор'},parts:[]};

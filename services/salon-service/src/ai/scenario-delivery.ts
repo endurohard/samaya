@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { pool } from '../db';
 import { HttpError } from '../middleware';
 import { humanTakeoverReason } from './human-takeover';
+import { welcome } from './welcome';
 import { variantSchema } from './template-scenarios';
 const deny=()=>new HttpError(409,'Доставка сценария не подтверждена','SCENARIO_DELIVERY_DENIED');
 const part=z.discriminatedUnion('type',[
@@ -66,6 +67,10 @@ export async function authorizeScenario(company:string,body:unknown) {
     if(!p||!p.valid||p.revoked_at||p.delivered_at||p.channel!==input.channel||p.thread_id!==input.thread_id||p.recipient_id!==input.recipient_id
       ||p.consumed!==input.part_index||!isDeepStrictEqual(p.payloads[input.part_index],input.payload)) throw deny();
     await current(db,company,p);
+    const greeting=p.next_state.greeting;
+    if(input.consume && input.part_index===0 && greeting) {
+      if(!await welcome(company,{company_id:company,thread_id:p.thread_id,ids:greeting.ids,body:greeting.body},db)) throw deny();
+    }
     if(input.consume) await db.query('UPDATE ai.scenario_deliveries SET consumed=consumed+1 WHERE permit=$1',[input.permit]);
     return {ok:true};
   });
