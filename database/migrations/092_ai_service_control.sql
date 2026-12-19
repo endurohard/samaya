@@ -24,6 +24,7 @@ CREATE TRIGGER guard_retired_zone BEFORE INSERT OR UPDATE OF enabled ON ai.price
 DO $$
 DECLARE tenant constant uuid := '00000000-0000-0000-0000-000000000001';
 BEGIN
+ UPDATE ai.price_zones SET enabled=false,updated_at=now() WHERE company_id=tenant AND zone_key='chin' AND enabled;
  INSERT INTO ai.retired_services(company_id,zone_key,title,aliases,replacement_key)
  SELECT company_id,zone_key,title,ARRAY['подбородок','второй подбородок','овал лица','подбородка','подбородку','овала лица'], 'contour_lift'
  FROM ai.price_zones WHERE company_id=tenant AND zone_key='chin' AND NOT enabled ON CONFLICT DO NOTHING;

@@ -18,11 +18,12 @@ it.skipIf(process.env.CONTROL_PG!=='1')('изоляция, подтвержде�
  CREATE TABLE ai.channel_settings(company_id uuid,channel text,test_mode boolean,test_users text[]);
  CREATE TABLE ai.template_scenarios(company_id uuid,template_id uuid,variants jsonb);
  CREATE TABLE instagram.threads(company_id uuid,thread_id text,ai_draft text,ai_draft_at timestamptz,ai_safe boolean);
- INSERT INTO ai.price_zones VALUES ('${id}','chin','второй подбородок',false),('${id}','contour_lift','Contour Lift',true),('${id}','arms','Руки',true);
+ INSERT INTO ai.price_zones VALUES ('${id}','chin','второй подбородок',true),(gen_random_uuid(),'chin','другой салон',true),('${id}','contour_lift','Contour Lift',true),('${id}','arms','Руки',true);
  INSERT INTO ai.reply_templates(company_id,topic,title,enabled,autosend,body,matcher) VALUES ('${id}','greeting','Приветствие',true,true,'Здравствуйте!',''),('${id}','liposakciya_ruk','Цена',true,true,'Текст','галифе, подбородок, колени');
  INSERT INTO instagram.threads VALUES ('${id}','a','Подбородок — 150 000 ₽'),('${id}','b','Contour Lift овал лица'),('${id}','c','Руки — стоимость'),(gen_random_uuid(),'d','Подбородок — 150 000 ₽');`);
  const file='../../database/migrations/092_ai_service_control.sql';
  const migration=readFileSync(file,'utf8');await db.query(migration);await db.query(migration);
+ expect((await db.query(`select enabled from ai.price_zones where zone_key='chin' order by company_id=$1 desc`,[id])).rows).toEqual([{enabled:false},{enabled:true}]);
  expect((await db.query('select thread_id from instagram.threads where ai_draft is null')).rows).toEqual([{thread_id:'a'}]);
  expect((await db.query('select matcher from ai.reply_templates where topic=$1',['liposakciya_ruk'])).rows[0].matcher).toBe('галифе, колени');
  vi.doMock('../db',()=>({pool:db}));

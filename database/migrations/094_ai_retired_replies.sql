@@ -2,7 +2,8 @@
 -- Убираем только сумму из первой строки исходного шаблона, сохраняя правки ниже.
 UPDATE ai.reply_templates
    SET body = regexp_replace(body, '^(CONTOUR LIFT [^\r\n]*)300[.]000₽', '\1{цена:contour_lift}')
- WHERE topic = 'contour_lift' AND body ~ '^CONTOUR LIFT [^\r\n]*300[.]000₽';
+ WHERE company_id = '00000000-0000-0000-0000-000000000001'
+   AND topic = 'contour_lift' AND body ~ '^CONTOUR LIFT [^\r\n]*300[.]000₽';
 
 -- Явный перевод кириллицы нужен в кластерах с LC_CTYPE=C. Имена в каталоге
 -- сравниваются как слова, а не как регулярные выражения администратора.
@@ -19,7 +20,14 @@ CREATE OR REPLACE FUNCTION ai.reply_is_unsafe(tenant uuid, message text, topic_k
 RETURNS boolean LANGUAGE plpgsql STABLE AS $$
 DECLARE
   words text := ai.reply_words(message);
-  amount text[];
+  part text;
+  in_contour boolean := false;
+  city_pattern constant text := '(москв[аеу]|мск|каспийск[ае]?)';
+  city text;
+  pair text[];
+  price numeric;
+  moscow numeric;
+  kaspiysk numeric;
 
   contour boolean := words LIKE '% contour lift %' OR words LIKE '% контур лифт %';
 BEGIN
@@ -27,17 +35,39 @@ BEGIN
   IF contour THEN
     -- Компонент утверждённого комплекса не самостоятельное предложение.
     words := replace(words,' лл овал лица средней нижней трети и шеи ', ' ');
-    -- В очереди могла остаться старая шапка даже после правки шаблона.
-    -- Суммы других услуг в отдельных строках не относятся к Contour.
-    FOR amount IN
-      SELECT regexp_matches(line, '([0-9]{2,3}[ .,  ][0-9]{3}|[0-9]{5,})', 'g')
-        FROM regexp_split_to_table(message, E'[\r\n]+') line
-       WHERE ai.reply_words(line) ~ ' (contour lift|контур лифт) '
+    SELECT z.price_moscow, z.price_kaspiysk INTO moscow, kaspiysk
+      FROM ai.price_zones z WHERE z.company_id=tenant
+       AND z.zone_key='contour_lift' AND z.enabled AND NOT z.by_weight;
+
+    -- Сначала склеиваем разряды, иначе запятая в 300,000 выглядит как конец пары.
+    FOR part IN
+      SELECT ai.reply_words(fragment) FROM regexp_split_to_table(
+        regexp_replace(message, '(?<![0-9])([0-9]{2,3})[ .,  \t]+([0-9]{3})(?![0-9])', '\1\2', 'g'),
+        '[\r\n;/|•]+|(?<=[0-9]{5}\s*₽?\s*),') fragment
     LOOP
-      IF NOT EXISTS (SELECT FROM ai.price_zones z WHERE z.company_id=tenant
-          AND z.zone_key='contour_lift' AND z.enabled AND NOT z.by_weight
-          AND regexp_replace(amount[1],'[^0-9]','','g')::numeric IN (z.price_kaspiysk,z.price_moscow))
-      THEN RETURN true; END IF;
+      CONTINUE WHEN part = '  ';
+      -- После заголовка разрешены строки прайса, но не захватываем следующую услугу.
+      IF part ~ ' (contour lift|контур лифт) ' THEN
+        in_contour := true;
+        city := substring(part FROM (' ' || city_pattern || ' (?:contour lift|контур лифт) '));
+      ELSIF NOT in_contour OR part !~ ('^ (?:(?:в|для|цена|стоимость|от|' || city_pattern || ') )*([0-9]{5,}|$)') THEN
+        in_contour := false;
+        CONTINUE;
+      END IF;
+      -- У ручного кода две пары, у готового ответа может остаться только сумма.
+      FOR pair IN SELECT regexp_matches(part,
+        ' (?:' || city_pattern || ' (?:цена |стоимость |от )?([0-9]{5,})|'
+        || '([0-9]{5,})(?: (?:руб |р )?(?:в |для )?' || city_pattern || ')?)(?= )', 'g')
+      LOOP
+        price := coalesce(pair[2], pair[3])::numeric;
+        city := coalesce(pair[1], pair[4], city);
+        IF NOT coalesce(CASE WHEN city LIKE 'м%' THEN price = moscow
+                             WHEN city LIKE 'к%' THEN price = kaspiysk
+                             ELSE price IN (moscow, kaspiysk) END, false)
+        THEN RETURN true; END IF;
+        city := NULL;
+      END LOOP;
+      IF part !~ '[0-9]{5,}' THEN city := substring(part FROM (' ' || city_pattern || ' ')); END IF;
     END LOOP;
   END IF;
   RETURN EXISTS (

@@ -10,7 +10,8 @@ import router from '../routes/ai';
 
 vi.mock('../db', () => ({ pool: { query: vi.fn() } }));
 const url = process.env.RETIRE_TEST_DATABASE_URL;
-const company = '10000000-0000-4000-8000-000000000094';
+const company = '00000000-0000-0000-0000-000000000001';
+const otherCompany = '10000000-0000-4000-8000-000000000094';
 
 it.skipIf(!url)('094: каталог, замена и ручной код на реальном SQL без сетевой отправки', async () => {
   expect(url).toBe('postgresql://atomic_fixture@127.0.0.1:55629/samaya_retire_test');
@@ -27,10 +28,13 @@ it.skipIf(!url)('094: каталог, замена и ручной код на �
       INSERT INTO ai.price_zones VALUES ('${company}','chin',true,150000,200000,false), ('${company}','old',true,150000,200000,false),
         ('${company}','contour_lift',true,315000,420000,false), ('${company}','holka',false,150000,200000,false);
       INSERT INTO ai.reply_templates(company_id,topic,body,shortcut,enabled,autosend) VALUES
+        ('${otherCompany}','contour_lift','CONTOUR LIFT (Morpheus 8) 300.000₽','5',true,true),
         ('${company}','contour_lift','CONTOUR LIFT (Morpheus 8) 300.000₽','5',true,true),
         ('${company}','price_chin','150 000 ₽','3',true,true), ('${company}','other','{цена:holka}','4',true,true),
         ('${company}','price_old','Цена 200 000 ₽','6',true,true);`);
     await db.query(readFileSync('../../database/migrations/094_ai_retired_replies.sql','utf8'));
+    expect((await db.query('SELECT body FROM ai.reply_templates WHERE company_id=$1', [otherCompany])).rows)
+      .toEqual([{ body: 'CONTOUR LIFT (Morpheus 8) 300.000₽' }]);
     expect([...(await loadZoneCatalog(company)).keys()]).toEqual(['contour_lift']);
     const templates = await loadTemplates(company);
     expect(templates.map(t => t.topic).sort()).toEqual(['contour_lift','other']);
@@ -49,6 +53,35 @@ it.skipIf(!url)('094: каталог, замена и ручной код на �
     };
     for (const code of ['3','4','6']) await expect(shortcut(code)).rejects.toMatchObject({code:'unsafe_reply'});
     expect(await shortcut('5')).toBe('CONTOUR LIFT (Morpheus 8) Каспийск — 315 000 ₽ / Москва — 420 000 ₽');
+    // Сумма Каспийска сама по себе допустима, но не для Москвы.
+    await db.query(`UPDATE ai.price_zones SET price_kaspiysk=300000, price_moscow=400000 WHERE zone_key='contour_lift'`);
+    const unsafe = async (text: string) => (await db.query('SELECT ai.reply_is_unsafe($1,$2) AS blocked', [company, text])).rows[0].blocked;
+    for (const text of [
+      'Contour Lift Москва — 300 000 ₽',
+      'Contour Lift Москва 400000 Каспийск 400000',
+      'Contour Lift (лазерная липосакция средней, нижней трети и шеи, Morpheus 8) 150.000₽',
+      'Москва — Contour Lift 300 000 ₽',
+      'Contour Lift Москва — 400000, Каспийск — 400000',
+      'Contour Lift\nМосква:\n300 000 ₽',
+      'Contour Lift\nМосква — 150 000 ₽',
+      'Контур Лифт: Каспийск — 400.000 ₽',
+      'Contour Lift Москва: 400000 / Каспийск: 400,000',
+      'Contour Lift\nКаспийск — 300\u00a0000 ₽\nМосква — 300\u202f000 ₽',
+      'Contour Lift — 300 000 ₽ (Москва)',
+      'Contour Lift 400000 ₽ — Каспийск / 300000 ₽ — Москва',
+      'Contour Lift\nМосква — 150  000 ₽',
+    ]) expect.soft(await unsafe(text), text).toBe(true);
+    for (const text of [
+      'Contour Lift Москва — 400 000 ₽ / Каспийск — 300 000 ₽',
+      'Contour Lift\nКаспийск: 300.000 ₽\nМосква: 400,000 ₽',
+      'Contour Lift 400000 ₽ — Москва / 300000 ₽ — Каспийск',
+      'Contour Lift 400 000 ₽\nРуки Москва — 150 000 ₽',
+      'Contour Lift Москва — 400 000 ₽; Холка — 150 000 ₽',
+      'Contour Lift\nРуки\nМосква — 150 000 ₽',
+      'Contour Lift 400 000 ₽\nМосква — руки 150 000 ₽',
+      'Contour Lift 400 000 ₽\nСтоимость холки 150 000 ₽',
+      'Contour Lift — в каком городе вас интересует процедура?',
+    ]) expect.soft(await unsafe(text), text).toBe(false);
     await db.query(`UPDATE ai.price_zones SET enabled=false WHERE zone_key='contour_lift'`);
     await expect(shortcut('5')).rejects.toMatchObject({code:'unsafe_reply'});
     expect((await contourCityDecision(company,'овал лица Москва',d)).reply).toBeNull();

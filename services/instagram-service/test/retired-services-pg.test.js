@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 
 const url = process.env.RETIRE_TEST_DATABASE_URL;
-const company = '10000000-0000-4000-8000-000000000094';
+const company = '00000000-0000-0000-0000-000000000001';
 const body = 'CONTOUR LIFT (лазерная липосакция средней, нижней трети и шеи, а также Morpheus 8 и FaceTite) 300.000₽\n\n🔴 ЛЛ овал лица, средней, нижней трети и шеи (устраняет жировые ловушки)\n🔴 FaceTite (подтягивает кожу и мышцы платизмы)\n🔴 Микроигольчатый RF-лифтинг Morpheus 8 (уплотняет и сокращает кожный лоскут)';
 
 test('094: замена цены, код, повторная попытка и очередь', { skip: !url }, async t => {
