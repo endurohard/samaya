@@ -46,14 +46,15 @@ export async function topicStillEnabled(topic) {
   } catch { return false; }
 }
 
-// Для Contour последний вопрос должен дословно совпадать с журналом.
-// Отдельная отправка также нужна, когда склейка обрежет ответ Graph.
+// Отдельная отправка нужна, когда склейка обрежет ответ Graph.
 export function combineWelcome(d, body) {
   const first = d.reply_parts?.[0];
-  if (first ? first.type !== 'text' : d.topic === 'contour_lift') return false;
+  if (first && first.type !== 'text') return false;
   const text = first ? first.text : d.reply;
   if (!text) return false;
-  const rest = text.startsWith(body) ? text.slice(body.length).trimStart()
+  // Вопрос Contour сверяется с журналом дословно, включая начало строки.
+  const rest = d.topic === 'contour_lift' ? text
+    : text.startsWith(body) ? text.slice(body.length).trimStart()
     : text.replace(/^\s*(?:здравствуйте|здравствуй|добрый (?:день|вечер)|доброе утро|привет)(?=[\s!.,)]|$)[\s!.,)🌷🌹💖🤍❤️]*/iu, '');
   const combined = rest ? `${body}\n\n${rest}` : body;
   if (combined.length > 1000) return false;

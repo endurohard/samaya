@@ -113,15 +113,55 @@ test('Приветствие: webhook → очередь → salon → Graph →
     await hours();await handleMessages([msg('h')]);await drain();
     assert.deepEqual(texts(),[hello+'\n\nРаботаем ежедневно.']);
   });
-  await t.test('отдельно разрешённый сценарий вне списка — точные части и подтверждённый flow',async()=>{
+  await t.test('Contour Lift: одно сообщение, только точная доставка открывает продолжение по городу',async()=>{
+    await hours();choice='contour_lift';
+    const {contextualContourCity,CONTOUR_CITY_CONTEXT_SQL}=req(path.join(backend,'services/salon-service/src/ai/contour-city.ts'));
+    const context=()=>contextualContourCity(company,'instagram','123','Москва');
+    await db.query(`INSERT INTO ai.reply_templates(company_id,topic,title,matcher,body,enabled,autosend)
+      VALUES($1,'contour_lift','Contour Lift','Contour Lift','Стоимость {цена:contour_lift}',true,true)`,[company]);
+    await handleMessages([msg('contour','Сколько стоит Contour Lift?')]);await drain();
+    const {reply}=(await db.query("SELECT reply FROM ai.reply_log WHERE topic='contour_lift' AND action='sent'")).rows[0];
+    assert.match(reply,/город/iu);
+    assert.deepEqual(texts(),[hello+'\n\n'+reply]);
+    const expected={topic:'contour_lift',previousQuestion:reply,expectedField:'city'};
+    assert.deepEqual(await context(),expected);
+    for(const sql of [
+      "UPDATE instagram.messages SET body='лишнее'||body WHERE from_me",
+      "UPDATE instagram.messages SET body=replace(body,chr(10)||chr(10),chr(10)) WHERE from_me",
+      "UPDATE instagram.messages SET author_name='Менеджер' WHERE from_me",
+      "UPDATE instagram.messages SET ig_id='  ' WHERE from_me",
+      "UPDATE instagram.messages SET ig_id='123_0123456789abcdef0123' WHERE from_me",
+      "UPDATE instagram.messages SET ig_id='dm:'||repeat('a',64) WHERE from_me",
+      "UPDATE instagram.messages SET sent_at=(SELECT created_at FROM ai.reply_log) WHERE from_me",
+      "UPDATE instagram.messages SET created_at=(SELECT claimed_at FROM instagram.welcome_claims) WHERE from_me",
+      "UPDATE instagram.welcome_claims SET claimed_at=(SELECT created_at FROM ai.reply_log)",
+      "UPDATE instagram.welcome_claims SET thread_id='456'",
+      "UPDATE ai.welcome_settings SET approved_body='Подмена'",
+      "INSERT INTO instagram.messages(ig_id,company_id,thread_id,from_me,body,sent_at) SELECT 'later',company_id,thread_id,true,'Другой ответ',clock_timestamp() FROM instagram.threads",
+    ]) {
+      await db.query('BEGIN');
+      try {
+        assert.equal((await db.query(sql)).rowCount,1);
+        const result=await db.query(CONTOUR_CITY_CONTEXT_SQL,[company,'instagram','123']);
+        assert.equal(result.rows[0].delivered,false,sql);
+      }
+      finally {await db.query('ROLLBACK');}
+    }
+    await db.query('UPDATE instagram.messages SET body=$1 WHERE from_me',[reply]);
+    await db.query('DELETE FROM instagram.welcome_claims');
+    assert.deepEqual(await context(),expected);
+  });
+  for(const exempt of [false,true]) await t.test(`сценарий вне списка: test_exempt=${exempt}`,async()=>{
     await reset();choice='scenario_fixture';
     const template=(await db.query(`INSERT INTO ai.reply_templates(company_id,topic,title,matcher,body,enabled,autosend) VALUES($1,'scenario_fixture','Услуга','Услуга','Legacy',true,true) RETURNING id`,[company])).rows[0].id;
-    const variants=[{city:'moscow',matcher:'Вопрос об услуге',enabled:true,autosend:true,test_exempt:true,
+    const variants=[{city:'moscow',matcher:'Вопрос об услуге',enabled:true,autosend:true,test_exempt:exempt,
       steps:[{type:'text',text:'Здравствуйте! Услуга',after:'auto'},{type:'text',text:'Вторая часть',after:'stop'}]}];
     await db.query('INSERT INTO ai.template_scenarios(company_id,template_id,version,variants) VALUES($1,$2,1,$3::jsonb)',[company,template,JSON.stringify(variants)]);
     await handleMessages([msg('f','Расскажите об услуге в Москве')]);await drain();
-    assert.deepEqual(texts(),[hello+'\n\nУслуга','Вторая часть']);
-    assert.equal((await db.query('SELECT * FROM ai.scenario_flows')).rowCount,1);
+    assert.equal((await db.query('SELECT topic FROM ai.reply_log')).rows[0].topic,choice);
+    assert.deepEqual(texts(),exempt?[hello+'\n\nУслуга','Вторая часть']:[hello]);
+    assert.equal((await db.query('SELECT * FROM ai.scenario_flows')).rowCount,exempt?1:0);
+    if(!exempt) assert.equal((await db.query('SELECT * FROM ai.scenario_deliveries')).rowCount,0);
   });
   await t.test('вложение без текста — только приветствие, без потери черновика',async()=>{
     await reset();await store.saveDraft('123','Черновик',false);
@@ -165,6 +205,32 @@ test('Приветствие: webhook → очередь → salon → Graph →
     assert.equal((await handleMessages([msg('a','повтор')])).saved,0);
     await handleMessages([msg('c','Ещё вопрос')]);await drain();assert.deepEqual(texts(),[hello]);
     assert.equal((await db.query('SELECT * FROM instagram.messages WHERE from_me')).rowCount,0);
+  });
+  for(const tie of [false,true]) await t.test(`разные воркеры: один старт сессии, равные даты: ${tie}`,async()=>{
+    await reset();
+    const {prepareWelcome}=await import('../src/welcome.js');
+    const start=Date.now()-2000;
+    const batches=await Promise.all(['first','second'].map((mid,i)=>store.saveMessages('123',[
+      {mid,body:'Вопрос',stamp:new Date(start+(tie?0:i*1000)).toISOString()},
+    ])));
+    if(tie) await db.query('UPDATE instagram.messages SET created_at=sent_at');
+    const tokens=await Promise.all(batches.map(b=>prepareWelcome('123',[b])));
+    assert.equal(tokens.filter(Boolean).length,1);
+    if(!tie) assert.ok(tokens[0]);
+    const winner=tokens.find(Boolean);
+    assert.ok((await sendMessage('123',hello,{welcome:winner})).ok);
+    assert.deepEqual(texts(),[hello]);
+    assert.equal((await db.query('SELECT * FROM instagram.welcome_claims')).rowCount,1);
+    for(const b of batches) assert.equal(await prepareWelcome('123',[b]),null);
+  });
+  await t.test('FAQ в пачке и более позднее исходящее отдельно блокируют старт',async()=>{
+    const {prepareWelcome}=await import('../src/welcome.js');
+    for(const outgoing of [false,true]) {
+      await reset();
+      const first=await store.saveMessages('123',[{mid:'a',body:'Вопрос',stamp:new Date(Date.now()-2000).toISOString()}]);
+      const next=await store.saveMessages('123',[{mid:'b',from_me:outgoing,body:outgoing?'Ответ':'Лазерная липосакция ‼️НОГ‼️',stamp:new Date().toISOString()}]);
+      assert.equal(await prepareWelcome('123',outgoing?[first]:[first,next]),null);
+    }
   });
   await t.test('конкурентный захват и подмена на реальном Graph sink',async()=>{
     const {prepareWelcome}=await import('../src/welcome.js');

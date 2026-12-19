@@ -34,12 +34,20 @@ export async function welcome(company:string, input:z.infer<typeof welcomeSchema
       FROM ai.welcome_settings w JOIN ai.reply_templates t ON t.company_id=w.company_id AND t.topic='greeting'
       JOIN ai.channel_settings c ON c.company_id=w.company_id AND c.channel='instagram'
       JOIN instagram.threads h ON h.company_id=w.company_id AND h.thread_id=$2
+      CROSS JOIN LATERAL (
+        SELECT sent_at,created_at,ig_id FROM instagram.messages
+        WHERE company_id=w.company_id AND thread_id=$2 AND NOT from_me AND ig_id=ANY($3::text[])
+        ORDER BY sent_at,created_at,ig_id LIMIT 1
+      ) AS first_in
       WHERE w.company_id=$1 AND w.enabled AND w.idle_days BETWEEN 1 AND 365
         AND t.enabled AND t.autosend AND w.approved_body=t.body
+        -- Позднее входящее другого воркера не отменяет старт. При равных датах
+        -- порядок задаёт MID. Исходящее блокирует и после начала пачки.
         AND NOT EXISTS (SELECT 1 FROM instagram.messages other
-          WHERE other.company_id=w.company_id AND other.thread_id=$2 AND NOT (other.ig_id=ANY($3::text[]))
-            AND other.sent_at >= (SELECT min(sent_at) FROM instagram.messages WHERE company_id=w.company_id AND thread_id=$2 AND ig_id=ANY($3::text[]))
-                            - CASE WHEN other.from_me THEN interval '5 minutes' ELSE w.idle_days*interval '24 hours' END)
+          WHERE other.company_id=w.company_id AND other.thread_id=$2
+            AND ((other.from_me AND other.sent_at >= first_in.sent_at - interval '5 minutes')
+              OR (NOT other.from_me AND other.sent_at >= first_in.sent_at - w.idle_days*interval '24 hours'
+                AND (other.sent_at,other.created_at,other.ig_id) < (first_in.sent_at,first_in.created_at,first_in.ig_id))))
         AND NOT EXISTS (SELECT 1 FROM instagram.welcome_claims a WHERE a.company_id=w.company_id AND a.thread_id=$2
           AND a.claimed_at>clock_timestamp()-w.idle_days*interval '24 hours')
       FOR SHARE OF w,t,c,h`,[company,thread,ids]);

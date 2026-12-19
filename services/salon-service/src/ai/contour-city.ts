@@ -38,7 +38,20 @@ export async function contourCityDecision(companyId: string, text: string, d: De
  * часов провайдера не доказывают новую доставку. При равенстве — fail closed.
  */
 export const CONTOUR_CITY_CONTEXT_SQL = `SELECT l.topic, l.action, l.reply,
-       COALESCE((SELECT m.body = l.reply
+       COALESCE((SELECT (m.body = l.reply OR (
+                          -- Только склейка из Graph: ключи DOM и входящих не доказывают отправку.
+                          l.channel='instagram' AND l.topic='contour_lift' AND l.action='sent'
+                          AND m.author_name='Ассистент' AND m.author_id IS NULL AND m.msg_type='text'
+                          AND length(m.ig_id) BETWEEN 1 AND 2048 AND m.ig_id !~ '[[:space:]]|^dm:'
+                          AND NOT starts_with(m.ig_id, m.thread_id || '_')
+                          AND EXISTS (
+                            SELECT 1 FROM ai.welcome_settings w
+                            JOIN instagram.welcome_claims c ON c.company_id=w.company_id
+                            WHERE w.company_id=l.company_id AND c.thread_id=l.thread_id
+                              AND c.claimed_at > l.created_at AND c.claimed_at < m.sent_at AND c.claimed_at < m.created_at
+                              AND btrim(w.approved_body) <> ''
+                              AND m.body = w.approved_body || chr(10) || chr(10) || l.reply
+                          )))
                         AND m.sent_at > l.created_at AND m.created_at > l.created_at
                         AND m.sent_at > now() - interval '30 minutes'
                    FROM instagram.messages m
