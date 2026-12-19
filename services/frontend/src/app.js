@@ -8,6 +8,7 @@ import {
 } from './modules/utils.js';
 import QRCode from 'qrcode';
 import { openScenarioSettings } from './scenario-settings.js';
+import { loadAiControl } from './ai-control.js';
 import { openTemplateEditor } from './template-editor.js';
 import { bookingDuration, bookingSlotTimes, sortJournalBookings, bookingServiceRows, canBackdateBooking, bookingTimeIsPast } from './modules/booking-ui.js';
 import { toast } from './modules/toast.js';
@@ -8619,13 +8620,14 @@ import {
       b.classList.toggle('active', b.dataset.aiTab === tab);
     });
     const map = {
-      templates: 'aiTabTemplates', price: 'aiTabPrice', try: 'aiTabTry',
+      templates: 'aiTabTemplates', control: 'aiTabControl', price: 'aiTabPrice', try: 'aiTabTry',
       log: 'aiTabLog', telegram: 'aiTabTelegram',
     };
     for (const [key, id] of Object.entries(map)) {
       const el = document.getElementById(id);
       if (el) el.hidden = (key !== tab);
     }
+    if (tab === 'control') void loadAiControl(document.getElementById(map.control), apiCall, () => decodeJwt(store.access)?.role === 'owner');
     if (tab === 'log') void loadAiLog();
     if (tab === 'telegram') void loadAiTelegram();
     if (tab === 'price') void loadAiPrice();

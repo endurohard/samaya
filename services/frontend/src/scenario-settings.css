@@ -1,3 +1,16 @@
+#aiTabControl { overflow-wrap: anywhere; font-size: 14px; line-height: 1.5; }
+#aiTabControl .card { padding: 16px; margin-bottom: 12px; }
+#aiTabControl .card-title { margin-bottom: 8px; }
+.aic-editor { display: grid; gap: 10px; margin-top: 10px; }
+.aic-editor > *, .aic-editor :is(input,textarea,select) { min-width: 0; max-width: 100%; }
+.aic-editor :is(textarea,select) { display: block; width: 100%; }
+.aic-editor input[type=number] { width: 90px; }
+.aic-editor [role=alert] { color: var(--danger); }
+.aic-row { border-top: 1px solid var(--border, #eee); padding: 10px 0; }
+.aic-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.aic-line > :first-child { flex: 1 1 200px; }
+#aiTabControl .hint { margin: 4px 0; }
+
 /* Общие боевые токены; длинная форма прокручивается между неподвижными краями. */
 .scenario-backdrop {
   position: fixed; inset: 0; z-index: 3000; padding: 20px;
