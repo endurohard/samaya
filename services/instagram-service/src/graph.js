@@ -322,7 +322,10 @@ async function sendMessageOnce(recipientIgsid, text, opts) {
   const target = viaInstagramLogin ? 'me' : cred.igId;
   const url = `https://${cred.host}/${cred.version}/${target}/messages`;
   try {
-    if (await unsafeReply(wireText)) return UNSAFE_REPLY;
+    // У сценария единственный путь — сверка точного payload и цен в salon-service.
+    // Исключаем все ветки, где ручной контекст или приветствие заменяют эту сверку.
+    if (opts.scenario && (opts.context || opts.welcome || opts.prefix)) return AUTO_REPLY_BLOCKED;
+    if (!opts.scenario && await unsafeReply(wireText)) return UNSAFE_REPLY;
     // Склейка не получает исключения: после захвата остаётся обычный
     // транспортный допуск. Без него разрешён только точный одиночный текст.
     if (opts.prefix && (text !== wireText || !wireText.startsWith(opts.prefix.body)
@@ -471,7 +474,8 @@ export async function graphCall(method, relPath, { query = {}, body = null, cont
         && Object.keys(body).length === 2 && Object.keys(body.message).length === 1
         && typeof body.message.text === 'string' && !Object.keys(query).length
         ? { type: 'text', text: body.message.text } : null;
-      if (deliveryTarget && await unsafeReply(content.join('\n'))) return UNSAFE_REPLY;
+      if (scenario && (context || !payload)) return AUTO_REPLY_BLOCKED;
+      if (deliveryTarget && !scenario && await unsafeReply(content.join('\n'))) return UNSAFE_REPLY;
       if (deliveryTarget && !(await transportAllowed(deliveryTarget,
         { context, beforeSend, scenario, payload, consumeScenario: true }))) return AUTO_REPLY_BLOCKED;
       const r = await fetch(url, {

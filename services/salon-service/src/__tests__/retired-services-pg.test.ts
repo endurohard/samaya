@@ -56,7 +56,36 @@ it.skipIf(!url)('094: каталог, замена и ручной код на �
     // Сумма Каспийска сама по себе допустима, но не для Москвы.
     await db.query(`UPDATE ai.price_zones SET price_kaspiysk=300000, price_moscow=400000 WHERE zone_key='contour_lift'`);
     const unsafe = async (text: string) => (await db.query('SELECT ai.reply_is_unsafe($1,$2) AS blocked', [company, text])).rows[0].blocked;
+    for (const price of ['90к', '90 тыс', '90 тысяч', '90 000']) {
+      const swapped = `Руки — ${price}\nМосква — 300 000 ₽\nКаспийск — 400 000 ₽\nContour Lift`;
+      const correct = `Руки — ${price}\nМосква — 400 000 ₽\nКаспийск — 300 000 ₽\nContour Lift`;
+      expect.soft(await unsafe(swapped), swapped).toBe(true);
+      expect.soft(await unsafe(correct), correct).toBe(false);
+    }
     for (const text of [
+      'Москва — 300 000 ₽\nКаспийск — 400 000 ₽\nПроцедура: Contour Lift',
+      '400к — Каспийск / 300 т.р. — МСК\nКонтур Лифт',
+      'Москва: 300 тыс.\nContour Lift\nКаспийск: 300к',
+      'Москва:\n150000 ₽\nContour Lift',
+      'В Москве сто пятьдесят тысяч рублей\nContour Lift',
+      'Руки — 150000 ₽\nМосква — 300к\nКаспийск — 400к\nContour Lift',
+      'МСК 300к / Каспийск 400 тыс.\nКонтур Лифт',
+      'Контур Лифт\nМСК 300к / Каспийск 400 тыс.',
+      'В Каспийске работает клиника\nContour Lift в Казани стоит 300000 ₽',
+      'Contour Lift в Москве стоит 300 000 ₽',
+      'Contour Lift в Москве стоит 150 тыс. ₽',
+      'Contour Lift в Москве по действующему прайсу обойдётся в 300 тысяч рублей',
+      'Contour Lift\nВ Москве сейчас будет 300к',
+      'Contour Lift 300 т.р. с учётом скидки в Москве',
+      'Contour Lift Москва и Каспийск — 300000 ₽',
+      'Contour Lift в Казани стоит 300000 ₽',
+      'Москва:\nContour Lift стоит 300000 ₽',
+      'Contour Lift в Москве стоит сто пятьдесят тысяч рублей',
+      'Contour Lift в Москве стоит 150тыс.руб.',
+      'Contour Lift в Москве стоит 150тысруб',
+      'Contour Lift в Москве стоит 150рублей',
+      'Contour Lift (Morpheus 8) в Москве стоит сто пятьдесят тысяч рублей',
+      'Contour Lift в Москве стоит 400 тыс. ₽, в Каспийске стоит 400 тыс. ₽',
       'Contour Lift Москва — 300 000 ₽',
       'Contour Lift Москва 400000 Каспийск 400000',
       'Contour Lift (лазерная липосакция средней, нижней трети и шеи, Morpheus 8) 150.000₽',
@@ -72,6 +101,17 @@ it.skipIf(!url)('094: каталог, замена и ручной код на �
       'Contour Lift\nМосква — 150  000 ₽',
     ]) expect.soft(await unsafe(text), text).toBe(true);
     for (const text of [
+      'Москва — 400 000 ₽\nКаспийск — 300 000 ₽\nПроцедура: Contour Lift',
+      '300к — Каспийск / 400 т.р. — МСК\nКонтур Лифт',
+      'Москва: 400 тыс.\nContour Lift\nКаспийск: 300к',
+      'Руки\nМосква — 150 000 ₽\nContour Lift 400000 ₽',
+      'Стоимость холки 150 000 ₽\nContour Lift Москва 400к',
+      'Руки — 150000 ₽\nМосква — 400к\nКаспийск — 300к\nContour Lift',
+      'МСК 400к / Каспийск 300 тыс.\nКонтур Лифт',
+      'Контур Лифт\nМСК 400к / Каспийск 300 тыс.',
+      'Contour Lift в Москве стоит 400 000 ₽',
+      'Contour Lift в Москве стоит 400 тыс. ₽, в Каспийске стоит 300 тыс. ₽',
+      'Contour Lift 300к в Каспийске',
       'Contour Lift Москва — 400 000 ₽ / Каспийск — 300 000 ₽',
       'Contour Lift\nКаспийск: 300.000 ₽\nМосква: 400,000 ₽',
       'Contour Lift 400000 ₽ — Москва / 300000 ₽ — Каспийск',
@@ -82,6 +122,14 @@ it.skipIf(!url)('094: каталог, замена и ручной код на �
       'Contour Lift 400 000 ₽\nСтоимость холки 150 000 ₽',
       'Contour Lift — в каком городе вас интересует процедура?',
     ]) expect.soft(await unsafe(text), text).toBe(false);
+    await db.query(`INSERT INTO ai.price_zones VALUES ($1,'chin',true,150000,200000,false)`, [otherCompany]);
+    const chinBlocked = async (tenant: string) => (await db.query(
+      `SELECT ai.reply_is_unsafe($1,'Подбородок — 150 000 ₽','price_chin') AS blocked`, [tenant],
+    )).rows[0].blocked;
+    expect(await chinBlocked(company)).toBe(true);
+    expect.soft(await chinBlocked(otherCompany)).toBe(false);
+    await db.query(`DELETE FROM ai.retired_services WHERE company_id=$1 AND zone_key='chin'`, [company]);
+    expect(await chinBlocked(company)).toBe(true);
     await db.query(`UPDATE ai.price_zones SET enabled=false WHERE zone_key='contour_lift'`);
     await expect(shortcut('5')).rejects.toMatchObject({code:'unsafe_reply'});
     expect((await contourCityDecision(company,'овал лица Москва',d)).reply).toBeNull();

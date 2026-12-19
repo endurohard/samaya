@@ -27,6 +27,8 @@ export async function welcome(company:string, input:z.infer<typeof welcomeSchema
   try {
     if (!tx) await db.query('BEGIN');
     const result = await db.query(`SELECT t.body,w.idle_days,c.test_users,c.test_mode,
+      -- Через JS Date потерялись бы микросекунды на границе паузы.
+      first_in.sent_at::text AS inbound_at,
       (SELECT array_agg(m.body) FROM instagram.messages m
        WHERE m.company_id=w.company_id AND m.thread_id=$2 AND NOT m.from_me
          AND m.ig_id=ANY($3::text[]) AND m.sent_at BETWEEN clock_timestamp()-interval '5 minutes' AND clock_timestamp()
@@ -46,10 +48,10 @@ export async function welcome(company:string, input:z.infer<typeof welcomeSchema
         AND NOT EXISTS (SELECT 1 FROM instagram.messages other
           WHERE other.company_id=w.company_id AND other.thread_id=$2
             AND ((other.from_me AND other.sent_at >= first_in.sent_at - interval '5 minutes')
-              OR (NOT other.from_me AND other.sent_at >= first_in.sent_at - w.idle_days*interval '24 hours'
+              OR (NOT other.from_me AND other.sent_at > first_in.sent_at - w.idle_days*interval '24 hours'
                 AND (other.sent_at,other.created_at,other.ig_id) < (first_in.sent_at,first_in.created_at,first_in.ig_id))))
         AND NOT EXISTS (SELECT 1 FROM instagram.welcome_claims a WHERE a.company_id=w.company_id AND a.thread_id=$2
-          AND a.claimed_at>clock_timestamp()-w.idle_days*interval '24 hours')
+          AND a.inbound_at > first_in.sent_at - w.idle_days*interval '24 hours')
       FOR SHARE OF w,t,c,h`,[company,thread,ids]);
     const row=result.rows[0];
     let allowed = result.rowCount===1 && row.incoming?.length===ids.length
@@ -60,9 +62,11 @@ export async function welcome(company:string, input:z.infer<typeof welcomeSchema
       && (body===undefined || body===row.body)
       && !await humanTakeoverReason(company,thread,undefined,db);
     if(allowed && body!==undefined) {
-      const claim=await db.query(`INSERT INTO instagram.welcome_claims(company_id,thread_id) VALUES($1,$2)
-        ON CONFLICT(company_id,thread_id) DO UPDATE SET claimed_at=clock_timestamp()
-        WHERE instagram.welcome_claims.claimed_at<=clock_timestamp()-$3::int*interval '24 hours'`,[company,thread,row.idle_days]);
+      const claim=await db.query(`INSERT INTO instagram.welcome_claims(company_id,thread_id,inbound_at)
+        VALUES($1,$2,$3::timestamptz)
+        ON CONFLICT(company_id,thread_id) DO UPDATE SET inbound_at=EXCLUDED.inbound_at,claimed_at=clock_timestamp()
+        WHERE instagram.welcome_claims.inbound_at <= EXCLUDED.inbound_at - $4::int*interval '24 hours'`,
+        [company,thread,row.inbound_at,row.idle_days]);
       allowed=claim.rowCount===1;
     }
     if (!tx) await db.query('COMMIT');

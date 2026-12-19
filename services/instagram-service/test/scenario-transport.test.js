@@ -6,7 +6,7 @@ process.env.INSTAGRAM_AUTOREPLY = 'true';
 process.env.SALON_SERVICE_URL = 'http://salon.fixture';
 let posts, checks, credentialRead;
 mock.module('../src/store.js', { namedExports: { pool: { query: async sql => {
-  if (sql.includes('ai.reply_is_unsafe')) return { rows: [] };
+  if (sql.includes('ai.reply_is_unsafe')) return { rows: manualReject ? [{blocked:true}] : [] };
   if (sql.includes('integration_credentials')) {
     await credentialRead(); return { rows: [{ token:'fixture', meta:{host:'graph.instagram.com'} }] };
   }
@@ -16,7 +16,9 @@ mock.module('../src/store.js', { namedExports: { pool: { query: async sql => {
 } } } });
 mock.module('undici', {namedExports:{Agent:class {},ProxyAgent:class {}}});
 const {sendMessage, sendMediaMessage, graphCall} = await import('../src/graph.js');
+let manualReject=false;
 beforeEach(() => {
+  manualReject=false;
   posts=[]; checks=[]; credentialRead=async()=>{};
   mock.method(globalThis,'fetch',async(url,opts)=>{
     const body=typeof opts.body==='string'?JSON.parse(opts.body):opts.body;
@@ -27,6 +29,20 @@ beforeEach(() => {
   });
 });
 afterEach(()=>mock.restoreAll());
+test('оба транспорта проверяют цену сценария через разрешение, обычный текст остаётся под фильтром',async()=>{
+  manualReject=true;
+  const text='Стоимость Contour Lift — 400 000 ₽';
+  const body={recipient:{id:'123'},message:{text}};
+  const scenario={permit:'a'.repeat(64),part_index:0};
+  assert.equal((await graphCall('POST','me/messages',{body})).blocked,true);
+  assert.equal((await sendMessage('123',text,{scenario,context:{}})).blocked,true);
+  assert.equal((await graphCall('POST','me/messages',{body,scenario,context:{}})).blocked,true);
+  assert.equal(posts.length,0);
+  assert.ok((await graphCall('POST','me/messages',{body,scenario})).ok);
+  assert.ok((await sendMessage('123',text,{scenario})).ok);
+  assert.deepEqual(checks.map(c=>[c.payload.text,c.consume]),[[text,true],[text,true]]);
+  assert.equal(posts.length,2);
+});
 test('scenario cannot bypass the existing global auto-reply switch',async()=>{
   process.env.INSTAGRAM_AUTOREPLY='false';
   try {

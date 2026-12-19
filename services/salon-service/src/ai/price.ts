@@ -212,7 +212,12 @@ const ZONE_BY_KEY = new Map<ZoneKey, Zone>(ZONES.map(z => [z.key, z]));
  *
  * Ответы клиентам используют только действующий каталог из БД.
  */
-export type ZoneCatalog = Map<ZoneKey, Zone>;
+export type ZoneCatalog = Map<ZoneKey, Zone> & { readonly companyId?: string };
+
+// В старом каталоге без владельца нельзя отличить снятую цену от действующей.
+export function blockedChin(companyId: string | undefined, key: string): boolean {
+  return key === 'chin' && (!companyId || companyId === '00000000-0000-0000-0000-000000000001');
+}
 
 /** Эталон для автономных проверок калькулятора, не резерв для ответов. */
 export const BUILTIN_ZONES: ZoneCatalog = ZONE_BY_KEY;
@@ -654,7 +659,7 @@ export function zonePrice(
   zone: ZoneKey, city: City, weight: number | null,
   catalog: ZoneCatalog = BUILTIN_ZONES,
 ): number | null {
-  if (zone === 'chin') return null;
+  if (blockedChin(catalog.companyId, zone)) return null;
   const z = catalog.get(zone);
   if (!z) return null;
   const idx = city === 'kaspiysk' ? 0 : 1;
@@ -843,7 +848,7 @@ export function renderPrices(body: string, catalog: ZoneCatalog): string {
   return String(body || '').replace(
     /\{цена:([a-z_]+)(?::(каспийск|москва))?\}/gi,
     (whole, key: string, city?: string) => {
-      if (key === 'chin') return whole;
+      if (blockedChin(catalog.companyId, key)) return whole;
       const z = catalog.get(key as ZoneKey);
       // Весовую зону в шаблон подставить нельзя: у неё нет одной суммы,
       // цена зависит от веса клиента. Такой вопрос ведёт опросник.

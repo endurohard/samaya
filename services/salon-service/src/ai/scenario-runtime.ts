@@ -1,3 +1,4 @@
+import { scenarioMoney, scenarioSafetyText, type ScenarioPrice } from './scenario-price-proof';
 import { unsafeReply, unsafeReason } from './reply-safety';
 import { createHash, randomBytes } from 'node:crypto';
 import { pool } from '../db';
@@ -74,7 +75,7 @@ export async function configuredReply(args:{company:string;channel:string;thread
   let question:string|null=null;
   const weight=parseWeight(text)??(continuing?flow.state.weight:null)??null;
   const zone=continuing && flow.state.expected==='zone' ? parsePriceZones(text)[0] : continuing ? flow.state.zone??null : null;
-  const prices:{zone_key:string;city:string;weight:number|null;amount:number}[]=[];
+  const prices:ScenarioPrice[]=[];
   const catalog=variant.steps.some(s=>s.type==='price')?await loadZoneCatalog(company):new Map();
   if (city==='unknown' && variant.steps.some(s=>s.type==='price')) {
     const cityQuestion=variant.steps.find(s=>s.type==='question'&&s.expected==='city'&&(s.after==='city'||s.after==='reply'));
@@ -88,10 +89,11 @@ export async function configuredReply(args:{company:string;channel:string;thread
       if(zone && zone!==step.zone_key) return blocked(d,'выбранная зона не совпадает с утверждённым шагом цены');
       const amount=zonePrice(step.zone_key as ZoneKey,city,weight,catalog);
       if(amount==null||!Number.isFinite(amount)||amount<=0) return blocked(d,'актуальная городская цена недоступна');
-      const money=`${amount.toLocaleString('ru-RU').replace(/\u00a0/g,' ')} ₽`;
-      const rendered=(step.text??'{price}').replaceAll('{price}',money);
+      const source=step.text??'{price}';
+      const rendered=source.replaceAll('{price}',scenarioMoney(amount));
       if(rendered.length>1000) return blocked(d,'текст цены превышает лимит канала');
-      parts.push({type:'text',text:rendered});prices.push({zone_key:step.zone_key!,city,weight,amount});
+      prices.push({part:parts.length,source,zone_key:step.zone_key!,city,weight,amount});
+      parts.push({type:'text',text:rendered});
     }
     else if (step.type==='handoff') return {decision:{...d,action:'draft',reply:step.text??null,reason:'сценарий передан администратору'},parts:[]};
     after=step.after;expected=step.expected??'none';question=step.type==='question'?step.text!:null;
@@ -106,19 +108,25 @@ export async function configuredReply(args:{company:string;channel:string;thread
   let greeting;
   if (body && request.success) {
     const first=parts[0];
-    const rest=first.type!=='text' ? '' : first.text.startsWith(body) ? first.text.slice(body.length).trimStart()
-      : first.text.replace(/^\s*(?:здравствуйте|здравствуй|добрый (?:день|вечер)|доброе утро|привет)(?=[\s!.,)]|$)[\s!.,)🌷🌹💖🤍❤️]*/iu,'');
-    const joined=rest ? `${body}\n\n${rest}` : body;
+    const join=(value:string)=>{
+      const rest=value.startsWith(body) ? value.slice(body.length).trimStart()
+        : value.replace(/^\s*(?:здравствуйте|здравствуй|добрый (?:день|вечер)|доброе утро|привет)(?=[\s!.,)]|$)[\s!.,)🌷🌹💖🤍❤️]*/iu,'');
+      return rest ? `${body}\n\n${rest}` : body;
+    };
+    const joined=first.type==='text'?join(first.text):body;
     if (first.type==='text' && joined.length<=1000) {
       parts[0]={type:'text',text:joined};
+      if(prices[0]?.part===0) prices[0].source=join(prices[0].source);
       greeting={ids:request.data.ids,body};
     } else if (parts.length<40) {
       parts.unshift({type:'text',text:body});
+      for(const price of prices) price.part++;
       greeting={ids:request.data.ids,body};
     }
   }
   const renderedText = parts.flatMap(p => p.type === 'text' ? [p.text] : []).join('\n\n');
-  if (await unsafeReply(company, renderedText, d.topic)) return blocked(d, unsafeReason);
+  const safetyText=scenarioSafetyText(parts,prices,city);
+  if (safetyText===null || await unsafeReply(company, safetyText, d.topic)) return blocked(d, unsafeReason);
   const permit=randomBytes(32).toString('hex');
   const payloads=await Promise.all(parts.map(async p=>p.type==='text'?p:{type:'photo',asset:p.asset,sha256:createHash('sha256').update(await assetBytes(p.asset)).digest('hex')}));
   const db=await pool.connect();

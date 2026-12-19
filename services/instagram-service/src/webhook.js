@@ -314,7 +314,7 @@ async function answerBatch(threadId, batch) {
 
   // Не начинаем вступление, если уже известен запрет на следующую часть.
   const partsText = Array.isArray(d.reply_parts) ? d.reply_parts.flatMap(p => p.type === 'text' ? [p.text] : []) : [];
-  if (await unsafeReply([...partsText, d.reply].filter(Boolean).join('\n'), d.topic)) return;
+  if (!d.scenario_delivery && await unsafeReply([...partsText, d.reply].filter(Boolean).join('\n'), d.topic)) return;
 
   if (d.scenario_delivery) {
     // Dedicated configured flow: no legacy intro/state write, and no success

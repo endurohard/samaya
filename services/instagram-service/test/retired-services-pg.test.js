@@ -21,10 +21,10 @@ test('094: замена цены, код, повторная попытка и �
     CREATE SCHEMA ai;
     CREATE TABLE ai.retired_services(company_id uuid, zone_key text, title text, aliases text[], replacement_key text);
     CREATE TABLE ai.reply_templates(company_id uuid, topic text, body text);
-    CREATE TABLE ai.price_zones(company_id uuid, zone_key text, enabled boolean, price_kaspiysk integer, price_moscow integer, by_weight boolean);
+    CREATE TABLE ai.price_zones(company_id uuid, zone_key text, enabled boolean, price_kaspiysk integer, price_moscow integer, by_weight boolean, title text NOT NULL);
     INSERT INTO ai.retired_services VALUES ('${company}','chin','второй подбородок',ARRAY['подбородок','подбородка','овал лица','овала лица'],'contour_lift'),
       ('${company}','old','Старая услуга',ARRAY['прежнее имя'],NULL);
-    INSERT INTO ai.price_zones VALUES ('${company}','contour_lift',true,315000,420000,false);`);
+    INSERT INTO ai.price_zones VALUES ('${company}','contour_lift',true,315000,420000,false,'Contour Lift');`);
   await db.query('INSERT INTO ai.reply_templates VALUES ($1,$2,$3)', [company,'contour_lift',body]);
   const sql = await readFile(new URL('../../../database/migrations/094_ai_retired_replies.sql', import.meta.url), 'utf8');
   await db.query(sql);

@@ -258,7 +258,8 @@ router.post('/reply', serviceOrUser, async (req: ExpressRequest, res, next) => {
       });
     const classifiedDecision=configured?.legacy?configured.decision:undefined;
     if (configured && !configured.legacy) {
-      let d=await checkedDecision(companyId, configured.decision);
+      // Для выданного разрешения уже проверены и текст, и подстановки прайса.
+      let d=configured.delivery ? configured.decision : await checkedDecision(companyId, configured.decision);
       if (d.action !== 'sent') configured.delivery = undefined;
       const logId=await logDecision(companyId,d,{channel:ch,threadId:thread_id??null,incoming:text});
       if(configured.delivery) {

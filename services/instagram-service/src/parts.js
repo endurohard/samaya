@@ -168,7 +168,7 @@ export async function sendParts(threadId, parts, clientId, opts = {}) {
   // На ошибке это диагностика, а не разрешение продолжить сценарий или ACK.
   const accepted = opts.scenario ? { provider_ids: providerIds, receipts } : {};
   const text = parts.flatMap(p => p.type === 'text' ? [p.text] : []).join('\n');
-  if (await unsafeReply(text)) return { ...UNSAFE_REPLY, sent, ...accepted };
+  if (!opts.scenario && await unsafeReply(text)) return { ...UNSAFE_REPLY, sent, ...accepted };
   try {
     for (const p of parts) {
       if (sent) await sleep(rnd(1500, 3500));

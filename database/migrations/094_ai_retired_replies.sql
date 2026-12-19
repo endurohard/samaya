@@ -22,16 +22,29 @@ DECLARE
   words text := ai.reply_words(message);
   part text;
   in_contour boolean := false;
-  city_pattern constant text := '(москв[аеу]|мск|каспийск[ае]?)';
+  city_pattern constant text := '(москв[аеуы]|мск|каспийск[аеу]?)';
+  thousand constant text := '(?:тыс(?:яч[аиу]?)?|т|к|k)';
+  ruble constant text := '(?:руб(?:лей|ля|ль)?|р)';
+  amount_pattern constant text := '(?:([0-9]+) *' || thousand || '(?: *' || ruble || ')?'
+    || '|([0-9]+) *' || ruble || '|([0-9]{3,}))';
+  tokens text[] := '{}';
+  plain_price boolean := false;
+  pending text[] := '{}';
+  parts text[] := '{}';
+  other_service boolean := false;
+  i integer;
   city text;
-  pair text[];
+  token text[];
   price numeric;
   moscow numeric;
   kaspiysk numeric;
 
   contour boolean := words LIKE '% contour lift %' OR words LIKE '% контур лифт %';
 BEGIN
-  IF tenant IS NULL OR message ~ '[{][^{}]*(цена|ЦЕНА|price|PRICE)' OR topic_key = 'price_chin' THEN RETURN true; END IF;
+  IF tenant IS NULL OR message ~ '[{][^{}]*(цена|ЦЕНА|price|PRICE)' THEN RETURN true; END IF;
+  IF topic_key = 'price_chin' AND (tenant = '00000000-0000-0000-0000-000000000001'
+      OR NOT EXISTS (SELECT FROM ai.price_zones z WHERE z.company_id=tenant AND z.zone_key='chin' AND z.enabled))
+  THEN RETURN true; END IF;
   IF contour THEN
     -- Компонент утверждённого комплекса не самостоятельное предложение.
     words := replace(words,' лл овал лица средней нижней трети и шеи ', ' ');
@@ -39,36 +52,78 @@ BEGIN
       FROM ai.price_zones z WHERE z.company_id=tenant
        AND z.zone_key='contour_lift' AND z.enabled AND NOT z.by_weight;
 
-    -- Сначала склеиваем разряды, иначе запятая в 300,000 выглядит как конец пары.
+    -- Склеиваем разряды до удаления пунктуации. ₽ сохраняем как единицу суммы.
     FOR part IN
-      SELECT ai.reply_words(fragment) FROM regexp_split_to_table(
+      SELECT ai.reply_words(replace(fragment,'₽',' руб ')) FROM regexp_split_to_table(
         regexp_replace(message, '(?<![0-9])([0-9]{2,3})[ .,  \t]+([0-9]{3})(?![0-9])', '\1\2', 'g'),
-        '[\r\n;/|•]+|(?<=[0-9]{5}\s*₽?\s*),') fragment
+        '[\r\n;/|•]+') fragment
     LOOP
       CONTINUE WHEN part = '  ';
-      -- После заголовка разрешены строки прайса, но не захватываем следующую услугу.
+      -- Название процедуры может быть подписью под прайсом. До неё копим
+      -- строки, но не переносим цены из блока другой услуги.
       IF part ~ ' (contour lift|контур лифт) ' THEN
+        -- Упоминание филиала в приветствии не подтверждает город цены.
+        -- Без суммы учитываем только непосредственный заголовок города.
+        IF array_to_string(pending, ' ') ~ '[0-9]| тыс| руб' THEN
+          parts := parts || pending;
+        ELSIF pending[cardinality(pending)] ~ ('^ (?:в |для )?' || city_pattern || ' $') THEN
+          parts := array_append(parts, pending[cardinality(pending)]);
+        END IF;
+        pending := '{}';
         in_contour := true;
-        city := substring(part FROM (' ' || city_pattern || ' (?:contour lift|контур лифт) '));
-      ELSIF NOT in_contour OR part !~ ('^ (?:(?:в|для|цена|стоимость|от|' || city_pattern || ') )*([0-9]{5,}|$)') THEN
+        other_service := false;
+      ELSIF part ~ ' (руки|рук|холка|холки) ' OR EXISTS (
+        SELECT FROM ai.price_zones z WHERE z.company_id=tenant AND z.zone_key <> 'contour_lift'
+          AND length(ai.reply_words(z.title)) > 2 AND strpos(part,ai.reply_words(z.title)) > 0
+      ) THEN
+        pending := '{}';
         in_contour := false;
+        -- Если сумма уже на строке услуги, следующая строка может
+        -- начинать самостоятельный прайс перед подписью Contour Lift.
+        other_service := part !~ (' ' || amount_pattern || '(?= )');
         CONTINUE;
       END IF;
-      -- У ручного кода две пары, у готового ответа может остаться только сумма.
-      FOR pair IN SELECT regexp_matches(part,
-        ' (?:' || city_pattern || ' (?:цена |стоимость |от )?([0-9]{5,})|'
-        || '([0-9]{5,})(?: (?:руб |р )?(?:в |для )?' || city_pattern || ')?)(?= )', 'g')
-      LOOP
-        price := coalesce(pair[2], pair[3])::numeric;
-        city := coalesce(pair[1], pair[4], city);
-        IF NOT coalesce(CASE WHEN city LIKE 'м%' THEN price = moscow
-                             WHEN city LIKE 'к%' THEN price = kaspiysk
-                             ELSE price IN (moscow, kaspiysk) END, false)
-        THEN RETURN true; END IF;
-        city := NULL;
-      END LOOP;
-      IF part !~ '[0-9]{5,}' THEN city := substring(part FROM (' ' || city_pattern || ' ')); END IF;
+      IF in_contour THEN
+        parts := array_append(parts, part);
+      ELSIF NOT other_service THEN
+        pending := array_append(pending, part);
+      ELSIF part ~ ('^ (?:в |для )?' || city_pattern || ' $') THEN
+        pending := ARRAY[part];
+      ELSE
+        pending := '{}';
+      END IF;
     END LOOP;
+    FOREACH part IN ARRAY parts LOOP
+      -- Без привязки к городу принимаем только формат самого шаблона, а не
+      -- произвольную фразу с неизвестным городом и совпавшей суммой.
+      IF part ~ '^ (contour lift|контур лифт) (лазерная липосакция средней нижней трети и шеи а также )?(morpheus 8 (и facetite )?)?[0-9]+ (руб(лей)? |р )?$' THEN
+        plain_price := true;
+      END IF;
+      FOR token IN SELECT regexp_matches(part,
+        ' (?:' || city_pattern || '|' || amount_pattern || '|(тыс(?:яч[аиу]?)?|руб(?:лей|ля|ль)?))(?= )', 'g')
+      LOOP
+        -- Денежная единица без разобранного числа не доказывает цену.
+        IF token[5] IS NOT NULL THEN RETURN true; END IF;
+        tokens := array_append(tokens, coalesce(token[1], token[2] || '000', token[3], token[4]));
+      END LOOP;
+    END LOOP;
+    -- Одинарная цена без города допустима в отрендеренном шаблоне. Если город
+    -- указан, каждая сумма требует своей пары в порядке текста, без догадок.
+    IF cardinality(tokens) = 1 AND tokens[1] ~ '^[0-9]' THEN
+      IF NOT plain_price OR NOT coalesce(tokens[1]::numeric IN (moscow, kaspiysk), false) THEN RETURN true; END IF;
+    ELSIF EXISTS (SELECT FROM unnest(tokens) v WHERE v ~ '^[0-9]') THEN
+      IF cardinality(tokens) % 2 <> 0 THEN RETURN true; END IF;
+      FOR i IN 1..cardinality(tokens) BY 2 LOOP
+        IF (tokens[i] ~ '^[0-9]') = (tokens[i+1] ~ '^[0-9]') THEN RETURN true; END IF;
+        IF tokens[i] ~ '^[0-9]' THEN
+          price := tokens[i]::numeric; city := tokens[i+1];
+        ELSE
+          city := tokens[i]; price := tokens[i+1]::numeric;
+        END IF;
+        IF NOT coalesce(price = CASE WHEN city LIKE 'м%' THEN moscow ELSE kaspiysk END, false)
+        THEN RETURN true; END IF;
+      END LOOP;
+    END IF;
   END IF;
   RETURN EXISTS (
     SELECT FROM ai.retired_services r

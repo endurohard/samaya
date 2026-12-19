@@ -16,7 +16,7 @@ import {
   wantsPubisWithBelly, zoneTitle, CITY_TITLE,
   AskParts, parseAskTemplate, askOnlyNeeded, asksPriceAnew,
   QuoteTexts, parseQuoteTexts, DEFAULT_QUOTE_TEXTS,
-  ZoneCatalog, Zone, looksLikeServiceInterest, isPoliteOnly,
+  ZoneCatalog, Zone, blockedChin, looksLikeServiceInterest, isPoliteOnly,
   parseConfirmation,
 } from './price';
 
@@ -111,7 +111,7 @@ export async function loadZoneCatalog(companyId: string): Promise<ZoneCatalog> {
     const { rows: zrows } = await pool.query(
       `SELECT zone_key, title, by_weight, price_kaspiysk, price_moscow, note
          FROM ai.price_zones z
-        WHERE company_id = $1 AND enabled = true AND zone_key <> 'chin'
+        WHERE company_id = $1 AND enabled = true
           AND NOT EXISTS (SELECT 1 FROM ai.retired_services r
                            WHERE r.company_id = z.company_id AND r.zone_key = z.zone_key)
         ORDER BY sort_order, title`,
@@ -138,8 +138,9 @@ export async function loadZoneCatalog(companyId: string): Promise<ZoneCatalog> {
       steps.set(s.zone_key, list);
     }
 
-    const catalog: ZoneCatalog = new Map();
+    const catalog: ZoneCatalog = Object.assign(new Map<ZoneKey, Zone>(), { companyId });
     for (const z of zrows) {
+      if (blockedChin(companyId, z.zone_key)) continue;
       const byWeight = !!z.by_weight;
       const zoneSteps = steps.get(z.zone_key) ?? [];
       if (byWeight && !zoneSteps.length) {
@@ -521,9 +522,9 @@ export async function handleMessage(opts: {
   const newZones = parsePriceZones(text);
   const catalog = await loadZoneCatalog(companyId);
   // Старый state не даёт права на частичный расчёт даже при пустом каталоге.
-  const retired = (zone: ZoneKey) => zone === 'chin' || zone === 'contour_lift' || !catalog.has(zone);
+  const retired = (zone: ZoneKey) => zone === 'contour_lift' || !catalog.has(zone);
   const replacesRetired = prev.zones.some(retired) && newZones.length > 0;
-  if (newZones.some(z => z === 'chin' || z === 'contour_lift') || (prev.zones.some(retired) && !newZones.length)) {
+  if (newZones.some(z => z === 'contour_lift' || (z === 'chin' && !catalog.has(z))) || (prev.zones.some(retired) && !newZones.length)) {
     return {
       kind: 'handover', reply: null,
       reason: 'услуга снята или недоступна — нужен выбор шаблона, не расчёт старой цены',

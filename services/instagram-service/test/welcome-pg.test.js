@@ -163,6 +163,53 @@ test('Приветствие: webhook → очередь → salon → Graph →
     assert.equal((await db.query('SELECT * FROM ai.scenario_flows')).rowCount,exempt?1:0);
     if(!exempt) assert.equal((await db.query('SELECT * FROM ai.scenario_deliveries')).rowCount,0);
   });
+  for(const [greet,change,unsafe=false] of [[false,false],[true,false],[true,true],[false,false,true],[true,false,true]]) {
+    await t.test(`Contour Lift price: Москва, приветствие=${greet}, смена цены перед Graph=${change}, лишняя цифра=${unsafe}`,async()=>{
+      await reset();choice='contour_lift';confidence=0.99;
+      if(!greet) await db.query('UPDATE ai.welcome_settings SET enabled=false WHERE company_id=$1',[company]);
+      await db.query(`INSERT INTO ai.price_zones(company_id,zone_key,title,by_weight,price_kaspiysk,price_moscow,enabled)
+        VALUES($1,'contour_lift','Contour Lift',false,300000,400000,true)`,[company]);
+      const template=(await db.query(`INSERT INTO ai.reply_templates(company_id,topic,title,matcher,body,enabled,autosend)
+        VALUES($1,'contour_lift','Contour Lift','Contour Lift','Старый ответ',true,true) RETURNING id`,[company])).rows[0].id;
+      const variants=[{city:'moscow',matcher:'Стоимость Contour Lift',enabled:true,autosend:true,test_exempt:true,
+        steps:[{type:'price',zone_key:'contour_lift',text:unsafe?'Стоимость Contour Lift — 1{price}':'Стоимость Contour Lift — {price}',after:'stop'}]}];
+      await db.query('INSERT INTO ai.template_scenarios(company_id,template_id,version,variants) VALUES($1,$2,1,$3::jsonb)',[company,template,JSON.stringify(variants)]);
+      const expected=(greet?hello+'\n\n':'')+'Стоимость Contour Lift — 400 000 ₽';
+      const transport=globalThis.fetch,events=[];
+      globalThis.fetch=async(url,opts)=>{
+        const {pathname,hostname}=new URL(url);
+        if(hostname==='graph.instagram.com') events.push('Graph');
+        const consume=pathname.endsWith('/scenario-authorize')&&JSON.parse(opts.body).consume;
+        // Меняем прайс после предварительной проверки, перед расходованием permit.
+        if(change&&consume) events.push((await db.query(`UPDATE ai.price_zones SET price_moscow=410000
+          WHERE company_id=$1 AND zone_key='contour_lift' AND price_moscow=400000`,[company])).rowCount);
+        const response=await transport(url,opts);
+        if(consume) events.push(`authorize:${response.status}`);
+        if(pathname.endsWith('/scenario-delivered')) events.push(`ack:${response.status}`);
+        return response;
+      };
+      try {
+        await handleMessages([msg('price','Сколько стоит Contour Lift в Москве?')]);await drain();
+      } finally {
+        globalThis.fetch=transport;
+        await db.query(`DELETE FROM ai.price_zones WHERE company_id=$1 AND zone_key='contour_lift'`,[company]);
+      }
+      if(unsafe) {
+        // Отказ в выдаче цены не отменяет самостоятельное приветствие.
+        assert.deepEqual(texts(),greet?[hello]:[]);
+        assert.deepEqual(events,greet?['Graph']:[]);
+        assert.equal((await db.query('SELECT * FROM ai.scenario_deliveries WHERE template_id=$1',[template])).rowCount,0);
+        return;
+      }
+      assert.deepEqual(texts(),change?[]:[expected]);
+      assert.deepEqual(events,change?[1,'authorize:409']:['authorize:200','Graph','ack:200']);
+      assert.deepEqual((await db.query(`SELECT city,payloads,consumed,provider_ids,delivered_at IS NOT NULL AS delivered
+        FROM ai.scenario_deliveries WHERE template_id=$1`,[template])).rows,[{city:'moscow',payloads:[{type:'text',text:expected}],
+        consumed:change?0:1,provider_ids:change?null:['provider-1'],delivered:!change}]);
+      assert.deepEqual((await db.query('SELECT ig_id,body FROM instagram.messages WHERE from_me')).rows,change?[]:[{ig_id:'provider-1',body:expected}]);
+      assert.equal((await db.query('SELECT * FROM ai.scenario_flows')).rowCount,change?0:1);
+    });
+  }
   await t.test('вложение без текста — только приветствие, без потери черновика',async()=>{
     await reset();await store.saveDraft('123','Черновик',false);
     await handleMessages([{...msg('pic',''),type:'image'}]);await drain();
@@ -175,6 +222,45 @@ test('Приветствие: webhook → очередь → salon → Graph →
     }
     await hours();await db.query("UPDATE ai.reply_templates SET body='Открыто' WHERE topic='hours'");
     await handleMessages([msg('faq','Хочу узнать стоимость лазерной липосакции 🌼')]);await drain();assert.deepEqual(texts(),['Открыто']);
+  });
+  await t.test('ровно 7 суток между входящими достаточно, за микросекунду до — нет',async()=>{
+    const {prepareWelcome}=await import('../src/welcome.js');
+    for(const early of [1,0]) {
+      await reset();
+      const batch=[await store.saveMessages('123',[{mid:'now',body:'Вопрос',stamp:new Date().toISOString()}])];
+      await db.query(`INSERT INTO instagram.messages(ig_id,company_id,thread_id,from_me,body,sent_at)
+        SELECT 'prev',company_id,thread_id,false,'Раньше',sent_at-interval '168 hours'+$1::int*interval '1 microsecond'
+        FROM instagram.messages`,[early]);
+      assert.equal(Boolean(await prepareWelcome('123',batch)),early===0);
+      // После удаления истории та же граница должна работать по одному резерву.
+      await db.query(`INSERT INTO instagram.welcome_claims(company_id,thread_id,inbound_at,claimed_at)
+        SELECT company_id,thread_id,sent_at,sent_at+interval '1 minute' FROM instagram.messages WHERE ig_id='prev'`);
+      await db.query("DELETE FROM instagram.messages WHERE ig_id='prev'");
+      const token=await prepareWelcome('123',batch);
+      assert.equal(Boolean(token),early===0);
+      if(token) assert.ok((await sendMessage('123',hello,{welcome:token})).ok);
+    }
+  });
+  await t.test('захват через минуту не сдвигает возврат через 7 суток и 30 секунд',async()=>{
+    const {prepareWelcome,claimWelcome}=await import('../src/welcome.js');
+    await reset();
+    const now=Date.now()-2000;
+    const prev=new Date(now-7*86400000-30000);
+    await store.saveMessages('123',[{mid:'prev',body:'Первый',stamp:prev.toISOString()}]);
+    await db.query(`INSERT INTO instagram.welcome_claims(company_id,thread_id,inbound_at,claimed_at)
+      SELECT company_id,thread_id,sent_at,sent_at+interval '1 minute' FROM instagram.messages`);
+    const batch=[await store.saveMessages('123',[{mid:'return',body:'Снова',stamp:new Date(now).toISOString()}])];
+    const tokens=await Promise.all([prepareWelcome('123',batch),prepareWelcome('123',batch)]);
+    assert.ok(tokens.every(Boolean));
+    const claims=await Promise.all(tokens.map(token=>claimWelcome(token,'123',hello)));
+    assert.equal(claims.filter(Boolean).length,1);
+    const saved=(await db.query('SELECT inbound_at,claimed_at FROM instagram.welcome_claims')).rows[0];
+    assert.equal(saved.inbound_at.getTime(),now);
+    assert.ok(saved.claimed_at>saved.inbound_at);
+    assert.equal(await prepareWelcome('123',batch),null);
+    await db.query('DELETE FROM instagram.messages');
+    const next=await store.saveMessages('123',[{mid:'next',body:'Ещё',stamp:new Date(now+1000).toISOString()}]);
+    assert.equal(await prepareWelcome('123',[next]),null);
   });
   await t.test('пауза по входящим; границы и выключение',async()=>{
     for (const [days,idle,expected] of [[6,7,false],[8,7,true],[2,1,true],[364,365,false],[8,0,false],[400,366,false]]) {
