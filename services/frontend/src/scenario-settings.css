@@ -1,3 +1,23 @@
+#aiTabDialogs { overflow-wrap: anywhere; font-size: 14px; line-height: 1.5; }
+#aiTabDialogs .card { padding: clamp(10px, 2vw, 18px); margin-bottom: 12px; }
+#aiTabDialogs .hint { margin: 5px 0; }
+#aiTabDialogs summary { cursor: pointer; font-weight: 600; }
+#aiTabDialogs table { width: 100%; table-layout: fixed; font-size: 13px; }
+#aiTabDialogs :is(th,td) { padding: 5px 2px; text-align: right; white-space: normal; }
+#aiTabDialogs :is(th,td):first-child { text-align: left; }
+.aid-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#aiTabDialogs form { margin-top: 12px; align-items: end; }
+#aiTabDialogs label { min-width: 0; display: grid; gap: 4px; }
+#aiTabDialogs input { min-width: 0; max-width: 100%; }
+#aiTabDialogs [role=alert] { color: var(--danger); }
+.aid-totals { justify-content: space-between; }
+.aid-totals strong { display: block; color: var(--primary); font-size: 24px; }
+.aid-reply { display: grid; gap: 8px; border-top: 1px solid var(--border); padding: 14px 0; }
+.aid-body { white-space: pre-wrap; }
+@media (min-width: 1050px) {
+  .aid-reply { grid-template-columns: 1fr 2fr 1.2fr; gap: 18px; }
+}
+
 #aiTabControl { overflow-wrap: anywhere; font-size: 14px; line-height: 1.5; }
 #aiTabControl .card { padding: 16px; margin-bottom: 12px; }
 #aiTabControl .card-title { margin-bottom: 8px; }

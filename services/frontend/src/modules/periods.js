@@ -11,8 +11,7 @@ import { todayLocalISO, addDaysISO } from './utils.js';
 
 // Скользящие периоды, заканчивающиеся сегодняшним днём:
 // аналитика, продажи, зарплата.
-export function rollingRange(period) {
-  const today = todayLocalISO();
+export function rollingRange(period, today = todayLocalISO()) {
   switch (period) {
     case 'yesterday': {
       const y = addDaysISO(today, -1);

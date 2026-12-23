@@ -1,0 +1,8 @@
+[Unit]
+Description=Samaya Instagram assistant report sync
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=30s
+AccuracySec=2s
+[Install]
+WantedBy=timers.target

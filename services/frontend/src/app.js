@@ -8,6 +8,7 @@ import {
 } from './modules/utils.js';
 import QRCode from 'qrcode';
 import { openScenarioSettings } from './scenario-settings.js';
+import { showAiDialogs } from './ai-dialogs.js';
 import { loadAiControl } from './ai-control.js';
 import { openTemplateEditor } from './template-editor.js';
 import { bookingDuration, bookingSlotTimes, sortJournalBookings, bookingServiceRows, canBackdateBooking, bookingTimeIsPast } from './modules/booking-ui.js';
@@ -632,6 +633,8 @@ import {
 
   // ===== Auth render =====
   function renderAuth() {
+    // Скрытая вкладка остаётся в DOM при выходе и смене пользователя.
+    if (aiActiveTab === 'dialogs') switchAiTab('templates');
     const user = store.user;
     const access = store.access;
 
@@ -8604,6 +8607,7 @@ import {
   // описаны темы, и это единственное, чем управляет владелец.
 
   let aiActiveTab = 'templates';
+  let disposeAiDialogs = null;
   let aiTemplates = [];
   // Код быстрого шаблона: менеджер пишет его в поле ответа вместо текста.
   // Только цифры — обычное сообщение клиенту из одних цифр не состоит, а
@@ -8615,18 +8619,24 @@ import {
   let aiPendingDelete = null;
 
   function switchAiTab(tab) {
+    if (tab === 'dialogs') {
+      const claims = decodeJwt(store.access) || {};
+      if (claims.role !== 'owner' && claims.permissions?.['ai.view'] !== true) return;
+    }
     aiActiveTab = tab;
     document.querySelectorAll('#aiSubnav .subnav-item[data-ai-tab]').forEach((b) => {
       b.classList.toggle('active', b.dataset.aiTab === tab);
     });
     const map = {
       templates: 'aiTabTemplates', control: 'aiTabControl', price: 'aiTabPrice', try: 'aiTabTry',
-      log: 'aiTabLog', telegram: 'aiTabTelegram',
+      dialogs: 'aiTabDialogs', log: 'aiTabLog', telegram: 'aiTabTelegram',
     };
     for (const [key, id] of Object.entries(map)) {
       const el = document.getElementById(id);
       if (el) el.hidden = (key !== tab);
     }
+    disposeAiDialogs?.();
+    disposeAiDialogs = tab === 'dialogs' ? showAiDialogs(document.getElementById(map.dialogs), apiCall) : null;
     if (tab === 'control') void loadAiControl(document.getElementById(map.control), apiCall, () => decodeJwt(store.access)?.role === 'owner');
     if (tab === 'log') void loadAiLog();
     if (tab === 'telegram') void loadAiTelegram();

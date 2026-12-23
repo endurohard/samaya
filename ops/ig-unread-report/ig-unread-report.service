@@ -1,0 +1,17 @@
+[Unit]
+Description=Samaya Instagram assistant report
+After=docker.service
+
+[Service]
+Type=oneshot
+User=it
+SupplementaryGroups=systemd-journal
+ExecStart=/usr/bin/python3 -IB /home/it/samaya/ops/ig-unread-report/report.py --apply
+StateDirectory=ig-unread-report
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+TimeoutStartSec=90

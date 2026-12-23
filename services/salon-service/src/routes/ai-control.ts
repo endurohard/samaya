@@ -2,6 +2,7 @@ import { Router } from 'express';
 import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import { pool } from '../db';
+import { dialogReport } from '../ai/dialogs';
 import { HttpError, requirePermission, requireRole } from '../middleware';
 
 const router = Router();
@@ -31,6 +32,12 @@ function matches(text:string,aliases:string[]) {
 const eligible=(t:any)=>!!(t?.enabled && t.autosend && t.body.trim() && t.body.length<=1000 && !/---|\{цена:|\(текст не заполнен/i.test(t.body));
 const survey=new Set((process.env.AI_LL_PRICE_TOPICS||'price_belly,price_arms,arms_interest,price_all_zones').split(',').map(s=>s.trim()));
 const parts=new Set(['legs_intro','legs_method','price_quote_texts']);
+router.get('/dialogs', requirePermission('ai.view'), async (req, res, next) => {
+  try {
+    res.json(await dialogReport(req.auth!.company_id, req.query));
+  } catch (e) { next(e); }
+});
+
 router.get('/',requirePermission('ai.view','ai.manage'),async(req,res,next)=>{
  try {
   const id=req.auth!.company_id;
