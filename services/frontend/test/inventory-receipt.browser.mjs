@@ -90,6 +90,70 @@ export async function runReceiptBrowser({db,token,base,product}) {
   await page.locator('#rCheckReceipt').click();await page.waitForFunction(()=>document.querySelector('#receiptStatus')?.textContent.includes('Подтверждено'));
   assert.equal(requests.filter(r=>r.method==='POST'&&r.path==='/api/inventory/receipts').length,postsBeforeCheck);
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'История без overflow '+width);
+  if (width === 1280) {
+   const headers={authorization:'Bearer '+token,'content-type':'application/json'};
+   const created=await fetch(base+'/api/inventory/products',{method:'POST',headers,body:JSON.stringify({name:'Тест: нехватка при списании',unit:'шт',tracking_mode:'manual'})});
+   assert.equal(created.status,201);
+   const shortageProduct=(await created.json()).id;
+   assert.equal((await fetch(base+'/api/inventory/receipts',{method:'POST',headers,body:JSON.stringify({items:[{product_id:shortageProduct,qty:4}]})})).status,201);
+   await page.reload();
+   const productName='Тест: нехватка при списании';
+   await page.locator('#productsList').getByText(productName,{exact:true}).waitFor();
+   async function writeoff(qty) {
+    await page.locator('#invShiftWriteoffBtn').click();
+    await page.locator('.shift-product').selectOption(shortageProduct);
+    await page.locator('.shift-qty').fill(String(qty));
+    await page.locator('#invShiftForm button[type=submit]').click();
+    await page.locator('#invShiftModal').waitFor({state:'hidden'});
+   }
+   await writeoff(10);
+   assert.equal((await db.query('SELECT sum(qty_remaining)::int n FROM inventory.stock_lots WHERE product_id=$1',[shortageProduct])).rows[0].n,0);
+   const outcome=page.locator('#invShiftResult');
+   const partial=await outcome.innerText({timeout:1500});
+   assert.match(partial,/списано 4 из 10 шт.*не хватило 6 шт/i);
+   await writeoff(1);
+   const empty=await outcome.innerText({timeout:1500});
+   assert.match(empty,/списано 0 из 1 шт.*не хватило 1 шт/i);
+   const manual=(await db.query("SELECT count(*)::int n,sum(qty)::int qty FROM inventory.stock_movements WHERE product_id=$1 AND source_type='manual_consumption'",[shortageProduct])).rows[0];
+   assert.deepEqual(manual,{n:1,qty:-4});
+   // Два submit до ответа не должны создавать две операции.
+   const beforeDbl=requests.filter(r=>r.path==='/api/inventory/stock/consumption'&&r.method==='POST').length;
+   await page.locator('#invShiftWriteoffBtn').click();
+   await page.locator('.shift-product').selectOption(shortageProduct);
+   await page.locator('.shift-qty').fill('1');
+   await page.locator('#invShiftForm').evaluate(form=>{form.requestSubmit();form.requestSubmit();});
+   await page.locator('#invShiftModal').waitFor({state:'hidden'});
+   assert.equal(requests.filter(r=>r.path==='/api/inventory/stock/consumption'&&r.method==='POST').length,beforeDbl+1);
+   // Смена поколения входа должна закрыть старую форму и скрыть её результат.
+   await page.locator('#invShiftWriteoffBtn').click();
+   await page.locator('.shift-product').selectOption(shortageProduct);
+   await page.locator('.shift-qty').fill('1');
+   await page.evaluate(()=>{
+    localStorage.setItem('auth_session','test-next-session');
+    window.dispatchEvent(new StorageEvent('storage',{key:'auth_session'}));
+    document.querySelector('#invShiftForm').requestSubmit();
+   });
+   await page.locator('#invShiftModal').waitFor({state:'hidden'});
+   assert.equal(await outcome.isVisible(),false);
+   assert.equal(requests.filter(r=>r.path==='/api/inventory/stock/consumption'&&r.method==='POST').length,beforeDbl+1);
+   // Десятичные партии: не показывать «не хватило 0» из-за float; лишние знаки не уходят в API.
+   for (const qty of [0.001,0.009]) {
+    assert.equal((await fetch(base+'/api/inventory/receipts',{method:'POST',headers,body:JSON.stringify({items:[{product_id:shortageProduct,qty}]})})).status,201);
+   }
+   await page.reload();
+   await page.locator('#productsList').getByText(productName,{exact:true}).waitFor();
+   await writeoff('0.01');
+   assert.match(await outcome.innerText(),/списано 0,01 из 0,01 шт/i);
+   assert.doesNotMatch(await outcome.innerText(),/не хватило/i);
+   const beforeInvalid=requests.filter(r=>r.path==='/api/inventory/stock/consumption'&&r.method==='POST').length;
+   await page.locator('#invShiftWriteoffBtn').click();
+   await page.locator('.shift-product').selectOption(shortageProduct);
+   await page.locator('.shift-qty').fill('1.0004');
+   await page.locator('#invShiftForm button[type=submit]').click();
+   assert.match(await page.locator('#invShiftError').innerText({timeout:1500}),/не более трёх знаков/i);
+   assert.equal(requests.filter(r=>r.path==='/api/inventory/stock/consumption'&&r.method==='POST').length,beforeInvalid);
+   console.log('PASS browser manual shortage: actual 4/10, then 0/1, one movement; double submit and stale form fenced; decimal precision');
+  }
   assert.deepEqual(errors,[]);await page.close(); console.log('PASS built UI internal/manual, lost POST/reload/retry, lost readback/GET recovery '+width);
  }} finally {await browser.close();}
 }

@@ -14817,6 +14817,27 @@ function waAttachChatToClient(phoneDigits, row) {
   });
 
   // ===== Inventory: Сменное списание + Инвентаризация =====
+  let invShiftSession = null;
+  let invShiftBusy = false;
+  let invShiftResultSession = null;
+  const isCurrentInvShift = (ctx) => !!ctx?.identity && ctx.identity === currentReceiptIdentity() && ctx.session === store.session;
+
+  function resetShiftAfterAuthChange() {
+    if (invShiftSession && !isCurrentInvShift(invShiftSession)) {
+      invShiftBusy = false;
+      document.querySelector('#invShiftForm button[type="submit"]').disabled = false;
+      closeInvShiftModal();
+    }
+    if (invShiftResultSession && !isCurrentInvShift(invShiftResultSession)) {
+      const result = document.getElementById('invShiftResult');
+      result.hidden = true;
+      result.textContent = '';
+      invShiftResultSession = null;
+    }
+  }
+  window.addEventListener('inventory-auth-change', resetShiftAfterAuthChange);
+  window.addEventListener('storage', (e) => { if (!e.key || e.key === 'access_token' || e.key === 'auth_session') resetShiftAfterAuthChange(); });
+
   function invShiftRowHtml(idx) {
     const productOpts = '<option value="">— выберите —</option>'
       + cachedProducts.filter((p) => p.is_active && p.tracking_mode !== 'expense_only')
@@ -14846,8 +14867,12 @@ function waAttachChatToClient(phoneDigits, row) {
   }
 
   async function openInvShiftModal() {
+    if (invShiftBusy || !store.access) return;
+    const ctx = { session: store.session, identity: currentReceiptIdentity() };
     if (!cachedProducts.length) await loadProducts();
     if (!cachedMasters.length) await loadMasters();
+    if (!isCurrentInvShift(ctx) || invShiftBusy) return;
+    invShiftSession = ctx;
     document.getElementById('invShiftBackdrop').hidden = false;
     document.getElementById('invShiftModal').hidden = false;
     document.getElementById('invShiftDate').value = todayLocalISO();
@@ -14863,39 +14888,81 @@ function waAttachChatToClient(phoneDigits, row) {
   }
 
   function closeInvShiftModal() {
+    if (invShiftBusy) return;
+    invShiftSession = null;
     document.getElementById('invShiftBackdrop').hidden = true;
     document.getElementById('invShiftModal').hidden = true;
   }
 
   async function submitInvShift(e) {
     e.preventDefault();
+    const ctx = invShiftSession;
+    if (invShiftBusy || !isCurrentInvShift(ctx)) return;
     const errEl = document.getElementById('invShiftError');
     errEl.hidden = true;
     const items = [];
-    document.querySelectorAll('#invShiftItems .receipt-item').forEach((row) => {
+    for (const row of document.querySelectorAll('#invShiftItems .receipt-item')) {
       const productId = row.querySelector('.shift-product').value;
-      const qty = parseFloat(row.querySelector('.shift-qty').value);
+      const inputQty = row.querySelector('.shift-qty').value;
+      const qty = Number(inputQty);
       const note = row.querySelector('.shift-note').value.trim();
-      if (productId && qty > 0) items.push({ product_id: productId, qty, note: note || undefined });
-    });
+      if (!productId || !(qty > 0)) continue;
+      if (!/^(?:\d+(?:\.\d{0,3})?|\.\d{1,3})$/.test(inputQty) || !Number.isSafeInteger(Math.round(qty * 1000))) {
+        errEl.hidden = false;
+        errEl.textContent = 'Укажите количество обычным числом: не более трёх знаков после запятой.';
+        return;
+      }
+      items.push({ product_id: productId, qty, note: note || undefined });
+    }
     if (!items.length) {
       errEl.hidden = false; errEl.textContent = 'Добавьте хотя бы одну позицию с количеством > 0';
       return;
     }
     const masterId = document.getElementById('invShiftMaster').value || null;
-    const r = await apiCall('POST', '/api/inventory/stock/consumption', {
-      items,
-      master_id: masterId || undefined,
-      consumed_at: document.getElementById('invShiftDate').value || undefined,
-      shift_note: document.getElementById('invShiftNote').value.trim() || undefined,
-    });
+    const amounts = items.map((item) => cachedProducts.find((p) => p.id === item.product_id));
+    const submit = e.currentTarget.querySelector('button[type="submit"]');
+    invShiftBusy = submit.disabled = true;
+    let r;
+    try {
+      r = await apiCall('POST', '/api/inventory/stock/consumption', {
+        items,
+        master_id: masterId || undefined,
+        consumed_at: document.getElementById('invShiftDate').value || undefined,
+        shift_note: document.getElementById('invShiftNote').value.trim() || undefined,
+      }, ctx.session);
+    } finally {
+      if (invShiftSession === ctx || invShiftSession === null) invShiftBusy = submit.disabled = false;
+    }
+    if (invShiftSession !== ctx || !isCurrentInvShift(ctx)) return;
     if (!r.ok) {
-      errEl.hidden = false; errEl.textContent = 'Ошибка: ' + (r.data?.error || r.status);
+      errEl.hidden = false;
+      errEl.textContent = r.status === 0
+        ? 'Не удалось подтвердить списание. Перед повтором проверьте журнал движений.'
+        : 'Ошибка: ' + (r.data?.error || r.status);
       return;
     }
     closeInvShiftModal();
-    await loadProducts();
-    toast(`Списано ${items.length} позиций. Стоимость: ${formatPrice(r.data.total_cost || 0)}`);
+    const outcome = document.getElementById('invShiftResult');
+    const actual = r.data?.items;
+    // Бэкенд подтверждает фактический расход, а не количество строк в форме.
+    // Партии хранятся с точностью 0,001: сравниваем целые тысячные, чтобы не показать «не хватило 0».
+    const toMilli = (qty) => Math.round(qty * 1000);
+    const valid = Array.isArray(actual) && actual.length === items.length && actual.every((row, i) =>
+      row?.product_id === items[i].product_id && Number.isFinite(row.consumed)
+      && row.consumed >= 0 && toMilli(row.consumed) <= toMilli(items[i].qty));
+    const fmtQty = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 3 });
+    const lines = valid ? actual.map((row, i) => {
+      const { name = 'Расходник', unit = 'шт' } = amounts[i] || {};
+      const missing = (toMilli(items[i].qty) - toMilli(row.consumed)) / 1000;
+      return `${name}: списано ${fmtQty.format(row.consumed)} из ${fmtQty.format(items[i].qty)} ${unit}`
+        + (missing > 0 ? `, не хватило ${fmtQty.format(missing)} ${unit}` : '');
+    }) : [];
+    outcome.textContent = valid
+      ? `${lines.join(' · ')}. Стоимость: ${formatPrice(r.data.total_cost || 0)}`
+      : 'Не удалось подтвердить объём списания. Перед повтором проверьте журнал движений.';
+    outcome.hidden = false;
+    invShiftResultSession = ctx;
+    await Promise.all([loadProducts(), loadMovements()]);
   }
 
   async function openInvCheckModal() {
