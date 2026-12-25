@@ -255,6 +255,15 @@ body.guest .auth-card { margin: 32px auto 0; }
   border: 2px solid var(--card);
   box-shadow: var(--ring-danger);
 }
+.low-stock-card { margin-bottom: 12px; min-width: 0; overflow-wrap: anywhere; }
+#lowStockCabinet { margin-top: 12px; }
+.low-stock-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.low-stock-note { margin: 0; color: var(--text-dim); font-size: 13px; }
+.low-stock-card > .low-stock-note { margin-bottom: 8px; }
+.low-stock-card > .form, #lowStockLinkDetails { margin-top: 8px; }
+.low-stock-card select, .low-stock-card input { width: 100%; min-width: 0; }
+.low-stock-items { margin: 0 0 8px; padding: 0; list-style: none; }
+.low-stock-items li { display: grid; gap: 3px; padding: 8px 0; }
 .topbar-user {
   display: flex; align-items: center; gap: 8px;
   padding: 4px 10px 4px 4px;

@@ -17,6 +17,7 @@ import { canAcceptBookingPayment, BOOKING_PAYMENT_PERMISSION_MESSAGE } from './m
 import { boundReceiptProof, savedReceiptProof, receiptPrecisionValid } from './modules/receipt-proof.js';
 import { trapFocus } from './modules/focus-trap.js';
 import { enhanceDurationInputs } from './modules/duration-picker.js';
+import { createInventoryLowStock } from './modules/inventory-low-stock.js';
 import {
   stringToColor, decodeJwt, clientInitial, formatRuDate, formatDateShort,
   isWeekend, formatPhonePretty, formatFileSize, plural, capitalizeName,
@@ -610,6 +611,7 @@ import {
     }
     if (view === 'inventory') {
       void loadInventoryAll();
+      inventoryLowStock.openInventory();
     }
     if (view === 'clients') {
       switchClientsTab(clientsActiveTab);
@@ -18115,6 +18117,28 @@ function waAttachChatToClient(phoneDigits, row) {
       _igTimer = null;
     }
   };
+
+  const inventoryLowStock = createInventoryLowStock({
+    apiCall,
+    identity: () => {
+      const session = store.session;
+      const user = store.user;
+      const claims = decodeJwt(store.access);
+      if (!user?.id || !['owner', 'admin', 'master'].includes(claims?.role)) return null;
+      // Привязка к поколению входа не ломается при штатной ротации access-токена.
+      return {
+        session,
+        key: JSON.stringify([session, user.id, claims.sub, claims.company_id, claims.role]),
+        canManage: claims.role === 'owner' || (
+          claims.role === 'admin' && claims.permissions?.['inventory.view'] === true &&
+          claims.permissions?.['inventory.manage'] === true
+        ),
+      };
+    },
+    isInventoryOpen: () => currentView === 'inventory',
+    openProfile: () => setView('profile'),
+  });
+  inventoryLowStock.sync();
 
   // ===== Init =====
   renderAuth();

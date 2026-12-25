@@ -153,7 +153,7 @@
         <button class="topbar-icon-btn" id="topbarHelp" type="button" title="Помощь" aria-label="Помощь">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path stroke-linecap="round" d="M9.5 9a2.5 2.5 0 115 0c0 1.4-2.5 1.6-2.5 3.5"/><circle cx="12" cy="16.5" r="0.8" fill="currentColor"/></svg>
         </button>
-        <button class="topbar-icon-btn topbar-bell" id="topbarBell" type="button" title="Уведомления" aria-label="Уведомления">
+        <button class="topbar-icon-btn topbar-bell" id="topbarBell" type="button" title="Уведомления" aria-label="Уведомления" hidden>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path stroke-linecap="round" stroke-linejoin="round" d="M14.857 17.082a23.85 23.85 0 005.454-1.31A8.97 8.97 0 0118 9.75v-.7V9A6 6 0 006 9v.75a8.97 8.97 0 01-2.312 6.022c1.733.64 3.56 1.085 5.455 1.31m5.714 0a24.26 24.26 0 01-5.714 0m5.714 0a3 3 0 11-5.714 0"/></svg>
           <span class="topbar-bell-dot"></span>
         </button>
@@ -177,6 +177,12 @@
               </div>
               <div class="today-clock" id="todayClock"></div>
             </div>
+
+            <section id="lowStockToday" class="card low-stock-card" aria-labelledby="lowStockTodayTitle" hidden>
+              <h3 id="lowStockTodayTitle" class="card-title">Критические остатки</h3>
+              <p id="lowStockTodayCount" class="low-stock-note"></p>
+              <button id="lowStockOpen" class="btn-secondary btn-sm" type="button">Открыть в личном кабинете</button>
+            </section>
 
             <div class="today-kpi" id="todayKpi">
               <!-- Выручка первой и выделенной: это главная цифра дня, а пять
@@ -279,6 +285,23 @@
                    компании на экране — лишнее. Токены обновляются сами. -->
               <div class="error" id="userError" hidden></div>
             </div>
+            <section class="card low-stock-card" id="lowStockCabinet" aria-labelledby="lowStockCabinetTitle" hidden>
+              <h2 class="card-title" id="lowStockCabinetTitle" tabindex="-1">Критические остатки</h2>
+              <p id="lowStockEmpty" class="low-stock-note" hidden>Критических остатков нет.</p>
+              <ul id="lowStockItems" class="low-stock-items"></ul>
+              <p id="lowStockTelegramStatus" class="low-stock-note" role="status"></p>
+              <div class="low-stock-actions">
+                <button id="lowStockLink" class="btn-secondary btn-sm" type="button">Получить команду для Telegram</button>
+                <button id="lowStockRefresh" class="btn-ghost btn-sm" type="button">Обновить</button>
+              </div>
+              <p class="error" id="lowStockLinkError" role="status" hidden></p>
+              <div id="lowStockLinkDetails" class="form" hidden>
+                <p class="low-stock-note">Отправьте команду действующему боту Самая в личном чате, затем нажмите «Обновить». Не пересылайте команду другим.</p>
+                <label for="lowStockCommand">Команда для Telegram</label>
+                <input id="lowStockCommand" type="text" readonly autocomplete="off" />
+                <div><a id="lowStockBot" href="https://t.me/" target="_blank" rel="noopener noreferrer" hidden>Открыть бота в Telegram</a></div>
+              </div>
+            </section>
           </div>
         </section>
 
@@ -1147,6 +1170,20 @@
 
         <!-- View: inventory -->
         <section class="view" data-view="inventory" hidden>
+          <section class="card low-stock-card" id="inventoryLowStockConfig" aria-labelledby="inventoryLowStockTitle" hidden>
+            <h2 class="card-title" id="inventoryLowStockTitle">Уведомления о критических остатках</h2>
+            <p class="low-stock-note">Уведомления видит только назначенный сотрудник. Telegram он подключает в своём личном кабинете.</p>
+            <form class="form" id="inventoryLowStockForm">
+              <label for="inventoryLowStockUser">Ответственный сотрудник</label>
+              <select id="inventoryLowStockUser" disabled></select>
+              <div class="low-stock-actions">
+                <button id="inventoryLowStockSave" class="btn-primary btn-sm" type="submit" disabled>Сохранить</button>
+                <button id="inventoryLowStockRetry" class="btn-ghost btn-sm" type="button" hidden>Повторить загрузку</button>
+                <span id="inventoryLowStockTelegram" class="low-stock-note"></span>
+              </div>
+              <p class="low-stock-note" id="inventoryLowStockMessage" role="status"></p>
+            </form>
+          </section>
           <!-- Products -->
           <div class="card data-card">
             <div class="data-head">
