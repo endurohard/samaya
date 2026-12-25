@@ -13,12 +13,20 @@ WITH events AS (
     AND left(encode(sha256(convert_to('[' || to_json(m.company_id)::text || ',' ||
       to_json(m.thread_id)::text || ',' || to_json(m.ig_id)::text || ']', 'UTF8')), 'hex'),10)=e.key
 ), latest AS (
-  SELECT DISTINCT ON (company_id,thread_id,ig_id) company_id,thread_id,ig_id,status,stamp
+  -- В одной пачке могут быть и подтверждение действия, и новое входящее.
+  SELECT DISTINCT ON (company_id,thread_id,ig_id,incoming) company_id,thread_id,ig_id,status,stamp,
+         starts_with(status,'incoming_') AS incoming
   FROM matches WHERE hits=1
-  ORDER BY company_id,thread_id,ig_id,(status='confirmed') DESC,stamp DESC
+  ORDER BY company_id,thread_id,ig_id,incoming,(status='confirmed') DESC,stamp DESC
+), observations AS (
+  INSERT INTO instagram.assistant_incoming_results AS old(company_id,thread_id,ig_id,status,checked_at)
+  SELECT company_id,thread_id,ig_id,status,stamp FROM latest WHERE incoming
+  ON CONFLICT (company_id,thread_id,ig_id) DO UPDATE
+  SET status=excluded.status,checked_at=excluded.checked_at
+  WHERE old.checked_at<excluded.checked_at
 )
 INSERT INTO instagram.assistant_unread_results AS old(company_id,thread_id,ig_id,status,checked_at)
-SELECT company_id,thread_id,ig_id,status,stamp FROM latest
+SELECT company_id,thread_id,ig_id,status,stamp FROM latest WHERE NOT incoming
 ON CONFLICT (company_id,thread_id,ig_id) DO UPDATE
 SET status=excluded.status,checked_at=excluded.checked_at
 WHERE old.status<>'confirmed' AND (excluded.status='confirmed' OR old.checked_at<excluded.checked_at);

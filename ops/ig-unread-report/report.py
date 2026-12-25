@@ -9,7 +9,9 @@ import time
 
 UNIT = 'samaya-ig-unread.service'
 STATUS = {'web-confirmed': 'confirmed', 'already': 'already', 'unconfirmed': 'unconfirmed',
-          'give-up': 'failed', 'changed': 'changed'}
+          'give-up': 'failed', 'changed': 'changed',
+          'incoming-unread': 'incoming_unread', 'incoming-read': 'incoming_read',
+          'incoming-unknown': 'incoming_unknown'}
 LINE = re.compile(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z) ([a-z-]+) ([0-9a-f]{10})')
 
 

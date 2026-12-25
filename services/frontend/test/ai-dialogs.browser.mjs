@@ -35,13 +35,16 @@ try {
     if(failure===500) return route.fulfill({status:500,json:{error:'internal'}});
     if(failure===200) return route.fulfill({json:{from,to,page:1,pageSize:50,users:'<img>',messages:0,days:[{day:'=1+1'}],items:[]}});
     if(from!==to){
-     const items=['confirmed','already','unconfirmed','failed','changed','unknown'].map((status,i)=>({
+     const items=['confirmed','already','unconfirmed','failed','changed','unknown','unknown','unknown','unknown'].map((status,i)=>({
+      incoming_status:i===0?'incoming_read':['incoming_unread','incoming_read','incoming_unknown'][i-6]??null,
+      incoming_checked_at:i===0||i>=6?'2026-01-01T21:05:00Z':null,
       status,username:i?'test':'<img src=x>',full_name:i?'Мария':'<svg onload=alert(1)>',
       body:i?'Ответ '+i:'<img src=x onerror=alert(1)>'+ 'Я'.repeat(240),msg_type:'text',
-      sent_at:'2026-01-01T21:03:00Z',checked_at:i?null:'2026-01-01T21:04:00Z'
+      sent_at:'2026-01-01T21:03:00Z',checked_at:status==='unknown'?null:'2026-01-01T21:04:00Z'
      }));
      return route.fulfill({json:{from,to,page:Number(page),pageSize:50,users:3,messages:51,
-      days:[{day:'2026-01-01',users:2,messages:45},{day:today,users:2,messages:6}],
+      days:[{day:'2026-01-01',users:2,messages:45,incoming_unread:1,incoming_read:2,incoming_unknown:3},
+       {day:today,users:2,messages:6,incoming_unread:1,incoming_read:0,incoming_unknown:1}],
       items:page==='1'?items:[{...items[1],body:'Последняя страница'}]}});
     }
     return route.fulfill({json:{from,to,page:Number(page),pageSize:50,users:0,messages:0,days:[],items:[]}});
@@ -72,6 +75,14 @@ try {
   const text=await panel.innerText();
   for(const part of ['Instagram Web','не текущий','00:03','00:04','Мария','@test','<svg','@<img','<img src=x onerror',
     'Бот вернул','после обновления','Уже непрочитано','Не подтверждено','Не удалось','Пропущено','Нет данных']) assert.ok(text.includes(part),part);
+  const both=await panel.locator('.aid-reply').first().innerText();
+  assert.match(both,/Бот вернул.*00:04.*Последнее входящее после ответа: метка не видна.*00:05/s);
+  for(const [i,label] of ['метка видна','метка не видна','проверить не удалось'].entries()) {
+   const row=await panel.locator('.aid-reply').nth(6+i).innerText();
+   assert.ok(row.includes('Последнее входящее после ответа: '+label),row);
+   assert.match(row,/Проверка: .*00:05/);
+   assert.doesNotMatch(row,/менеджер|бот вернул|прочитал|00:04/i);
+  }
   assert.equal(await panel.locator('img,svg,a').count(),0);
   assert.match(text,/Уникальных получателей\s+3/);
   assert.match(text,/Сообщений\s+51/);
@@ -79,8 +90,9 @@ try {
   const download=page.waitForEvent('download');
   await button('Скачать CSV').tap();
   const csv=await readFile(await (await download).path(),'utf8');
-  assert.match(csv,/2026-01-01;2;45/);
-  assert.match(csv,/Итого[^;]*;3;51\s*$/);
+  assert.match(csv,/Дата ответа .*Instagram Web.*метка видна;.*метка не видна;.*проверить не удалось/);
+  assert.match(csv,/2026-01-01;2;45;1;2;3/);
+  assert.match(csv,/Итого[^;]*;3;51;2;2;4\s*$/);
   assert.ok(!csv.includes('Мария'));
   await button('Далее').tap();
   await panel.getByText('Последняя страница').waitFor();

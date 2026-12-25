@@ -3,6 +3,12 @@ import { rollingRange, daysInRange } from './modules/periods.js';
 
 const timeZone = 'Europe/Moscow';
 const stamp = new Intl.DateTimeFormat('ru-RU', { timeZone, dateStyle: 'short', timeStyle: 'medium' });
+const observations = new Map([
+  ['incoming_unread', 'Последнее входящее после ответа: метка видна'],
+  ['incoming_read', 'Последнее входящее после ответа: метка не видна'],
+  ['incoming_unknown', 'Последнее входящее после ответа: проверить не удалось'],
+]);
+const incoming = [...observations.keys()];
 const labels = new Map([
   ['confirmed', 'Бот вернул метку · проверено после обновления'],
   ['already', 'Уже непрочитано'],
@@ -11,21 +17,30 @@ const labels = new Map([
   ['changed', 'Пропущено: диалог изменился или его не удалось сопоставить'],
 ]);
 
+function result(label, at) {
+  return `<strong>${label}</strong><div class="hint">Проверка: ${at ? stamp.format(new Date(at)) : '—'}</div>`;
+}
+
 function reply(item) {
+  const observation = observations.get(item.incoming_status);
+  const action = labels.get(item.status);
   const login = item.username ? '@' + item.username.replace(/^@/, '') : '';
   const name = item.full_name || (login ? '' : 'Без имени');
   return `<article class="aid-reply">
     <div><strong>${esc(name)}</strong> ${esc(login)}<div class="hint">Отправлено: ${stamp.format(new Date(item.sent_at))}</div></div>
     <div class="aid-body">${esc(item.body || (item.msg_type === 'image' ? 'Фото' : 'Без текста'))}</div>
-    <div><strong>${labels.get(item.status) || 'Нет данных'}</strong>
-      <div class="hint">Проверка: ${item.checked_at ? stamp.format(new Date(item.checked_at)) : '—'}</div></div>
+    <div>${action || !observation ? result(action || 'Нет данных', item.checked_at) : ''}
+      ${observation ? result(observation, item.incoming_checked_at) : ''}</div>
   </article>`;
 }
 
 function download({from, to, days, users, messages}) {
-  const rows = ['Дата (МСК);Уникальных получателей;Сообщений',
-    ...days.map(d => `${d.day};${d.users};${d.messages}`),
-    `Итого за период ${from} — ${to};${users};${messages}`];
+  const totals = incoming.map(key => days.reduce((sum, day) => sum + day[key], 0));
+  const rows = [
+    ['Дата ответа (МСК)', 'Уникальных получателей', 'Сообщений', ...incoming.map(key => `Instagram Web · ${observations.get(key)}`)],
+    ...days.map(d => [d.day, d.users, d.messages, ...incoming.map(key => d[key])]),
+    [`Итого за период ${from} — ${to}`, users, messages, ...totals],
+  ].map(row => row.join(';'));
   const link = document.createElement('a');
   link.href = URL.createObjectURL(new Blob(['\uFEFF', rows.join('\r\n')], {type:'text/csv;charset=utf-8'}));
   link.download = `instagram-direct-${from}-${to}.csv`;
@@ -68,7 +83,8 @@ const count = n => Number.isSafeInteger(n) && n >= 0;
 function valid(data, from, to, page) {
   return data?.from === from && data.to === to && data.page === page && data.pageSize === 50
     && count(data.users) && count(data.messages) && Array.isArray(data.items)
-    && Array.isArray(data.days) && data.days.every(d => isoDay(d.day) && count(d.users) && count(d.messages));
+    && Array.isArray(data.days) && data.days.every(d => isoDay(d.day) && count(d.users) && count(d.messages)
+      && incoming.every(key => count(d[key])));
 }
 
 export function showAiDialogs(root, api) {

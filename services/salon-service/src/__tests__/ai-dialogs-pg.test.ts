@@ -11,6 +11,7 @@ import { config } from '../config';
 const socket = process.env.DIALOGS_PG_SOCKET;
 const company = '00000000-0000-0000-0000-000000000001';
 const other = '00000000-0000-0000-0000-000000000002';
+const noIncoming = { incoming_unread: 0, incoming_read: 0, incoming_unknown: 0 };
 const period = 'from=2024-02-28&to=2024-03-01';
 
 // Только отдельный initdb -U dialogs_test, pg_ctl -o "-h '' -p 55973 -k $DIALOGS_PG_SOCKET".
@@ -29,6 +30,7 @@ describe.skipIf(!socket)('GET /api/salons/ai/control/dialogs', () => {
       CREATE SCHEMA clients; CREATE TABLE clients.clients(id uuid PRIMARY KEY)`);
     await db.query(readFileSync('../../database/migrations/062_instagram_messages.sql', 'utf8'));
     await db.query(readFileSync('../../database/migrations/095_instagram_assistant_unread.sql', 'utf8'));
+    await db.query(readFileSync('../../database/migrations/096_instagram_assistant_incoming.sql', 'utf8'));
     vi.doMock('../db', () => ({ pool: db }));
     const app = express();
     app.use('/api/salons/ai/control', authenticate, (await import('../routes/ai-control')).default, errorHandler);
@@ -71,7 +73,7 @@ describe.skipIf(!socket)('GET /api/salons/ai/control/dialogs', () => {
     expect(await response.json()).toEqual({
       from: '2020-01-01', to: '2020-12-31', page: 1, pageSize: 50, users: 0, messages: 0, items: [],
       days: Array.from({ length: 366 }, (_, i) => ({
-        day: new Date(Date.UTC(2020, 0, i + 1)).toISOString().slice(0, 10), users: 0, messages: 0,
+        ...noIncoming, day: new Date(Date.UTC(2020, 0, i + 1)).toISOString().slice(0, 10), users: 0, messages: 0,
       })),
     });
   });
@@ -97,20 +99,44 @@ describe.skipIf(!socket)('GET /api/salons/ai/control/dialogs', () => {
     const response = await get(period + '&company_id=' + other);
     expect(response.status).toBe(200);
     const anna = { username: 'anna', full_name: 'Анна' };
-    const unknown = { status: 'unknown', checked_at: null };
+    const noObservation = { incoming_status: null, incoming_checked_at: null };
+    const unknown = { status: 'unknown', checked_at: null, ...noObservation };
     expect(await response.json()).toEqual({
       from: '2024-02-28', to: '2024-03-01', page: 1, pageSize: 50, users: 2, messages: 4,
       days: [
-        { day: '2024-02-28', users: 1, messages: 2 }, { day: '2024-02-29', users: 0, messages: 0 },
-        { day: '2024-03-01', users: 2, messages: 2 },
+        { ...noIncoming, day: '2024-02-28', users: 1, messages: 2 }, { ...noIncoming, day: '2024-02-29', users: 0, messages: 0 },
+        { ...noIncoming, day: '2024-03-01', users: 2, messages: 2 },
       ],
       items: [
         { username: null, full_name: null, sent_at: '2024-03-01T15:59:59.999999-05:00', body: 'Конец', msg_type: 'text', ...unknown },
         { ...anna, sent_at: '2024-02-29T16:00:00-05:00', body: 'Повтор', msg_type: 'text', ...unknown },
         { ...anna, sent_at: '2024-02-28T15:59:00-05:00', body: '', msg_type: 'media', ...unknown },
         { ...anna, sent_at: '2024-02-27T16:00:00-05:00', body: 'Старт', msg_type: 'text',
-          status: 'confirmed', checked_at: '2024-02-27T16:01:00-05:00' },
+          status: 'confirmed', checked_at: '2024-02-27T16:01:00-05:00', ...noObservation },
       ],
+    });
+  });
+
+  it('новое входящее: возвращает наблюдение по ответу и сводку за весь день', async () => {
+    await db.query(`INSERT INTO instagram.threads(company_id,thread_id) VALUES ('${company}','new');
+      INSERT INTO instagram.messages(company_id,thread_id,ig_id,sent_at,body,from_me,author_name)
+      SELECT '${company}','new','reply-' || n,'2025-02-01 10:00Z',n::text,true,'Ассистент'
+      FROM generate_series(1,51) n;
+      INSERT INTO instagram.assistant_unread_results VALUES
+      ('${company}','new','reply-9','confirmed','2025-02-01 10:00:20Z');
+      INSERT INTO instagram.assistant_incoming_results VALUES
+      ('${company}','new','reply-9','incoming_read','2025-02-01 10:01Z'),
+      ('${company}','new','reply-8','incoming_unknown','2025-02-01 10:02Z'),
+      ('${company}','new','reply-1','incoming_unread','2025-02-01 10:03Z')`);
+    const response = await get('from=2025-02-01&to=2025-02-01');
+    expect(await response.json()).toMatchObject({ users: 1, messages: 51,
+      days: [{ day: '2025-02-01', incoming_unread: 1, incoming_read: 1, incoming_unknown: 1 }],
+      items: expect.arrayContaining([
+        expect.objectContaining({ body: '9', status: 'confirmed', checked_at: '2025-02-01T05:00:20-05:00',
+          incoming_status: 'incoming_read', incoming_checked_at: '2025-02-01T05:01:00-05:00' }),
+        expect.objectContaining({ body: '8', status: 'unknown', checked_at: null,
+          incoming_status: 'incoming_unknown', incoming_checked_at: '2025-02-01T05:02:00-05:00' }),
+      ]),
     });
   });
 
