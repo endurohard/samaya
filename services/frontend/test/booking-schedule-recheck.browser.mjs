@@ -14,12 +14,16 @@ const results=[];
 const masters=['m1','m2'].map(id=>({id,display_name:'Синтетический '+id,position:'Врач',is_active:true,provides_services:true}));
 const service={id:'s1',name:'Термолифтинг',duration_minutes:30,price:10000,is_active:true};
 try {
- const cases=['existing-future','existing-backdate','missing','helper-put-readback','external-shift-refresh','http-error','json-error','schedule-http','schedule-json','late-context','late-schedule','reopen'].filter(x=>!process.env.SAMAYA_SHIFT_CASES||process.env.SAMAYA_SHIFT_CASES.split(',').includes(x));
+ const cases=['existing-future','existing-backdate','missing','helper-put-readback','day-off-to-shift','day-off-cas','day-off-no-permission','day-off-other-city','external-shift-refresh','http-error','json-error','schedule-http','schedule-json','late-context','late-schedule','reopen'].filter(x=>!process.env.SAMAYA_SHIFT_CASES||process.env.SAMAYA_SHIFT_CASES.split(',').includes(x));
  assert(cases.length,'No matching shift cases');
  for(const scenario of cases) {
   const page=await browser.newPage({viewport:{width:Number(process.env.SAMAYA_SHIFT_WIDTH||1280),height:1000},timezoneId:'Europe/Moscow'});
+  page.setDefaultTimeout(5000);
   await page.clock.install({time:new Date('2026-12-16T11:39:00Z')});
+  const offCase = scenario.startsWith('day-off-');
+  const offSnapshot = { is_day_off:true, city: scenario==='day-off-other-city' ? 'Москва' : 'Каспийск', start_time:null, end_time:null };
   let exists=!['missing','helper-put-readback','external-shift-refresh','reopen','schedule-http','schedule-json'].includes(scenario),fail='',delay=false,release,held,delaySchedule=false,releaseSchedule,scheduleHeldResolve;
+  if (offCase) exists=false;
   const requests=[],errors=[];
   page.on('pageerror',e=>errors.push(e.message));
   page.on('dialog',d=>{errors.push('native '+d.type());void d.dismiss();});
@@ -37,6 +41,7 @@ try {
     entry.body=req.postDataJSON();
     assert.equal(req.method(),'PUT','Помощник смены использует PUT, не POST');
     assert.match(u.pathname,/^\/api\/salons\/schedule\/m[12]$/);
+    if(scenario==='day-off-cas') return route.fulfill({status:409,json:{code:'SCHEDULE_CHANGED',error:'График изменился'}});
     exists=true;return route.fulfill({json:{updated:1}});
    }
    if(u.pathname==='/api/salons/masters')return route.fulfill({json:{items:masters}});
@@ -53,14 +58,14 @@ try {
     if(scenario==='schedule-http'){entry.status=503;return route.fulfill({status:503,json:{error:'fixture'}});}
     if(scenario==='schedule-json')return route.fulfill({contentType:'application/json',body:'{broken'});
     if(delaySchedule){delaySchedule=false;await new Promise(r=>{releaseSchedule=r;scheduleHeldResolve();});return route.fulfill({json:{items:[]}});}
-    return route.fulfill({json:{items:exists?[{work_date:date,is_day_off:false,start_time:'09:00:00',end_time:'18:00:00',city:'Каспийск'}]:[]}});
+    return route.fulfill({json:{items:exists?[{work_date:date,is_day_off:false,start_time:'09:00:00',end_time:'18:00:00',city:'Каспийск'}]:offCase?[{work_date:date,...offSnapshot}]:[]}});
    }
    return route.fulfill({json:{items:[]}});
   });
-  await page.addInitScript(backdate=>{
-   localStorage.setItem('access_token','e30.'+btoa(JSON.stringify({role:'admin',company_id:'synthetic-company',permissions:{'bookings.view':true,'bookings.add':true,'bookings.backdate':backdate,'schedule.view':true,'schedule.edit':true},exp:4102444800}))+'.test');
+  await page.addInitScript(({backdate,canEdit})=>{
+   localStorage.setItem('access_token','e30.'+btoa(JSON.stringify({role:'admin',company_id:'synthetic-company',permissions:{'bookings.view':true,'bookings.add':true,'bookings.backdate':backdate,'schedule.view':true,'schedule.edit':canEdit},exp:4102444800}))+'.test');
    localStorage.setItem('journalMode','list');localStorage.setItem('user',JSON.stringify({id:'u1',role:'admin',full_name:'Тест'}));
-  },scenario==='existing-backdate');
+  },{backdate:scenario==='existing-backdate',canEdit:scenario!=='day-off-no-permission'});
   const change=async(selector,value)=>page.locator(selector).evaluate((el,v)=>{if(v!==null)el.value=v;el.dispatchEvent(new Event('change',{bubbles:true}));},value??null);
   const state=()=>page.evaluate(()=>({hint:document.querySelector('#bAvailabilityHint').textContent,slots:document.querySelector('#bSlots').textContent,time:document.querySelector('#bTime').value,disabled:document.querySelector('#addBookingSubmit').disabled,panel:!!document.querySelector('.bk-schedule-setup')}));
   await page.goto('http://samaya.test/#journal');
@@ -75,12 +80,41 @@ try {
   await open();
   if(exists){await page.waitForFunction(()=>document.querySelector('#bTime').value==='12:00');assert.equal((await state()).disabled,false);}
   else if(scenario.startsWith('schedule-')){await page.waitForFunction(()=>document.querySelector('#bSlots').textContent.includes('Не удалось проверить график'));assert.equal((await state()).panel,false);}
-  else{await page.locator('.bk-schedule-setup').waitFor({state:'visible'});}
+  else if(['day-off-no-permission','day-off-other-city'].includes(scenario)){
+   await page.locator('#bScheduleRecheck').waitFor({state:'visible'});assert.equal((await state()).panel,false);
+   assert.equal(requests.filter(x=>!['GET','OPTIONS'].includes(x.method)).length,0);
+  } else{await page.locator('.bk-schedule-setup').waitFor({state:'visible'});}
   let before=await state();
   if(scenario==='helper-put-readback'){
    await page.locator('[name="shift_city"]').selectOption('Каспийск');await page.waitForFunction(()=>document.querySelector('[name="shift_start"]').value==='09:00');
    await page.locator('.bk-schedule-setup button').click();await page.waitForFunction(()=>document.querySelector('#bTime').value==='12:00');
    assert.equal((await state()).disabled,false);assert.equal(requests.filter(x=>x.method==='PUT').length,1);assert.equal(requests.find(x=>x.method==='PUT').body.items[0].expected,null);
+  }
+  if(['day-off-to-shift','day-off-cas'].includes(scenario)){
+   assert.match(before.slots,/выходной/i);
+   await page.locator('#bClientSearch').fill('Клиент проверки');
+   await page.locator('[name="shift_city"]').selectOption('Каспийск');
+   await page.waitForFunction(()=>document.querySelector('[name="shift_start"]').value==='09:00');
+   await page.getByRole('button',{name:'Заменить выходной сменой'}).click();
+   assert.equal(requests.filter(x=>x.method==='PUT').length,0,'Первый клик только показывает подтверждение');
+   await page.getByRole('button',{name:'Да, продолжить'}).click();
+   if(scenario==='day-off-to-shift') {
+    await page.waitForFunction(()=>document.querySelector('#bTime').value==='12:00');
+    const putIndex=requests.findIndex(x=>x.method==='PUT');
+    assert.ok(putIndex >= 0);
+    const afterPut=requests.slice(putIndex+1);
+    assert.match(afterPut[0].path,/schedule\/m1$/);
+    assert.match(afterPut[1].path,/bookings\/(staff-slots|slots)$/);
+    assert.equal((await state()).disabled,false);
+   } else {
+    await page.locator('.bk-shift-error').getByText(/График изменился/).waitFor();
+    assert.equal((await state()).disabled,true);
+   }
+   assert.equal(await page.locator('#bClientSearch').inputValue(),'Клиент проверки');
+   assert.match(await page.locator('.bk-combo-trigger').innerText(),/Термолифтинг/);
+   const mutations=requests.filter(x=>!['GET','OPTIONS'].includes(x.method));
+   assert.equal(mutations.length,1);
+   assert.deepEqual(mutations[0].body.items,[{work_date:'2027-02-04',start_time:'09:00',end_time:'18:00',city:'Каспийск',is_day_off:false,expected:offSnapshot}]);
   }
   if(scenario==='external-shift-refresh'){
    exists=true;assert.equal((await state()).panel,true,'Внешняя смена сама не обновляет открытую форму');

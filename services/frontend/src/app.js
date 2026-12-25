@@ -454,6 +454,17 @@ import {
   }
 
   const store = {
+    get session() { return localStorage.getItem('auth_session'); },
+    newSession() {
+      // Храним поколение в localStorage: выход и повторный вход видны и другим вкладкам.
+      localStorage.setItem('auth_session', crypto.getRandomValues(new Uint32Array(4)).join('-'));
+    },
+    signIn(data) {
+      this.newSession();
+      this.user = data.user;
+      this.refresh = data.refresh_token;
+      this.access = data.access_token;
+    },
     get access() { return localStorage.getItem('access_token'); },
     set access(v) { v ? localStorage.setItem('access_token', v) : localStorage.removeItem('access_token'); window.dispatchEvent(new Event('inventory-auth-change')); },
     get refresh() { return localStorage.getItem('refresh_token'); },
@@ -463,7 +474,7 @@ import {
       try { return raw ? JSON.parse(raw) : null; } catch { return null; }
     },
     set user(v) { v ? localStorage.setItem('user', JSON.stringify(v)) : localStorage.removeItem('user'); },
-    clear() { this.access = null; this.refresh = null; this.user = null; },
+    clear() { this.newSession(); this.user = null; this.refresh = null; this.access = null; },
   };
 
   function logCall(method, path, status) {
@@ -633,6 +644,7 @@ import {
 
   // ===== Auth render =====
   function renderAuth() {
+    invalidateBookingFormSession();
     // Скрытая вкладка остаётся в DOM при выходе и смене пользователя.
     if (aiActiveTab === 'dialogs') switchAiTab('templates');
     const user = store.user;
@@ -1421,9 +1433,7 @@ import {
     if (id.includes('@')) body.email = id; else body.phone = id;
     const { ok, status, data } = await call('POST', '/api/auth/login', body);
     if (!ok) { showAuthError(`Ошибка входа: ${data?.error || status}`); return; }
-    store.access = data.access_token;
-    store.refresh = data.refresh_token;
-    store.user = data.user;
+    store.signIn(data);
     renderAuth();
   });
 
@@ -1445,9 +1455,7 @@ import {
     // Токен (если залогинен админ) нужен серверу для выдачи ролей персонала
     const { ok, status, data } = await call('POST', '/api/auth/register', body, store.access);
     if (!ok) { showAuthError(`Ошибка регистрации: ${data?.error || status}`); return; }
-    store.access = data.access_token;
-    store.refresh = data.refresh_token;
-    store.user = data.user;
+    store.signIn(data);
     renderAuth();
   });
 
@@ -1461,9 +1469,10 @@ import {
   // сайдбаре — дублировать запрос на разлогин в двух местах нельзя: забудешь
   // поправить одно, и refresh-токен останется живым на сервере.
   async function doLogout() {
-    if (store.refresh) await call('POST', '/api/auth/logout', { refresh_token: store.refresh });
+    const refresh = store.refresh;
     store.clear();
     renderAuth();
+    if (refresh) await call('POST', '/api/auth/logout', { refresh_token: refresh });
   }
 
   els.logoutBtn.addEventListener('click', () => { void doLogout(); });
@@ -3163,7 +3172,10 @@ import {
     }, 60);
   }
 
+  let bookingFormSession;
+
   function openAddBookingModal() {
+    bookingFormSession = store.session;
     closeBkTopup();
     populateBookingForm();
     // Палитра рисуется здесь, а не только в resetBookingForm: открытие через
@@ -3177,7 +3189,11 @@ import {
   }
 
   function closeAddBookingModal() {
+    bookingFormSession = undefined;
+    bkSlotsBox()?.querySelector('.bk-schedule-setup .ic-no')?.click();
     ++_bookingClientRenderRequest;
+    ++_slotsReq;
+    ++_bookingCityReq;
     closeBkTopup();
     if (els.addBookingBackdrop) els.addBookingBackdrop.hidden = true;
     if (els.addBookingBlock) els.addBookingBlock.hidden = true;
@@ -3186,6 +3202,19 @@ import {
   }
 
   const isAddBookingOpen = () => els.addBookingBlock && !els.addBookingBlock.hidden;
+
+  function invalidateBookingFormSession() {
+    if (!isAddBookingOpen() || bookingFormSession === store.session) return;
+    closeAddBookingModal();
+    resetBookingForm();
+    bkSlotsBox()?.replaceChildren();
+    toast('Сессия изменилась. Откройте запись заново.');
+  }
+
+  window.addEventListener('storage', (event) => {
+    // Ротация access/refresh не меняет поколение; вход и выход меняют даже для той же учётки.
+    if (event.key === 'auth_session' || event.key === null) invalidateBookingFormSession();
+  });
 
   // ===== Поповер свободного слота (как в DIKIDI) =====
   // Клик по пустому месту в календаре не должен сразу открывать большую форму:
@@ -4033,8 +4062,10 @@ import {
     container?.append(' ', link);
   }
 
-  async function showBookingScheduleSetup({ masterId, date, reqId }) {
-    const current = () => reqId === _slotsReq && els.bMaster.value === masterId && els.bDate.value === date;
+  async function showBookingScheduleSetup({ masterId, date, reqId, session }) {
+    const current = () => session === store.session && session === bookingFormSession
+      && reqId === _slotsReq && isAddBookingOpen() && els.bMaster.value === masterId && els.bDate.value === date;
+    if (!current()) return;
     const addScheduleRetry = () => {
       const retry = document.createElement('button');
       retry.id = 'bScheduleRecheck';
@@ -4059,7 +4090,7 @@ import {
     bkSlotsMessage('Проверяем смену на выбранную дату…');
     // Без фильтра города: существующую смену в другом филиале нельзя затереть.
     const url = `/api/salons/schedule/${encodeURIComponent(masterId)}?from=${date}&to=${date}`;
-    const result = await apiCall('GET', url);
+    const result = await apiCall('GET', url, undefined, session);
     if (!current()) return;
     if (!result.ok || !Array.isArray(result.data?.items)) {
       bkSlotsMessage('Не удалось проверить график. Создание смены недоступно — повторите выбор даты или обратитесь к администратору.');
@@ -4067,10 +4098,16 @@ import {
       linkToSchedule();
       return;
     }
-    const shift = result.data.items.find(item => item.work_date === date);
-    if (shift) {
-      bkSlotsMessage(shift.is_day_off
-        ? `На эту дату в графике отмечен выходной${shift.city ? `: ${shift.city}` : ''}. Выходной сохранён. Для изменения откройте график.`
+    const dailyRows = result.data.items.filter(item => item.work_date === date);
+    const shift = dailyRows[0];
+    const bookingCity = document.getElementById('bCity').value;
+    const supportedShiftCity = shift?.city === 'Москва' || shift?.city === 'Каспийск';
+    const replaceDayOff = !editingBookingId && dailyRows.length === 1 && shift.is_day_off === true
+      && (!shift.city || (supportedShiftCity && (!bookingCity || bookingCity === shift.city)));
+    if (dailyRows.length > 1 || (shift && !replaceDayOff)) {
+      bkSlotsMessage(dailyRows.length > 1 ? 'Найдено несколько строк графика. Проверьте график перед изменением.'
+        : shift.is_day_off ? `Сохранён выходной${shift.city ? `: ${shift.city}` : ''}. ${editingBookingId
+          ? 'Измените выходной в графике сотрудников.' : 'Быстрая замена для другого города недоступна.'}`
         : `На эту дату уже задана смена${shift.city ? `: ${shift.city}` : ''}. Проверьте город записи и график — существующая смена не изменена.`);
       addScheduleRetry();
       linkToSchedule();
@@ -4080,7 +4117,7 @@ import {
     panel.className = 'bk-schedule-setup';
     const who = cachedMasters.find(item => item.id === masterId)?.display_name || 'Сотрудник';
     // Поля отдельного действия не участвуют в проверке/отправке основной записи.
-    panel.innerHTML = `<strong>Задать смену на выбранную дату</strong>
+    panel.innerHTML = `<strong>${replaceDayOff ? 'В графике отмечен выходной' : 'Задать смену на выбранную дату'}</strong>
       <p>${escapeHtml(who)} · ${escapeHtml(date)}. Изменится только этот день выбранного сотрудника. Выберите город и проверьте часы организации перед созданием смены.</p>
       <div class="bk-shift-fields">
         <label>Начало смены<input name="shift_start" form="" type="time" step="300" /></label>
@@ -4089,17 +4126,22 @@ import {
       </div>
       <p class="bk-shift-hours" role="status">Выберите город — подставим часы организации на эту дату.</p>
       <p class="bk-shift-error" role="status" aria-live="polite"></p>
-      <button type="button" class="btn-secondary">Создать смену</button>`;
+      <button type="button" class="btn-secondary">${replaceDayOff ? 'Заменить выходной сменой' : 'Создать смену'}</button>`;
     const cityInput = panel.querySelector('[name="shift_city"]');
     const startInput = panel.querySelector('[name="shift_start"]');
     const endInput = panel.querySelector('[name="shift_end"]');
     const hoursHint = panel.querySelector('.bk-shift-hours');
-    // Не наследуем город из записи: создание отсутствующего дня требует явного выбора.
+    // Оператор явно выбирает город, даже если у дня уже указан филиал. Смена
+    // выходного не переносит его в другой город.
+    if (replaceDayOff && shift.city) {
+      [...cityInput.options].filter(option => option.value && option.value !== shift.city).forEach(option => option.remove());
+    }
     cityInput.value = '';
     const button = panel.querySelector('button');
     const error = panel.querySelector('.bk-shift-error');
     let hoursRequest = 0;
     cityInput.addEventListener('change', async () => {
+      if (!current()) return;
       const request = ++hoursRequest;
       const city = cityInput.value;
       startInput.value = endInput.value = '';
@@ -4107,7 +4149,7 @@ import {
       button.disabled = startInput.disabled = endInput.disabled = !!city;
       hoursHint.textContent = city ? 'Получаем часы организации…' : 'Выберите город — подставим часы организации на эту дату.';
       if (!city) return;
-      const response = await apiCall('GET', `/api/salons/schedule/organization-hours?date=${encodeURIComponent(date)}&city=${encodeURIComponent(city)}`);
+      const response = await apiCall('GET', `/api/salons/schedule/organization-hours?date=${encodeURIComponent(date)}&city=${encodeURIComponent(city)}`, undefined, session);
       if (!current() || request !== hoursRequest) return;
       const hours = response.data;
       const time = value => typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
@@ -4128,17 +4170,21 @@ import {
       const start = panel.querySelector('[name="shift_start"]').value;
       const end = panel.querySelector('[name="shift_end"]').value;
       const city = cityInput.value;
-      if (!start || !end || start >= end || !city) {
+      if (!start || !end || start >= end || !city || (replaceDayOff && shift.city && city !== shift.city)) {
         error.textContent = 'Укажите город и начало/конец смены в пределах одного дня; конец должен быть позже начала.';
         return;
       }
-      button.disabled = cityInput.disabled = true;
-      error.textContent = 'Проверяем и сохраняем смену…';
+      button.disabled = cityInput.disabled = startInput.disabled = endInput.disabled = true;
       try {
+        if (replaceDayOff && !await confirmInline(button,
+          `${who} · ${date}: заменить сохранённый выходной рабочей сменой ${start}–${end}, ${city}? Запись клиента не будет создана.`,
+          'Да, продолжить')) return;
+        if (!current() || !canSetBookingShift()) return;
+        error.textContent = 'Проверяем и сохраняем смену…';
         // Повторный GET нужен для раннего сообщения; атомарную защиту обеспечивает expected в PUT.
-        const check = await apiCall('GET', url);
+        const check = await apiCall('GET', url, undefined, session);
         if (!current()) return;
-        const latest = check.data?.items?.find(item => item.work_date === date);
+        const latest = Array.isArray(check.data?.items) ? check.data.items.filter(item => item.work_date === date) : null;
         const snapshot = item => item ? {
           is_day_off: item.is_day_off,
           start_time: item.start_time == null ? null : item.start_time.length === 5 ? `${item.start_time}:00` : item.start_time,
@@ -4146,35 +4192,42 @@ import {
           city: item.city ?? null,
         } : null;
         const expected = snapshot(shift);
-        if (!check.ok || !Array.isArray(check.data?.items) || JSON.stringify(snapshot(latest)) !== JSON.stringify(expected)) {
+        if (!check.ok || !latest || latest.length > 1 || JSON.stringify(snapshot(latest[0])) !== JSON.stringify(expected)) {
           error.textContent = 'График изменился или недоступен. Повторите выбор даты и проверьте смену перед сохранением.';
           return;
         }
         const item = { work_date: date, start_time: start, end_time: end, city, is_day_off: false, expected };
-        const saved = await apiCall('PUT', `/api/salons/schedule/${encodeURIComponent(masterId)}`, { items: [item] });
+        const saved = await apiCall('PUT', `/api/salons/schedule/${encodeURIComponent(masterId)}`, { items: [item] }, session);
         if (!current()) return;
         if (!saved.ok) {
           error.textContent = saved.data?.message || saved.data?.error || 'Смена не сохранена. Проверьте график и права доступа.';
           return;
         }
-        const verified = await apiCall('GET', url);
+        const verified = await apiCall('GET', url, undefined, session);
         if (!current()) return;
-        const actual = verified.data?.items?.find(entry => entry.work_date === date);
-        if (!verified.ok || !actual || actual.is_day_off || actual.start_time?.slice(0, 5) !== start
+        const sameDay = Array.isArray(verified.data?.items) ? verified.data.items.filter(entry => entry.work_date === date) : [];
+        const actual = sameDay.length === 1 ? sameDay[0] : null;
+        if (!verified.ok || !actual || actual.is_day_off !== false || actual.start_time?.slice(0, 5) !== start
           || actual.end_time?.slice(0, 5) !== end || actual.city !== city) {
           error.textContent = 'Не удалось подтвердить сохранение смены. Проверьте график перед записью.';
           return;
         }
-        // Город явно согласован при создании смены; переносим его в запись только после readback.
-        document.getElementById('bCity').value = city;
+        // Выбор города смены не является согласием изменить город существующей записи.
+        if (!editingBookingId) {
+          ++_bookingCityReq;
+          bookingCityExplicit = true;
+          document.getElementById('bCityWarning')?.remove();
+          document.getElementById('bCity').value = city;
+        }
         // Не сбрасываем форму: клиент и svcRows остаются, обновляются только свободные окна.
         await loadBookingSlots();
       } finally {
-        button.disabled = cityInput.disabled = false;
+        button.disabled = cityInput.disabled = startInput.disabled = endInput.disabled = false;
       }
     });
     bkSlotsBox()?.replaceChildren(panel);
-    updateBookingAvailability('Смена на эту дату не найдена в загруженном графике. Если её уже добавили, обновите проверку.');
+    updateBookingAvailability(replaceDayOff ? 'В графике отмечен выходной. Для записи нужна рабочая смена.'
+      : 'Смена на эту дату не найдена в загруженном графике. Если её уже добавили, обновите проверку.');
     addScheduleRetry();
     linkToSchedule();
   }
@@ -4198,6 +4251,8 @@ import {
 
   async function loadBookingSlots() {
     if (!bkSlotsBox() || !els.bTime) return;
+    const session = bookingFormSession;
+    if (session === undefined || session !== store.session) return;
     const reqId = ++_slotsReq;
     const current = els.bTime.value || els.bTime.dataset.preferred || '';
     if (current) els.bTime.dataset.preferred = current;
@@ -4252,8 +4307,8 @@ import {
     const durations = Object.fromEntries(svcRows.filter((row) => row.service_id).map((row) => [row.service_id, Number(row.duration)]));
     url += `&duration_overrides=${encodeURIComponent(JSON.stringify(durations))}`;
     if (editingBookingId) url += `&exclude_booking_id=${encodeURIComponent(editingBookingId)}`;
-    const { ok, data } = await apiCall('GET', url);
-    if (reqId !== _slotsReq) return;
+    const { ok, data } = await apiCall('GET', url, undefined, session);
+    if (reqId !== _slotsReq || session !== store.session) return;
     if (!ok) {
       bkSlotsMessage('Не удалось получить свободные окна. Нажатое время не проверено. Повторите проверку.');
       const retry = document.createElement('button');
@@ -4266,7 +4321,7 @@ import {
       return;
     }
     if (data?.meta?.schedule === 'day_off_or_missing') {
-      await showBookingScheduleSetup({ masterId, date, reqId });
+      await showBookingScheduleSetup({ masterId, date, reqId, session });
       return;
     }
     const times = bookingSlotTimes(data?.items || [], data?.meta?.timezone || 'Europe/Moscow');
@@ -7675,30 +7730,43 @@ import {
   // refresh-токен обменивается ровно один раз. Иначе второй параллельный refresh
   // уходит с уже инвалидированным токеном → ложный разлогин.
   let _refreshInFlight = null;
-  function refreshTokens() {
-    if (!_refreshInFlight) {
-      _refreshInFlight = call('POST', '/api/auth/refresh', { refresh_token: store.refresh })
-        .then((res) => {
-          if (res.ok && res.data?.access_token) {
-            store.access = res.data.access_token;
-            if (res.data.refresh_token) store.refresh = res.data.refresh_token;
-            return true;
-          }
-          return false;
-        })
-        .catch(() => false)
-        .finally(() => { _refreshInFlight = null; });
-    }
-    return _refreshInFlight;
+  function refreshTokens(session = store.session) {
+    const refresh = store.refresh;
+    if (!refresh || session !== store.session) return Promise.resolve(false);
+    if (_refreshInFlight?.session === session && _refreshInFlight.refresh === refresh) return _refreshInFlight.promise;
+    const flight = { session, refresh };
+    flight.promise = call('POST', '/api/auth/refresh', { refresh_token: refresh })
+      .then((res) => {
+        if (session !== store.session) return false;
+        if (store.refresh !== refresh) return !!store.access;
+        if (!res.ok || !res.data?.access_token) return false;
+        if (res.data.refresh_token) store.refresh = res.data.refresh_token;
+        store.access = res.data.access_token;
+        return true;
+      })
+      .catch(() => false)
+      .finally(() => { if (_refreshInFlight === flight) _refreshInFlight = null; });
+    _refreshInFlight = flight;
+    return flight.promise;
   }
 
-  async function apiCall(method, path, body) {
-    const r = await call(method, path, body, store.access);
+  const sessionChangedResult = () => ({ ok: false, status: 0, data: { error: 'Сессия изменилась. Повторите действие.' } });
+
+  async function apiCall(method, path, body, session = store.session) {
+    const access = store.access;
+    // Снимок передан формой: не отправляем запрос, если вкладка уже получила токен другого входа.
+    if (session !== store.session) return sessionChangedResult();
+    const r = await call(method, path, body, access);
+    if (session !== store.session) return sessionChangedResult();
     if (r.status === 401 && store.refresh) {
-      // Прозрачный refresh (дедуплицированный): обновим access и повторим запрос.
-      const ok = await refreshTokens();
+      // Запоздалый 401 может прийти уже после штатной ротации в том же сеансе.
+      const ok = (store.access && store.access !== access) || await refreshTokens(session);
+      if (session !== store.session) return sessionChangedResult();
       if (ok) {
-        return await call(method, path, body, store.access);
+        const retryAccess = store.access;
+        if (session !== store.session) return sessionChangedResult();
+        const retry = await call(method, path, body, retryAccess);
+        return session === store.session ? retry : sessionChangedResult();
       }
       // Refresh тоже умер → сессия мертва, очищаем токены и редиректим на профиль.
       store.clear();
@@ -7733,11 +7801,16 @@ import {
         return { ok: false, status: 0, data: { error: 'network error' } };
       }
     };
-    let r = await send(store.access);
+    const session = store.session;
+    const access = store.access;
+    let r = await send(access);
+    if (session !== store.session) return sessionChangedResult();
     if (r.status === 401 && store.refresh) {
-      if (await refreshTokens()) r = await send(store.access);
+      const ok = (store.access && store.access !== access) || await refreshTokens(session);
+      if (session !== store.session) return sessionChangedResult();
+      if (ok) r = await send(store.access);
     }
-    return r;
+    return session === store.session ? r : sessionChangedResult();
   }
 
   async function loadClientsAll() {

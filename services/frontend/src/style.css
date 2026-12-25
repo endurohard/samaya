@@ -5938,6 +5938,14 @@ tr.is-missed td:first-child { box-shadow: inset 3px 0 0 var(--danger); }
 .ai-price-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 
 /* Форма одной смены остаётся в карточке, чтобы не терять клиента и услуги. */
+/* Настройка смены и повторная проверка не должны сжиматься в ленту слотов:
+   на узком экране кнопка перепроверки перекрывала кнопку сохранения. */
+.bk-slots:has(.bk-schedule-setup), .bk-slots:has(#bScheduleRecheck) {
+  flex-wrap: wrap;
+  align-items: center;
+  overflow: visible;
+}
+
 .bk-schedule-setup { width: 100%; min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 12px; }
 .bk-schedule-setup p { margin: 8px 0; font-size: 13px; }
 .bk-shift-fields { display: flex; gap: 10px; flex-wrap: wrap; }
