@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { pool } from '../db';
 import { config } from '../config';
 import { HttpError } from '../middleware';
-import { loadServiceSnapshots, assertMaster, assertBookingWithinSchedule, assertNoTimeBlock } from '../services';
+import { loadServiceSnapshots, assertMaster, assertBookingWithinSchedule, assertNoTimeBlock, getCompanyTimezone, formatCompanyDateTime } from '../services';
 import { buildConfirmationEmail, buildMasterNotifyEmail } from '../mailer';
 import { enqueueNotification } from '../notification-outbox';
 import { findOrCreateClientId, normalizePhone } from '../client-link';
@@ -53,7 +53,8 @@ router.post('/create', async (req, res, next) => {
 
     // Серверная проверка времени: не в прошлом и в пределах графика мастера.
     // EXCLUDE-констрейнт в БД ловит только пересечения, но не «вне расписания».
-    const city = await assertBookingWithinSchedule(client, companyId, input.master_id, startsAt, endsAt, input.city);
+    const timezone = await getCompanyTimezone(client, companyId);
+    const city = await assertBookingWithinSchedule(client, companyId, input.master_id, startsAt, endsAt, input.city, { timezone });
     // Мастер мог занять это время под перерыв/обучение — клиент туда не попадает.
     await assertNoTimeBlock(client, companyId, input.master_id, startsAt, endsAt);
 
@@ -133,8 +134,7 @@ router.post('/create', async (req, res, next) => {
         [companyId],
       ),
       client.query(
-        `SELECT COALESCE(timezone, 'Europe/Moscow') AS timezone,
-                COALESCE((settings_jsonb->'notifications'->>'notify_master_wa')::boolean, FALSE)    AS notify_master_wa,
+        `SELECT COALESCE((settings_jsonb->'notifications'->>'notify_master_wa')::boolean, FALSE)    AS notify_master_wa,
                 COALESCE((settings_jsonb->'notifications'->>'notify_master_email')::boolean, FALSE) AS notify_master_email
          FROM salons.company_profile WHERE company_id = $1`,
         [companyId],
@@ -142,7 +142,7 @@ router.post('/create', async (req, res, next) => {
     ]);
     const masterName = masterRow.rows[0]?.display_name || 'мастер';
     const master = masterRow.rows[0];
-    const settings = settingsRow.rows[0] ?? { timezone: 'Europe/Moscow', notify_master_wa: false, notify_master_email: false };
+    const settings = settingsRow.rows[0] ?? { notify_master_wa: false, notify_master_email: false };
     const servicesList = services.map((s) => s.name).join(', ');
 
     // 1. Подтверждение клиенту (email)
@@ -153,7 +153,7 @@ router.post('/create', async (req, res, next) => {
         services: servicesList,
         startsAt: booking.starts_at,
         totalPrice: booking.total_price,
-        timezone: settings.timezone,
+        timezone,
       });
       await enqueueNotification(client, {
         companyId, channel: 'email', recipient: input.client_email,
@@ -165,9 +165,8 @@ router.post('/create', async (req, res, next) => {
     // 2. Уведомление владельцу (email)
     const ownerEmail = ownerRow.rows[0]?.owner_email;
     if (ownerEmail) {
-      const d = new Date(booking.starts_at).toLocaleString('ru-RU', {
+      const d = formatCompanyDateTime(booking.starts_at, timezone, {
         day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit',
-        timeZone: settings.timezone,
       });
       await enqueueNotification(client, {
         companyId, channel: 'email', recipient: ownerEmail,
@@ -189,9 +188,8 @@ router.post('/create', async (req, res, next) => {
     // 3. Уведомление мастеру (WA + email по настройкам)
     if (master) {
       if (settings.notify_master_wa && master.phone) {
-        const d = new Date(booking.starts_at).toLocaleString('ru-RU', {
+        const d = formatCompanyDateTime(booking.starts_at, timezone, {
           day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit',
-          timeZone: settings.timezone,
         });
         await enqueueNotification(client, {
           companyId, channel: 'wa', recipient: master.phone,
@@ -205,7 +203,7 @@ router.post('/create', async (req, res, next) => {
           clientName: input.client_name,
           services: servicesList,
           startsAt: booking.starts_at,
-          timezone: settings.timezone,
+          timezone,
         });
         await enqueueNotification(client, {
           companyId, channel: 'email', recipient: master.email,

@@ -2,7 +2,8 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { isoDate } from '../validators';
 import { pool } from '../db';
-import { authenticate, requireRole, HttpError } from '../middleware';
+import { authenticate, requirePermission, requireRole, HttpError } from '../middleware';
+import { assertScheduleCompatible, readScheduleState, scheduleChanges, writeScheduleAudit } from '../schedule-integrity';
 
 const router = Router();
 router.use(authenticate);
@@ -48,7 +49,7 @@ const assignSchema = z.object({
   })).min(1).max(366),
 });
 
-router.put('/assistants/all', requireRole(['owner', 'admin']), async (req, res, next) => {
+router.put('/assistants/all', requireRole(['owner', 'admin']), requirePermission('schedule.edit'), async (req, res, next) => {
   const client = await pool.connect();
   try {
     const { items } = assignSchema.parse(req.body);
@@ -68,6 +69,10 @@ router.put('/assistants/all', requireRole(['owner', 'admin']), async (req, res, 
       [companyId, ids],
     );
     if (own.rows.length !== ids.length) throw new HttpError(404, 'master not found');
+
+    const keys = items.flatMap(it => it.assistant_id && it.master_id
+      ? [{ master_id: it.assistant_id, date: it.work_date }] : []);
+    const before = await readScheduleState(client, companyId, keys);
 
     for (const it of items) {
       if (!it.master_id) {
@@ -102,12 +107,14 @@ router.put('/assistants/all', requireRole(['owner', 'admin']), async (req, res, 
       if ((doctorCity && city !== doctorCity) || (assistantCity && city !== assistantCity)) {
         throw new HttpError(409, 'Врач и ассистент должны работать в одном городе', 'SCHEDULE_CITY_CONFLICT');
       }
-      await client.query(
-        `INSERT INTO salons.assistant_assignments (company_id, assistant_id, master_id, work_date, city)
+      const assignment = await client.query(
+        `INSERT INTO salons.assistant_assignments AS aa (company_id, assistant_id, master_id, work_date, city)
          VALUES ($1, $2, $3, $4::date, $5::text)
-         ON CONFLICT (assistant_id, work_date) DO UPDATE SET master_id = EXCLUDED.master_id, city = EXCLUDED.city`,
+         ON CONFLICT (assistant_id, work_date) DO UPDATE SET master_id = EXCLUDED.master_id, city = EXCLUDED.city
+           WHERE aa.company_id = EXCLUDED.company_id`,
         [companyId, it.assistant_id, it.master_id, it.work_date, city],
       );
+      if (!assignment.rowCount) throw scheduleKeyConflict();
 
       // Прикрепление к врачу и есть выход ассистента на работу: держать смену
       // отдельной галочкой значит делать ту же работу дважды и получать день,
@@ -118,7 +125,7 @@ router.put('/assistants/all', requireRole(['owner', 'admin']), async (req, res, 
       // этот день смены нет — по шаблону компании, иначе 10:00–20:00.
       // Уже проставленную смену не перетираем: её могли задать руками короче
       // или длиннее. А вот выходной перебиваем — прикрепили, значит работает.
-      await client.query(
+      const schedule = await client.query(
         `INSERT INTO salons.master_schedules AS ms
            (company_id, master_id, work_date, start_time, end_time, is_day_off, city)
          SELECT $1, $2, $4::date,
@@ -127,7 +134,7 @@ router.put('/assistants/all', requireRole(['owner', 'admin']), async (req, res, 
                 FALSE, $5::text
            FROM (SELECT 1) AS one
            LEFT JOIN salons.master_schedules doc
-             ON doc.master_id = $3 AND doc.work_date = $4::date AND doc.is_day_off = FALSE
+             ON doc.company_id = $1 AND doc.master_id = $3 AND doc.work_date = $4::date AND doc.is_day_off = FALSE
            LEFT JOIN LATERAL (
              SELECT start_time, end_time
                FROM salons.schedule_templates
@@ -141,11 +148,16 @@ router.put('/assistants/all', requireRole(['owner', 'admin']), async (req, res, 
            start_time = COALESCE(
              CASE WHEN ms.is_day_off THEN NULL ELSE ms.start_time END, EXCLUDED.start_time),
            end_time = COALESCE(
-             CASE WHEN ms.is_day_off THEN NULL ELSE ms.end_time END, EXCLUDED.end_time)`,
+             CASE WHEN ms.is_day_off THEN NULL ELSE ms.end_time END, EXCLUDED.end_time)
+           WHERE ms.company_id = EXCLUDED.company_id`,
         [companyId, it.assistant_id, it.master_id, it.work_date, city],
       );
+      if (!schedule.rowCount) throw scheduleKeyConflict();
     }
 
+    const changes = scheduleChanges(before, await readScheduleState(client, companyId, keys));
+    await assertScheduleCompatible(client, companyId, changes);
+    await writeScheduleAudit(client, companyId, req.auth!.sub, changes);
     await client.query('COMMIT');
     return res.json({ updated: items.length });
   } catch (e) {
@@ -199,6 +211,22 @@ router.get('/organization-hours', async (req, res, next) => {
   } catch (e) { return next(e); }
 });
 
+const historyQuerySchema = querySchema.pick({ from: true, to: true })
+  .refine(q => q.from <= q.to, { path: ['to'], message: 'Дата окончания раньше даты начала' });
+
+router.get('/:masterId/history', requirePermission('schedule.view'), async (req, res, next) => {
+  try {
+    const { masterId } = z.object({ masterId: z.string().uuid() }).parse(req.params);
+    const { from, to } = historyQuerySchema.parse(req.query);
+    const { rows } = await pool.query(`
+      SELECT id, master_id, work_date::text AS date, actor_id, changed_at, before, after
+        FROM salons.schedule_audit
+       WHERE company_id = $1 AND master_id = $2 AND work_date BETWEEN $3::date AND $4::date
+       ORDER BY changed_at DESC, id DESC`, [req.auth!.company_id, masterId, from, to]);
+    return res.json({ items: rows });
+  } catch (e) { return next(e); }
+});
+
 router.get('/:masterId', async (req, res, next) => {
   try {
     const q = querySchema.parse(req.query);
@@ -243,7 +271,13 @@ const bulkSchema = z.object({
   items: z.array(itemSchema).min(1).max(366),
 });
 
-router.put('/:masterId', requireRole(['owner', 'admin']), async (req, res, next) => {
+// В старом уникальном ключе нет company_id. Чужая legacy-строка не даёт
+// права переписать смену или прикрепление даже для своего сотрудника.
+function scheduleKeyConflict() {
+  return new HttpError(409, 'График изменился или недоступен. Обновите расписание и повторите попытку', 'SCHEDULE_CHANGED');
+}
+
+router.put('/:masterId', requireRole(['owner', 'admin']), requirePermission('schedule.edit'), async (req, res, next) => {
   const client = await pool.connect();
   try {
     const { items } = bulkSchema.parse(req.body);
@@ -260,17 +294,16 @@ router.put('/:masterId', requireRole(['owner', 'admin']), async (req, res, next)
     );
     if (!m.rows[0]) throw new HttpError(404, 'master not found');
 
+    const companyId = req.auth!.company_id;
+    const keys = items.map(it => ({ master_id: req.params.masterId, date: it.work_date }));
+    const before = await readScheduleState(client, companyId, keys);
+    const original = new Map(before.map(state => [state.date, state.snapshot]));
+
     // GET перед PUT не защищает от гонки. Проверяем ВСЮ пачку под теми же
     // блокировками, что и запись, до первого INSERT/UPDATE (включая другие даты).
     for (const it of items) {
       if (it.expected === undefined) continue;
-      const { rows } = await client.query(
-        `SELECT is_day_off, start_time::text AS start_time, end_time::text AS end_time, city
-           FROM salons.master_schedules
-          WHERE company_id = $1 AND master_id = $2 AND work_date = $3::date`,
-        [req.auth!.company_id, req.params.masterId, it.work_date],
-      );
-      const actual = rows[0] ?? null;
+      const actual = original.get(it.work_date) ?? null;
       const expected = it.expected;
       if (expected === null ? actual !== null : actual === null
         || actual.is_day_off !== expected.is_day_off || actual.start_time !== expected.start_time
@@ -279,6 +312,9 @@ router.put('/:masterId', requireRole(['owner', 'admin']), async (req, res, next)
       }
     }
 
+    // У занятых дат возвращаем конкретное указание по записям. Если оно
+    // отсутствует, прежний запрет переписать город всё равно откатит пачку.
+    let cityConflict: HttpError | undefined;
     for (const it of items) {
       const current = await client.query(
         `SELECT city FROM salons.master_schedules WHERE company_id = $1 AND master_id = $2 AND work_date = $3::date`,
@@ -297,21 +333,22 @@ router.put('/:masterId', requireRole(['owner', 'admin']), async (req, res, next)
           [req.auth!.company_id, it.work_date, req.params.masterId, it.city],
         );
         if (attached.rows.length) {
-          throw new HttpError(409, 'Сначала снимите прикрепление ассистента на этот день, затем измените город', 'SCHEDULE_CITY_CONFLICT');
+          cityConflict ??= new HttpError(409, 'Сначала снимите прикрепление ассистента на этот день, затем измените город', 'SCHEDULE_CITY_CONFLICT');
         }
       }
       if (it.city && current.rows[0]?.city && it.city !== current.rows[0].city) {
-        throw new HttpError(409, 'На этот день уже назначен другой город — сначала очистите город смены', 'SCHEDULE_CITY_CONFLICT');
+        cityConflict ??= new HttpError(409, 'На этот день уже назначен другой город — сначала очистите город смены', 'SCHEDULE_CITY_CONFLICT');
       }
-      await client.query(
-        `INSERT INTO salons.master_schedules
+      const schedule = await client.query(
+        `INSERT INTO salons.master_schedules AS ms
            (company_id, master_id, work_date, start_time, end_time, is_day_off, city)
          VALUES ($1, $2, $3::date, $4::time, $5::time, $6, $7::text)
          ON CONFLICT (master_id, work_date) DO UPDATE SET
-           city = CASE WHEN $8::boolean THEN EXCLUDED.city ELSE salons.master_schedules.city END,
+           city = CASE WHEN $8::boolean THEN EXCLUDED.city ELSE ms.city END,
            start_time = EXCLUDED.start_time,
            end_time   = EXCLUDED.end_time,
-           is_day_off = EXCLUDED.is_day_off`,
+           is_day_off = EXCLUDED.is_day_off
+           WHERE ms.company_id = EXCLUDED.company_id`,
         [
           req.auth!.company_id,
           req.params.masterId,
@@ -323,8 +360,13 @@ router.put('/:masterId', requireRole(['owner', 'admin']), async (req, res, next)
           it.city !== undefined,
         ],
       );
+      if (!schedule.rowCount) throw scheduleKeyConflict();
     }
 
+    const changes = scheduleChanges(before, await readScheduleState(client, companyId, keys));
+    await assertScheduleCompatible(client, companyId, changes);
+    if (cityConflict) throw cityConflict;
+    await writeScheduleAudit(client, companyId, req.auth!.sub, changes);
     await client.query('COMMIT');
     return res.json({ updated: items.length });
   } catch (e) {

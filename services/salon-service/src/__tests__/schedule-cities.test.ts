@@ -32,18 +32,23 @@ const shift = (city?: string | null, work_date = date) => ({ work_date, start_ti
 describe.skipIf(!enabled)('Города графика: PostgreSQL + HTTP', () => {
   beforeAll(async () => {
     const target = new URL(process.env.SCHEDULE_TEST_DATABASE_URL!);
-    if (!['127.0.0.1', 'localhost'].includes(target.hostname) || target.port !== '55439' || target.pathname !== '/samaya_cities_test') {
-      throw new Error('Нужна отдельная локальная БД samaya_cities_test на порту 55439');
+    if (!['postgres:', 'postgresql:'].includes(target.protocol) || !['127.0.0.1', 'localhost'].includes(target.hostname)
+      || target.search || target.hash || !((target.port === '55439' && target.pathname === '/samaya_cities_test')
+        || (target.hostname === '127.0.0.1' && target.port === '55673' && target.pathname === '/samaya_schedule_cities_test'))) {
+      throw new Error('Нужна отдельная локальная БД для тестов городов графика');
     }
     pool = new Pool({ connectionString: process.env.SCHEDULE_TEST_DATABASE_URL });
+    expect((await pool.query('SELECT current_database() AS db, inet_server_port() AS port')).rows[0])
+      .toEqual({ db: target.pathname.slice(1), port: Number(target.port) });
     await pool.query('DROP SCHEMA IF EXISTS salons CASCADE; DROP SCHEMA IF EXISTS bookings CASCADE; CREATE EXTENSION IF NOT EXISTS "uuid-ossp"; CREATE SCHEMA salons; CREATE SCHEMA bookings;');
     for (const filename of ['002_salons.sql', '003_bookings.sql', '032_time_blocks.sql', '049_assistant_assignments.sql']) {
       await pool.query(readFileSync(`../../database/migrations/${filename}`, 'utf8'));
     }
     await pool.query(`CREATE TABLE salons.schedule_templates (company_id uuid, start_time time, end_time time, is_default boolean, created_at timestamptz)`);
-    await pool.query(`CREATE TABLE salons.company_profile (company_id uuid PRIMARY KEY, default_open time, default_close time)`);
+    await pool.query(`CREATE TABLE salons.company_profile (company_id uuid PRIMARY KEY, default_open time, default_close time, timezone text)`);
     const migration = '../../database/migrations/085_schedule_booking_cities.sql';
     await pool.query(readFileSync(migration, 'utf8'));
+    await pool.query(readFileSync('../../database/migrations/097_schedule_audit.sql', 'utf8'));
     const { default: router } = await import('../routes/schedule');
     const { errorHandler } = await import('../middleware');
     const app = express(); app.use(express.json()); app.use('/schedule', router); app.use(errorHandler);

@@ -6,6 +6,7 @@ const schema = z.object({
   DATABASE_URL: z.string().min(1),
   JWT_SECRET: z.string().min(32),
   DEFAULT_COMPANY_ID: z.string().uuid().optional(),
+  COMPANY_TZ_OFFSET: z.string().regex(/^[+-](?:[01]\d|2[0-3]):[0-5]\d$/).default('+03:00'),
   LOG_LEVEL: z.string().default('info'),
   // Каталог для загруженных медиа (видео-превью услуг). Тот же volume монтируется
   // read-only в nginx фронта и раздаётся как /media/*.

@@ -167,6 +167,7 @@ services:
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3010}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       MEDIA_DIR: /data/media
+      COMPANY_TZ_OFFSET: ${COMPANY_TZ_OFFSET:-+03:00}
       # Проверка токена Instagram ходит в Graph API через тот же VLESS-мост,
       # что и браузер WhatsApp: прямого маршрута до доменов Meta с этого
       # сервера нет (DNS отдаёт ENOTFOUND), и выход голландским адресом для

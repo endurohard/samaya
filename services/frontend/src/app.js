@@ -11,7 +11,7 @@ import { openScenarioSettings } from './scenario-settings.js';
 import { showAiDialogs } from './ai-dialogs.js';
 import { loadAiControl } from './ai-control.js';
 import { openTemplateEditor } from './template-editor.js';
-import { bookingDuration, bookingSlotTimes, sortJournalBookings, bookingServiceRows, canBackdateBooking, bookingTimeIsPast } from './modules/booking-ui.js';
+import { bookingDuration, bookingSlotTimes, sortJournalBookings, bookingServiceRows, canBackdateBooking } from './modules/booking-ui.js';
 import { toast } from './modules/toast.js';
 import { canAcceptBookingPayment, BOOKING_PAYMENT_PERMISSION_MESSAGE } from './modules/booking-payment.js';
 import { boundReceiptProof, savedReceiptProof, receiptPrecisionValid } from './modules/receipt-proof.js';
@@ -396,6 +396,8 @@ import {
   let mastersLoadedAt = 0;
   let cachedBookings = [];
   let cachedTimeBlocks = [];
+  let journalClock = null;
+  let journalRelativeDay = 0; // 0/1 — сегодня/завтра клиники; null — явно выбранное число
   let cachedProducts = [];
   let cachedSuppliers = [];
   let cachedTechCards = [];
@@ -413,30 +415,26 @@ import {
   // Возвращает {from, to} для текущего периода и якорной даты journalDate.
   // day → один день; week → пн-вс той недели; month → 1-е и последнее число того месяца.
   function getJournalRange() {
-    const anchor = els.journalDate.value || todayLocalISO();
+    const anchor = els.journalDate.value || journalToday();
     if (journalPeriod === 'day') return { from: anchor, to: anchor };
-    const [y, m, d] = anchor.split('-').map(Number);
-    const dt = new Date(y, m - 1, d);
     if (journalPeriod === 'week') {
-      const dow = dt.getDay(); // 0=Sun..6=Sat → к понедельнику
+      const dow = journalCivilDate(anchor).getUTCDay(); // 0=Sun..6=Sat → к понедельнику
       const offset = dow === 0 ? -6 : 1 - dow;
-      const from = new Date(dt); from.setDate(dt.getDate() + offset);
-      const to = new Date(from); to.setDate(from.getDate() + 6);
-      return { from: dateToISO(from), to: dateToISO(to) };
+      const from = addJournalDays(anchor, offset);
+      return { from, to: addJournalDays(from, 6) };
     }
     if (journalPeriod === 'month') {
-      const from = new Date(y, m - 1, 1);
-      const to = new Date(y, m, 0);
-      return { from: dateToISO(from), to: dateToISO(to) };
+      const { from, to } = monthRange(anchor.slice(0, 7));
+      return { from, to };
     }
     return { from: anchor, to: anchor };
   }
 
   function formatRangeLabel({ from, to }) {
     const [fy, fm, fd] = from.split('-').map(Number);
-    const fdt = new Date(fy, fm - 1, fd);
+    const fdt = journalCivilDate(from);
     if (journalPeriod === 'day') {
-      return `${WEEKDAYS_RU[fdt.getDay()]}, ${fd} ${MONTHS_RU_GENITIVE[fm - 1]}`;
+      return `${WEEKDAYS_RU[fdt.getUTCDay()]}, ${fd} ${MONTHS_RU_GENITIVE[fm - 1]}`;
     }
     if (journalPeriod === 'month') {
       return `${MONTH_NOM[fm - 1]} ${fy}`;
@@ -446,11 +444,56 @@ import {
     return `${fd} ${MONTHS_RU_GENITIVE[fm - 1]} – ${td} ${MONTHS_RU_GENITIVE[tm - 1]}`;
   }
 
-  function formatTimeRange(startsIso, endsIso) {
-    const s = new Date(startsIso);
-    const e = new Date(endsIso);
-    const fmt = (d) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-    return `${fmt(s)} – ${fmt(e)}`;
+
+  function makeJournalClock(zone) {
+    if (typeof zone !== 'string' || !zone) return null;
+    const offset = /^([+-])([01]\d|2[0-3]):([0-5]\d)$/.exec(zone);
+    const shift = offset ? (offset[1] === '-' ? -1 : 1) * (Number(offset[2]) * 60 + Number(offset[3])) : 0;
+    try {
+      const formatter = new Intl.DateTimeFormat('en-GB', {
+        timeZone: offset ? 'UTC' : zone, year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+      });
+      return { zone, parts: (date) => Object.fromEntries(formatter.formatToParts(
+        shift ? new Date(date.getTime() + shift * 60_000) : date,
+      ).map(({ type, value }) => [type, value])) };
+    } catch { return null; }
+  }
+
+  function journalWall(instant, clock = journalClock) {
+    const d = new Date(instant);
+    if (!Number.isFinite(d.getTime())) return { date: '', time: '', minutes: NaN, offset: NaN };
+    const pad = (n) => String(n).padStart(2, '0');
+    if (!clock) return { date: dateToISO(d), time: `${pad(d.getHours())}:${pad(d.getMinutes())}`,
+      minutes: d.getHours() * 60 + d.getMinutes(), offset: -d.getTimezoneOffset() * 60_000 };
+    const p = clock.parts(d);
+    const date = `${p.year}-${p.month}-${p.day}`;
+    const time = `${p.hour}:${p.minute}`;
+    const offset = Date.parse(`${date}T${time}:${p.second}Z`) - (d.getTime() - d.getUTCMilliseconds());
+    return { date, time, minutes: Number(p.hour) * 60 + Number(p.minute), offset };
+  }
+
+  const journalToday = () => journalWall(Date.now()).date;
+  const formatJournalTimeRange = (starts, ends) => `${journalWall(starts).time}–${journalWall(ends).time}`;
+  function journalWallInstant(local) {
+    if (!journalClock) return Date.parse(`${local}:00+03:00`); // прежний контракт при старом API
+    const nominal = Date.parse(`${local}:00Z`);
+    if (!Number.isFinite(nominal)) return NaN;
+    const day = 86_400_000;
+    const offsets = new Set([nominal - day, nominal, nominal + day].map(ms => journalWall(ms).offset));
+    const matches = [...offsets].map(offset => nominal - offset).filter(ms => {
+      const { date, time } = journalWall(ms);
+      return `${date}T${time}` === local;
+    });
+    // Без точного слота блок времени использует позднее вхождение, как SQL графика.
+    return matches.length ? Math.max(...matches) : NaN;
+  }
+  // ISO здесь — выбранное календарное число, а не мгновение в зоне браузера.
+  const journalCivilDate = (iso) => new Date(`${iso}T00:00:00Z`);
+  function addJournalDays(iso, days) {
+    const day = journalCivilDate(iso);
+    day.setUTCDate(day.getUTCDate() + days);
+    return day.toISOString().slice(0, 10);
   }
 
   const store = {
@@ -554,12 +597,11 @@ import {
     if (view === 'services') void Promise.all([loadServices(), salLoadCommissions(), ensureSiteBase()]);
     if (view === 'masters') void loadMasters();
     if (view === 'journal') {
-      if (!els.journalDate.value) els.journalDate.value = todayLocalISO();
+      if (!els.journalDate.value) els.journalDate.value = journalToday();
       if (!miniCalAnchor) miniCalAnchor = els.journalDate.value.slice(0, 7);
       // нарисовать шелл сразу — мастеров/записей может не быть, но дата/мини-календарь/финансы должны быть видны
       renderJournal();
       // если мастеров нет — подгрузить (тогда шелл уже виден)
-      void loadMasters().then(renderJournal);
       void loadBookings();
       populateBookingForm();
     }
@@ -713,6 +755,24 @@ import {
       stopCallStream();
       cachedServices = [];
       cachedMasters = [];
+      ++journalLoad;
+      ++journalAuthEpoch;
+      ++schHistoryRequest;
+      scheduleByMaster = new Map();
+      schSelected.clear();
+      scheduleLoadErrors.clear();
+      els.schGrid.replaceChildren();
+      document.getElementById('schHistory').open = false;
+      ['schHistoryMaster', 'schHistoryResults', 'schSaveErrors', 'schAuditNotice', 'journalAuditNotice', 'journalPastConfirmed', 'journalUnknownCity', 'journalShiftConflicts'].forEach(id => document.getElementById(id).replaceChildren());
+      cachedBookings = [];
+      cachedTimeBlocks = [];
+      journalClock = null;
+      journalRelativeDay = 0;
+      els.journalDate.value = '';
+      miniCalAnchor = null;
+      journalShiftRows = new Map();
+      journalBookingState = 'loading';
+      renderJournal();
       renderServices();
       renderMasters();
       // На неавторизованном — насильно профиль
@@ -1314,8 +1374,9 @@ import {
   async function loadMasters({ force = false } = {}) {
     if (!store.access) return;
     if (!force && cachedMasters.length > 0 && Date.now() - mastersLoadedAt < 5 * 60_000) return;
+    const session = journalAuthEpoch;
     const { ok, data } = await apiCall('GET', '/api/salons/masters', null);
-    if (!ok) return;
+    if (!ok || session !== journalAuthEpoch) return;
     cachedMasters = data?.items || [];
     mastersLoadedAt = Date.now();
     // Должности решают, кто получает колонку в журнале, поэтому грузятся вместе
@@ -1329,8 +1390,9 @@ import {
 
   async function loadPositions() {
     if (!store.access) return;
+    const session = journalAuthEpoch;
     const { ok, data } = await apiCall('GET', '/api/salons/positions', null);
-    if (!ok) return;
+    if (!ok || session !== journalAuthEpoch) return;
     cachedPositions = data?.items || [];
   }
 
@@ -2027,28 +2089,155 @@ import {
   });
 
   // ===== Journal (bookings) =====
-  async function loadBookings() {
-    if (!store.access && !store.refresh) { renderJournal(); return; }
-    const { from, to } = getJournalRange();
-    const { ok, data } = await apiCall(
-      'GET',
-      `/api/bookings?from=${from}&to=${to}${journalCity ? '&city=' + encodeURIComponent(journalCity) : ''}`,
-      null,
-    );
-    if (!ok) {
-      cachedBookings = [];
-      renderJournal();
-      return;
-    }
-    cachedBookings = data?.items || [];
-    await loadTimeBlocks(from, to);
-    renderJournal();
+  let journalLoad = 0;
+  let journalAuthEpoch = 0;
+  let journalBookingState = 'loading';
+  let journalShiftRows = new Map();
+
+  function hasKnownCity(row) {
+    return row.city === 'Москва' || row.city === 'Каспийск';
   }
 
-  // «Занятое время» мастеров за тот же период, что и записи.
-  async function loadTimeBlocks(from, to) {
-    const r = await apiCall('GET', `/api/bookings/blocks?from=${from}&to=${to}`, null);
-    cachedTimeBlocks = r.ok ? (r.data?.items || []) : [];
+  function shiftTime(value) {
+    return /^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(value || '')
+      ? value.padEnd(8, ':00') : '';
+  }
+
+  function shiftSummary(shift) {
+    if (!shift) return 'Нет смены';
+    const city = hasKnownCity(shift) ? shift.city : 'Город не указан';
+    const start = shiftTime(shift.start_time), end = shiftTime(shift.end_time);
+    if (shift.is_day_off) return `Выходной · ${city}`;
+    if (!start || !end || start >= end) return `Часы не заданы или некорректны · ${city}`;
+    return `${start.slice(0, 5)}–${end.slice(0, 5)} · ${city}`;
+  }
+
+  async function loadBookings() {
+    if (!store.access && !store.refresh) { renderJournal(); return; }
+    const request = ++journalLoad;
+    const { from, to } = getJournalRange();
+    const query = `from=${from}&to=${to}`;
+    cachedBookings = [];
+    cachedTimeBlocks = [];
+    journalShiftRows = new Map();
+    journalBookingState = 'loading';
+    renderJournal();
+    // Берём тот же список без city: иначе невидимы записи, у которых город не задан.
+    const bookingRequest = apiCall('GET', `/api/bookings?${query}`);
+    // У старого GET блоков границы не в TZ клиники; добираем соседние даты и фильтруем в сетке.
+    const blockRequest = apiCall('GET', `/api/bookings/blocks?from=${addJournalDays(from, -1)}&to=${addJournalDays(to, 1)}`);
+    const shiftRequest = (async () => {
+      await loadMasters();
+      if (request !== journalLoad) return;
+      if (!canViewBookingSchedule()) { renderJournal(); return; }
+      const results = await Promise.all(cachedMasters.filter(isJournalMaster).map(async master => {
+        const result = await apiCall('GET', `/api/salons/schedule/${encodeURIComponent(master.id)}?${query}`);
+        return [master.id, result.ok && Array.isArray(result.data?.items)
+          ? new Map(result.data.items.map(row => [row.work_date, row])) : null];
+      }));
+      if (request !== journalLoad) return;
+      journalShiftRows = new Map(results);
+      renderJournal();
+    })();
+    const [bookings, blocks] = await Promise.all([bookingRequest, blockRequest]);
+    if (request !== journalLoad) return;
+    const loaded = bookings.ok && Array.isArray(bookings.data?.items);
+    if (loaded && bookings.data.meta?.timezone !== journalClock?.zone) {
+      const clock = makeJournalClock(bookings.data.meta?.timezone);
+      if (clock) {
+        journalClock = clock;
+        // Первый GET нужен, чтобы узнать TZ; не показываем его записи, если запрошен не тот день.
+        if (journalRelativeDay !== null) {
+          const anchor = addJournalDays(journalToday(), journalRelativeDay);
+          els.journalDate.value = anchor;
+          miniCalAnchor = anchor.slice(0, 7);
+          if (journalDatePopEl()?.hidden === false) {
+            datePopAnchor = miniCalAnchor;
+            renderJournalDatePop();
+          }
+          const range = getJournalRange();
+          if (range.from !== from || range.to !== to) return loadBookings();
+        }
+      }
+    }
+    journalBookingState = loaded ? 'ready' : 'error';
+    cachedBookings = loaded ? bookings.data.items.filter(b => !journalCity || b.city === journalCity) : [];
+    journalUnknownCount = loaded ? bookings.data.items.filter(b => !hasKnownCity(b)).length : 0;
+    cachedTimeBlocks = blocks.ok && Array.isArray(blocks.data?.items) ? blocks.data.items : [];
+    renderJournal();
+    await shiftRequest;
+  }
+
+  let journalUnknownCount = 0;
+  const bookingShiftConflictLabels = new Map([
+    ['missing_shift', 'Нет смены'],
+    ['day_off', 'У сотрудника выходной'],
+    ['outside_shift', 'Вне часов смены'],
+    ['city_mismatch', 'Другой город смены'],
+  ]);
+
+  function bookingShiftWarnings(booking) {
+    // На повторяющемся часу DST настенное время не определяет, попала ли запись в смену.
+    if (!['pending', 'confirmed'].includes(booking.status) || !Array.isArray(booking.schedule_conflicts)) return [];
+    return booking.schedule_conflicts.map(code => bookingShiftConflictLabels.get(code)).filter(Boolean);
+  }
+
+  function renderCityAuditNotice(host, count, filter, label) {
+    host.replaceChildren();
+    host.hidden = !count || !filter.value;
+    if (host.hidden) return;
+    const text = document.createElement('span');
+    text.textContent = `Без города: ${count} (${label} за выбранный период).`;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn-secondary btn-xs';
+    button.textContent = 'Показать все города';
+    button.onclick = () => { filter.value = ''; filter.dispatchEvent(new Event('change', { bubbles: true })); };
+    host.append(text, button);
+  }
+
+  function renderJournalAuditLists() {
+    const notice = document.getElementById('journalAuditNotice');
+    renderCityAuditNotice(notice, journalBookingState === 'ready' ? journalUnknownCount : 0,
+      document.getElementById('journalCity'), 'записи');
+    if (journalBookingState === 'error') {
+      notice.hidden = false;
+      const retry = document.createElement('button');
+      retry.type = 'button'; retry.className = 'btn-secondary btn-xs';
+      retry.textContent = 'Повторить'; retry.onclick = () => void loadBookings();
+      notice.append('Не удалось загрузить записи.', retry);
+    }
+    const populate = (id, title, rows, withWarnings = false) => {
+      const host = document.getElementById(id);
+      const wasOpen = host.querySelector('details')?.open;
+      host.replaceChildren();
+      host.hidden = !rows.length;
+      if (!rows.length) return;
+      const details = document.createElement('details');
+      details.open = !!wasOpen;
+      const summary = document.createElement('summary');
+      summary.textContent = `${title}: ${rows.length}`;
+      const list = document.createElement('ul');
+      list.className = 'schedule-audit-list';
+      for (const b of rows) {
+        const li = document.createElement('li');
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn-ghost btn-xs';
+        button.textContent = `${journalWall(b.starts_at).date} · ${formatJournalTimeRange(b.starts_at, b.ends_at)} · ${b.client_name || 'Без имени'} · ${hasKnownCity(b) ? b.city : 'Город не указан'}`;
+        if (withWarnings) button.textContent += ` · ${bookingShiftWarnings(b).join(' · ')}`;
+        button.onclick = () => openBookingModal(b);
+        li.appendChild(button);
+        list.appendChild(li);
+      }
+      details.append(summary, list);
+      host.appendChild(details);
+    };
+    populate('journalUnknownCity', 'Записи без города', journalCity ? [] : cachedBookings.filter(b => !hasKnownCity(b)));
+    const filtered = getFilteredBookings();
+    populate('journalPastConfirmed', 'Прошедшие подтверждённые записи', filtered
+      .filter(b => b.status === 'confirmed' && new Date(b.ends_at).getTime() <= Date.now()));
+    populate('journalShiftConflicts', 'Записи для сверки с графиком', filtered.filter(b => bookingShiftWarnings(b).length > 0), true);
   }
 
   function applyJournalMode() {
@@ -2113,7 +2302,7 @@ import {
     tip.className = 'cal-tooltip';
     tip.innerHTML = `
       <div class="cal-tooltip-row">
-        <span class="cal-tooltip-time">${formatTimeRange(b.starts_at, b.ends_at)}</span>
+        <span class="cal-tooltip-time">${formatJournalTimeRange(b.starts_at, b.ends_at)}</span>
         <span class="cal-tooltip-duration">⏱ ${escapeHtml(durStr)}</span>
       </div>
       <div class="cal-tooltip-row">
@@ -2164,26 +2353,31 @@ import {
       });
       return;
     }
-    const totalMin = (CAL_END_HOUR - CAL_START_HOUR) * 60;
-    const gridHeight = totalMin * CAL_PX_PER_MIN;
-
     const byMaster = new Map(masters.map((m) => [m.id, []]));
-    // Какой день показывает сетка. Нужен и здесь, и ниже для блоков времени,
-    // поэтому считаем один раз до цикла.
-    const dayISO = (els.journalDate && els.journalDate.value) || todayLocalISO();
-    cachedBookings.forEach((b) => {
-      // Отменённые и «не пришёл» не показываем в журнале — они доступны через фильтр по статусу / историю действий
-      if (journalCity && b.city !== journalCity) return;
-      if (b.status === 'canceled' || b.status === 'no_show') return;
-      // Сетка календаря — это ОДИН день: блок позиционируется по часам от
-      // начала суток. В режимах «Неделя»/«Месяц» сервер отдаёт записи за весь
-      // период, и без фильтра по дате запись 9-го на 10:00 ложилась поверх
-      // записи 16-го на 10:00 — имена и телефоны наезжали друг на друга.
-      // Блоки времени (выше) так фильтруются с самого начала, записи — нет.
-      if (dateToISO(new Date(b.starts_at)) !== dayISO) return;
-      const arr = byMaster.get(b.master_id);
-      if (arr) arr.push(b);
-    });
+    const blocksByMaster = new Map(masters.map((m) => [m.id, []]));
+    const dayISO = els.journalDate.value || journalToday();
+    let startHour = CAL_START_HOUR, endHour = CAL_END_HOUR;
+    function place(row, columns) {
+      const col = columns.get(row.master_id);
+      if (!col) return;
+      const start = journalWall(row.starts_at);
+      if (start.date !== dayISO) return;
+      const end = journalWall(row.ends_at);
+      if (!end.date) return;
+      const elapsed = (Date.parse(row.ends_at) - Date.parse(row.starts_at)) / 60_000;
+      // При возврате часов конец может быть раньше начала на циферблате.
+      const endMin = end.date > dayISO ? 1440 : end.minutes > start.minutes
+        ? end.minutes : Math.min(1440, start.minutes + Math.max(0, elapsed));
+      col.push({ row, start, endMin });
+      // Не растягиваем обычный день: расширяем только для реальных ранних/поздних событий.
+      startHour = Math.min(startHour, Math.floor(start.minutes / 60));
+      endHour = Math.max(endHour, Math.ceil(endMin / 60));
+    }
+    for (const b of cachedBookings) {
+      if ((!journalCity || b.city === journalCity) && !['canceled', 'no_show'].includes(b.status)) place(b, byMaster);
+    }
+    for (const block of cachedTimeBlocks) place(block, blocksByMaster);
+    const gridHeight = (endHour - startHour) * 60 * CAL_PX_PER_MIN;
 
     const grid = document.createElement('div');
     grid.className = 'cal-grid';
@@ -2203,6 +2397,11 @@ import {
       const head = document.createElement('div');
       head.className = 'cal-master-head';
       head.style.gridRow = '1'; head.style.gridColumn = String(i + 2);
+      const rows = journalShiftRows.get(m.id);
+      const summary = !canViewBookingSchedule() ? 'Нет доступа к графику'
+        : journalShiftRows.has(m.id) ? rows ? shiftSummary(rows.get(dayISO)) : 'Не удалось загрузить смену'
+        : 'Загружаем смену…';
+      head.title = summary;
       const initials = (m.display_name || '?').split(' ').map((p) => p[0]).filter(Boolean).slice(0, 2).join('').toUpperCase();
       const headAvatar = m.avatar_url
         ? `<div class="cal-master-avatar" style="background-image:url('${m.avatar_url}');background-size:cover;background-position:center;"></div>`
@@ -2211,7 +2410,7 @@ import {
         ${headAvatar}
         <div class="cal-master-info">
           <div class="cal-master-name">${escapeHtml(m.display_name || '—')}</div>
-          <div class="cal-master-hours">${escapeHtml(m._hours || 'Смена — в графике')}</div>
+          <div class="cal-master-hours">${escapeHtml(summary)}</div>
         </div>
       `;
       grid.appendChild(head);
@@ -2227,10 +2426,10 @@ import {
     const axisL = document.createElement('div');
     axisL.className = 'cal-time-axis';
     axisL.style.gridRow = '2'; axisL.style.gridColumn = '1'; axisL.style.height = gridHeight + 'px';
-    for (let h = CAL_START_HOUR; h <= CAL_END_HOUR; h++) {
+    for (let h = startHour; h <= endHour; h++) {
       const lbl = document.createElement('div');
       lbl.className = 'cal-hour-label';
-      lbl.style.top = ((h - CAL_START_HOUR) * CAL_HOUR_H * CAL_PX_PER_MIN) + 'px';
+      lbl.style.top = ((h - startHour) * CAL_HOUR_H * CAL_PX_PER_MIN) + 'px';
       lbl.textContent = `${String(h).padStart(2, '0')}:00`;
       axisL.appendChild(lbl);
     }
@@ -2253,60 +2452,59 @@ import {
         const y = e.clientY - rect.top;
         let minutes = Math.floor((y / CAL_PX_PER_MIN) / 5) * 5; // снап к 5 мин вниз
         minutes = Math.max(0, minutes);
-        const abs = CAL_START_HOUR * 60 + minutes;
-        if (Math.floor(abs / 60) > CAL_END_HOUR) return;
-        const dateStr = (els.journalDate && els.journalDate.value) || todayLocalISO();
-        openSlotPopover(m.id, dateStr, abs, e.clientX, e.clientY);
+        const abs = startHour * 60 + minutes;
+        if (abs >= Math.min(endHour * 60 + 1, 1440)) return;
+        openSlotPopover(m.id, dayISO, abs, e.clientX, e.clientY, endHour);
       });
 
       // Занятое время мастера — серой штриховкой под записями.
-      cachedTimeBlocks
-        .filter((tb) => tb.master_id === m.id && dateToISO(new Date(tb.starts_at)) === dayISO)
-        .forEach((tb) => {
-          const s = new Date(tb.starts_at);
-          const e = new Date(tb.ends_at);
-          const sMin = (s.getHours() - CAL_START_HOUR) * 60 + s.getMinutes();
-          const eMin = (e.getHours() - CAL_START_HOUR) * 60 + e.getMinutes();
-          const el = document.createElement('div');
-          el.className = 'cal-block';
-          el.style.top = (sMin * CAL_PX_PER_MIN) + 'px';
-          el.style.height = Math.max(20, (eMin - sMin) * CAL_PX_PER_MIN) + 'px';
-          el.dataset.blockId = tb.id;
-          el.title = `Занято${tb.reason ? ': ' + tb.reason : ''} — нажмите, чтобы освободить`;
-          if (tb.color) {
-            el.style.borderColor = tb.color;
-            el.style.background = `${tb.color}22`; // тот же цвет, но полупрозрачный
-          }
-          const durMin = Math.round((e - s) / 60000);
-          const durLabel = durMin >= 60
-            ? `${Math.floor(durMin / 60)} ч${durMin % 60 ? ' ' + (durMin % 60) + ' мин' : ''}`
-            : `${durMin} мин`;
-          el.innerHTML = `
-            <div class="cal-block-time">${formatTimeRange(tb.starts_at, tb.ends_at)} · ${durLabel}</div>
-            ${tb.reason ? `<div class="cal-block-reason">${escapeHtml(tb.reason)}</div>` : ''}
-          `;
-          el.addEventListener('click', (ev) => {
-            ev.stopPropagation();
-            void releaseTimeBlock(tb);
-          });
-          col.appendChild(el);
+      blocksByMaster.get(m.id).forEach(({ row: tb, start, endMin }) => {
+        const sMin = start.minutes - startHour * 60;
+        const el = document.createElement('div');
+        el.className = 'cal-block';
+        el.style.top = (sMin * CAL_PX_PER_MIN) + 'px';
+        el.style.height = Math.max(20, (endMin - start.minutes) * CAL_PX_PER_MIN) + 'px';
+        el.dataset.blockId = tb.id;
+        el.title = `Занято${tb.reason ? ': ' + tb.reason : ''} — нажмите, чтобы освободить`;
+        if (tb.color) {
+          el.style.borderColor = tb.color;
+          el.style.background = `${tb.color}22`; // тот же цвет, но полупрозрачный
+        }
+        const durMin = Math.round((Date.parse(tb.ends_at) - Date.parse(tb.starts_at)) / 60_000);
+        const durLabel = durMin >= 60
+          ? `${Math.floor(durMin / 60)} ч${durMin % 60 ? ' ' + (durMin % 60) + ' мин' : ''}`
+          : `${durMin} мин`;
+        el.innerHTML = `
+          <div class="cal-block-time">${formatJournalTimeRange(tb.starts_at, tb.ends_at)} · ${durLabel}</div>
+          ${tb.reason ? `<div class="cal-block-reason">${escapeHtml(tb.reason)}</div>` : ''}
+        `;
+        el.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          void releaseTimeBlock(tb);
         });
+        col.appendChild(el);
+      });
+
 
       const list = byMaster.get(m.id) || [];
-      list.forEach((b) => {
-        const start = new Date(b.starts_at);
-        const end = new Date(b.ends_at);
-        const startMin = (start.getHours() - CAL_START_HOUR) * 60 + start.getMinutes();
-        const endMin = (end.getHours() - CAL_START_HOUR) * 60 + end.getMinutes();
-        const top = startMin * CAL_PX_PER_MIN;
-        const height = Math.max(28, (endMin - startMin) * CAL_PX_PER_MIN);
+      list.forEach(({ row: b, start, endMin }) => {
+        const top = (start.minutes - startHour * 60) * CAL_PX_PER_MIN;
+        const height = Math.max(28, (endMin - start.minutes) * CAL_PX_PER_MIN);
 
         const block = document.createElement('div');
         block.className = `cal-booking ${b.status || ''}`;
         block.dataset.city = b.city || '';
-        block.title = b.city ? `Город: ${b.city}` : 'Город не указан';
+        const auditLabels = bookingShiftWarnings(b);
+        if (!hasKnownCity(b)) auditLabels.unshift('Город не указан');
+        block.title = [hasKnownCity(b) ? `Город: ${b.city}` : '', ...auditLabels].filter(Boolean).join(' · ');
+        if (auditLabels.length) block.classList.add('has-audit');
         block.style.top = top + 'px';
         block.style.height = height + 'px';
+        // Два вхождения одного часа не должны перекрывать друг друга и перехватывать клик.
+        const fold = list.find((other) => other.start.offset !== start.offset
+          && other.start.minutes < start.minutes + height / CAL_PX_PER_MIN
+          && start.minutes < Math.max(other.endMin, other.start.minutes + 28 / CAL_PX_PER_MIN));
+        if (fold) block.style[start.offset > fold.start.offset ? 'right' : 'left'] = 'calc(50% + 2px)';
         block.dataset.id = b.id;
 
         const services = (b.services || []).map((s) => s.service_name).join(', ');
@@ -2327,7 +2525,8 @@ import {
 
         block.innerHTML = `
           ${badges.length ? `<div class="cal-booking-badges">${badges.join('')}</div>` : ''}
-          <div class="cal-booking-time">${formatTimeRange(b.starts_at, b.ends_at)}</div>
+          <div class="cal-booking-time">${formatJournalTimeRange(b.starts_at, b.ends_at)}</div>
+          ${auditLabels.length ? `<div class="cal-booking-audit">${escapeHtml(auditLabels.join(' · '))}</div>` : ''}
           <div class="cal-booking-name">${escapeHtml(b.client_name || '—')}</div>
           ${phoneBlock}
           ${svcBlock}
@@ -2359,10 +2558,10 @@ import {
     axisR.className = 'cal-time-axis right';
     axisR.style.gridRow = '2'; axisR.style.gridColumn = String(masters.length + 2);
     axisR.style.height = gridHeight + 'px';
-    for (let h = CAL_START_HOUR; h <= CAL_END_HOUR; h++) {
+    for (let h = startHour; h <= endHour; h++) {
       const lbl = document.createElement('div');
       lbl.className = 'cal-hour-label';
-      lbl.style.top = ((h - CAL_START_HOUR) * CAL_HOUR_H * CAL_PX_PER_MIN) + 'px';
+      lbl.style.top = ((h - startHour) * CAL_HOUR_H * CAL_PX_PER_MIN) + 'px';
       lbl.textContent = `${String(h).padStart(2, '0')}:00`;
       axisR.appendChild(lbl);
     }
@@ -2378,10 +2577,10 @@ import {
   // означало бы чинить выходные и «сегодня» дважды.
   function miniCalHtml(anchorMonth, selected) {
     const [y, m] = anchorMonth.split('-').map(Number);
-    const first = new Date(y, m - 1, 1);
+    const first = journalCivilDate(`${anchorMonth}-01`);
     const monthName = MONTHS_RU[m - 1];
-    const today = todayLocalISO();
-    const startDow = (first.getDay() + 6) % 7; // monday-first
+    const today = journalToday();
+    const startDow = (first.getUTCDay() + 6) % 7; // monday-first
     const daysInMonth = new Date(y, m, 0).getDate();
     const prevDays = new Date(y, m - 1, 0).getDate();
 
@@ -2408,8 +2607,8 @@ import {
     }
     for (let d = 1; d <= daysInMonth; d++) {
       const iso = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-      const dt = new Date(y, m - 1, d);
-      const dow = dt.getDay();
+      const dt = journalCivilDate(iso);
+      const dow = dt.getUTCDay();
       const isWk = dow === 0 || dow === 6;
       const isToday = iso === today;
       const isSelected = iso === selected;
@@ -2443,7 +2642,7 @@ import {
 
   function renderMiniCal() {
     if (!els.miniCal) return;
-    const selected = els.journalDate.value || todayLocalISO();
+    const selected = els.journalDate.value || journalToday();
     if (!miniCalAnchor) miniCalAnchor = selected.slice(0, 7);
     els.miniCal.innerHTML = miniCalHtml(miniCalAnchor, selected);
   }
@@ -2453,7 +2652,7 @@ import {
   els.miniCal?.addEventListener('click', (e) => {
     const nav = e.target.closest('[data-mc]');
     if (nav) {
-      miniCalAnchor = shiftMonth(miniCalAnchor || todayLocalISO().slice(0, 7), nav.dataset.mc);
+      miniCalAnchor = shiftMonth(miniCalAnchor || journalToday().slice(0, 7), nav.dataset.mc);
       renderMiniCal();
       return;
     }
@@ -2474,7 +2673,7 @@ import {
   function renderJournalDatePop() {
     const pop = journalDatePopEl();
     if (!pop) return;
-    const selected = els.journalDate.value || todayLocalISO();
+    const selected = els.journalDate.value || journalToday();
     if (!datePopAnchor) datePopAnchor = selected.slice(0, 7);
     pop.innerHTML = miniCalHtml(datePopAnchor, selected);
   }
@@ -2484,7 +2683,7 @@ import {
     if (!pop) return;
     // Месяц открываем на выбранной дате, а не там, где его оставили в прошлый
     // раз: иначе после перехода стрелками календарь показывает чужой месяц.
-    datePopAnchor = (els.journalDate.value || todayLocalISO()).slice(0, 7);
+    datePopAnchor = (els.journalDate.value || journalToday()).slice(0, 7);
     renderJournalDatePop();
     pop.hidden = false;
     els.journalDateBtn?.setAttribute('aria-expanded', 'true');
@@ -2500,6 +2699,7 @@ import {
   // Выбор числа из любой сетки: обе меняют якорь журнала, период не трогаем —
   // в режиме «Неделя» или «Месяц» показывается тот период, куда попало число.
   function pickJournalDate(iso) {
+    journalRelativeDay = null;
     els.journalDate.value = iso;
     miniCalAnchor = iso.slice(0, 7);
     datePopAnchor = miniCalAnchor;
@@ -2520,7 +2720,7 @@ import {
       // календарь принимал такой клик за внешний и закрывался на каждом
       // переключении месяца. Дальше событию идти незачем.
       e.stopPropagation();
-      datePopAnchor = shiftMonth(datePopAnchor || todayLocalISO().slice(0, 7), nav.dataset.mc);
+      datePopAnchor = shiftMonth(datePopAnchor || journalToday().slice(0, 7), nav.dataset.mc);
       renderJournalDatePop();
       return;
     }
@@ -2571,9 +2771,9 @@ import {
   // Подсветка пилюль: активная — та, что соответствует текущему период+якорю.
   function updateJournalPeriodActive() {
     if (!els.journalPeriodBtns?.length) return;
-    const anchor = els.journalDate.value || todayLocalISO();
-    const today = todayLocalISO();
-    const tomorrow = addDaysISO(today, 1);
+    const anchor = els.journalDate.value || journalToday();
+    const today = journalToday();
+    const tomorrow = addJournalDays(today, 1);
     let active = '';
     if (journalPeriod === 'day' && anchor === today) active = 'today';
     else if (journalPeriod === 'day' && anchor === tomorrow) active = 'tomorrow';
@@ -2584,25 +2784,26 @@ import {
 
   // Стрелки вперёд/назад двигают на 1 единицу периода (день/неделя/месяц).
   function shiftJournalDate(direction) {
-    const cur = els.journalDate.value || todayLocalISO();
+    const cur = els.journalDate.value || journalToday();
     let next;
     if (journalPeriod === 'month') {
       const [y, m] = cur.split('-').map(Number);
-      const nd = new Date(y, m - 1 + direction, 1);
-      next = dateToISO(nd);
+      next = new Date(Date.UTC(y, m - 1 + direction, 1)).toISOString().slice(0, 10);
     } else {
       const step = journalPeriod === 'week' ? 7 : 1;
-      next = addDaysISO(cur, step * direction);
+      next = addJournalDays(cur, step * direction);
     }
+    journalRelativeDay = null;
     els.journalDate.value = next;
     miniCalAnchor = next.slice(0, 7);
     void loadBookings();
   }
 
-  function setJournalPeriod(period, anchor) {
+  function setJournalPeriod(period, anchor, relativeDay = null) {
     journalPeriod = period;
     localStorage.setItem('journalPeriod', period);
     if (anchor) {
+      journalRelativeDay = relativeDay;
       els.journalDate.value = anchor;
       miniCalAnchor = anchor.slice(0, 7);
     }
@@ -2712,17 +2913,22 @@ import {
   function renderJournalMonth() {
     const host = document.getElementById('journalMonthCalendar');
     if (journalMode !== 'month') return;
-    const anchor = (els.journalDate.value || todayLocalISO()).slice(0, 7);
+    const anchor = (els.journalDate.value || journalToday()).slice(0, 7);
     const range = monthRange(anchor);
-    const first = new Date(range.from + 'T12:00:00').getDay();
+    const first = journalCivilDate(range.from).getUTCDay();
     const leading = (first + 6) % 7;
-    const bookings = getFilteredBookings();
+    const counts = new Map();
+    for (const booking of getFilteredBookings()) {
+      const { date } = journalWall(booking.starts_at);
+      counts.set(date, (counts.get(date) || 0) + 1);
+    }
+    const today = journalToday();
     host.innerHTML = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'].map((day) => `<b class="journal-month-weekday">${day}</b>`).join('')
       + '<span></span>'.repeat(leading)
       + Array.from({ length: range.days }, (_, index) => {
-        const iso = addDaysISO(range.from, index);
-        const count = bookings.filter((booking) => dateToISO(new Date(booking.starts_at)) === iso).length;
-        return `<button type="button" data-month-date="${iso}" class="${iso === todayLocalISO() ? 'today' : ''}"><b>${index + 1}</b><small>${count ? `${count} зап.` : '—'}</small></button>`;
+        const iso = addJournalDays(range.from, index);
+        const count = counts.get(iso);
+        return `<button type="button" data-month-date="${iso}" class="${iso === today ? 'today' : ''}"><b>${index + 1}</b><small>${count ? `${count} зап.` : '—'}</small></button>`;
       }).join('');
   }
   document.getElementById('journalMonthCalendar')?.addEventListener('click', (event) => {
@@ -2734,12 +2940,11 @@ import {
 
   function renderJournalDateStrip() {
     const strip = document.getElementById('journalDateStrip');
-    const anchor = els.journalDate.value || todayLocalISO();
-    const from = addDaysISO(anchor, -3);
-    const to = addDaysISO(anchor, 7);
-    strip.innerHTML = Array.from({ length: daysInRange(from, to) }, (_, index) => addDaysISO(from, index)).map((iso) => {
-      const d = new Date(iso + 'T12:00:00');
-      return `<button type="button" data-journal-date="${iso}" class="${iso === anchor ? 'active' : ''}" aria-pressed="${iso === anchor}"><b>${d.getDate()} ${WEEKDAYS_RU[d.getDay()]}</b><span>${MONTHS_RU_SHORT[d.getMonth()]}</span></button>`;
+    const anchor = els.journalDate.value || journalToday();
+    const from = addJournalDays(anchor, -3);
+    strip.innerHTML = Array.from({ length: 11 }, (_, index) => addJournalDays(from, index)).map((iso) => {
+      const d = journalCivilDate(iso);
+      return `<button type="button" data-journal-date="${iso}" class="${iso === anchor ? 'active' : ''}" aria-pressed="${iso === anchor}"><b>${d.getUTCDate()} ${WEEKDAYS_RU[d.getUTCDay()]}</b><span>${MONTHS_RU_SHORT[d.getUTCMonth()]}</span></button>`;
     }).join('');
     document.querySelectorAll('[data-journal-mode]').forEach((btn) => {
       const active = btn.dataset.journalMode === (journalPeriod === 'month' ? 'month' : journalMode === 'list' ? 'list' : 'day');
@@ -2757,9 +2962,8 @@ import {
     const button = event.target.closest('[data-journal-mode]');
     if (!button) return;
     journalMode = button.dataset.journalMode === 'day' ? 'calendar' : button.dataset.journalMode;
-    setJournalPeriod(button.dataset.journalMode === 'month' ? 'month' : 'day', els.journalDate.value || todayLocalISO());
     localStorage.setItem('journalMode', journalMode);
-    void loadBookings();
+    setJournalPeriod(button.dataset.journalMode === 'month' ? 'month' : 'day');
   });
   document.getElementById('journalCity')?.addEventListener('change', (event) => {
     journalCity = event.target.value;
@@ -2778,7 +2982,8 @@ import {
 
   function renderJournal() {
     if (!els.journalCounter) return;
-    els.journalCounter.textContent = String(cachedBookings.length);
+    els.journalCounter.textContent = journalBookingState === 'ready' ? String(cachedBookings.length) : '—';
+    renderJournalAuditLists();
     updateJournalDateLabel();
     renderJournalDateStrip();
     applyJournalMode();
@@ -2790,7 +2995,8 @@ import {
     const filtered = getFilteredBookings();
     renderJournalCharts(filtered);
     if (cachedBookings.length === 0) {
-      els.journalList.innerHTML = '<div class="empty">На этот период записей нет.</div>';
+      const empty = { loading: 'Загрузка записей…', error: 'Данные записей недоступны.', ready: 'На этот период записей нет.' };
+      els.journalList.innerHTML = `<div class="empty">${empty[journalBookingState]}</div>`;
       return;
     }
     if (filtered.length === 0) {
@@ -2811,16 +3017,17 @@ import {
         ? `<button class="btn-ghost btn-xs" data-action="cancel" data-id="${b.id}">Отменить</button>
            <button class="btn-secondary btn-xs" data-action="complete" data-id="${b.id}">Завершить</button>`
         : '';
-      const startD = new Date(b.starts_at);
+      const start = journalWall(b.starts_at);
       const datePrefix = showDate
-        ? `<span class="booking-date">${startD.getDate()} ${MONTHS_RU_GENITIVE[startD.getMonth()]}</span> `
+        ? `<span class="booking-date">${Number(start.date.slice(8))} ${MONTHS_RU_GENITIVE[Number(start.date.slice(5, 7)) - 1]}</span> `
         : '';
       return `
         <div class="row-item booking-row ${isActive ? '' : 'inactive'} status-${b.status}" data-city="${escapeHtml(b.city || '')}" data-booking-id="${b.id}">
-          <div class="booking-time">${datePrefix}${formatTimeRange(b.starts_at, b.ends_at)}</div>
+          <div class="booking-time">${datePrefix}${formatJournalTimeRange(b.starts_at, b.ends_at)}</div>
           <div class="row-main">
             <div class="row-name">${escapeHtml(b.client_name || '—')} · ${escapeHtml(b.client_phone || '')}</div>
-            <div class="row-meta">${escapeHtml(b.city || 'Город не указан')} · ${escapeHtml(master)} · ${services}</div>
+            <div class="row-meta">${escapeHtml(hasKnownCity(b) ? b.city : 'Город не указан')} · ${escapeHtml(master)} · ${services}</div>
+            ${bookingShiftWarnings(b).map(message => `<div class="cal-booking-audit">${escapeHtml(message)}</div>`).join('')}
           </div>
           <div class="booking-right">
             <div class="row-stat">${formatPrice(b.total_price)}${payBadge}</div>
@@ -2978,9 +3185,9 @@ import {
 
     if (els.bkModalDot) els.bkModalDot.style.background = STATUS_COLOR[b.status] || '#94a3b8';
 
-    const startD = new Date(b.starts_at);
-    const dateStr = `${startD.getDate()} ${MONTHS_RU_GENITIVE[startD.getMonth()]} ${startD.getFullYear()}`;
-    els.bkModalTitle.textContent = `${dateStr} · ${formatTimeRange(b.starts_at, b.ends_at)}`;
+    const [year, month, day] = journalWall(b.starts_at).date.split('-').map(Number);
+    const dateStr = `${day} ${MONTHS_RU_GENITIVE[month - 1]} ${year}`;
+    els.bkModalTitle.textContent = `${dateStr} · ${formatJournalTimeRange(b.starts_at, b.ends_at)}`;
     els.bkModal.classList.toggle('is-canceled', isCanceled);
 
     const svcRows = (b.services || []).map((s) => `
@@ -3095,6 +3302,8 @@ import {
   let _addBookingRelease = null;
   // id редактируемой записи; null — создаём новую.
   let editingBookingId = null;
+  let editingBookingStart = null;
+  let bookingSlotInstants = new Map();
 
   function openEditBooking(b) {
     // Оплаченную запись править можно: в кассе ошибаются, и исправить цену
@@ -3107,18 +3316,18 @@ import {
     // сохранение уходило в POST и создавало дубль на занятое время.
     resetBookingForm();
     editingBookingId = b.id;
+    editingBookingStart = b.starts_at;
     openAddBookingModal();
     setAddBookingMode('booking');
     // Форма заполняется после populateBookingForm — она перерисовывает
     // селекты мастеров и список услуг асинхронно при первой загрузке.
     setTimeout(() => {
-      const pad = (n) => String(n).padStart(2, '0');
-      const start = new Date(b.starts_at);
+      const start = journalWall(b.starts_at);
       if (els.bMaster) els.bMaster.value = b.master_id;
       document.getElementById('bCity').value = b.city || '';
-      if (els.bDate) els.bDate.value = dateToISO(start);
+      if (els.bDate) els.bDate.value = start.date;
       if (els.bTime) {
-        const time = `${pad(start.getHours())}:${pad(start.getMinutes())}`;
+        const time = start.time;
         els.bTime.innerHTML = `<option value="${time}">${time} · текущее время</option>`;
         els.bTime.value = time;
       }
@@ -3224,7 +3433,7 @@ import {
   const minutesToHHMM = (abs) =>
     `${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
 
-  function openSlotPopover(masterId, dateStr, absMinutes, clientX, clientY) {
+  function openSlotPopover(masterId, dateStr, absMinutes, clientX, clientY, endHour) {
     const pop = document.getElementById('slotPopover');
     const times = document.getElementById('slotPopoverTimes');
     if (!pop || !times) return;
@@ -3232,7 +3441,7 @@ import {
 
     // Три варианта с шагом 5 минут — попасть точно в 14:05 мышью нереально.
     const options = [absMinutes, absMinutes + 5, absMinutes + 10]
-      .filter((m) => Math.floor(m / 60) <= CAL_END_HOUR);
+      .filter((m) => m < 1440 && Math.floor(m / 60) <= endHour);
     times.innerHTML = options.map((m, i) => `
       <button type="button" class="slot-time${i === 0 ? ' active' : ''}" data-min="${m}">${minutesToHHMM(m)}</button>
     `).join('');
@@ -3705,7 +3914,7 @@ import {
   });
 
   async function releaseTimeBlock(tb) {
-    const label = `${formatTimeRange(tb.starts_at, tb.ends_at)}${tb.reason ? ' · ' + tb.reason : ''}`;
+    const label = `${formatJournalTimeRange(tb.starts_at, tb.ends_at)}${tb.reason ? ' · ' + tb.reason : ''}`;
     const anchor = document.querySelector(`[data-block-id="${tb.id}"]`);
     if (!await confirmInline(anchor, `Освободить время ${label}?`)) return;
     const { ok, data, status } = await apiCall('DELETE', `/api/bookings/blocks/${tb.id}`, null);
@@ -3773,9 +3982,8 @@ import {
     openAddBookingModal();
     setTimeout(() => {
       if (els.bMaster) els.bMaster.value = b.master_id;
-      const origStart = new Date(b.starts_at);
-      const timeStr = `${String(origStart.getHours()).padStart(2, '0')}:${String(origStart.getMinutes()).padStart(2, '0')}`;
-      if (els.bDate) els.bDate.value = addDaysISO(todayLocalISO(), 1);
+      const timeStr = journalWall(b.starts_at).time;
+      if (els.bDate) els.bDate.value = addJournalDays(journalToday(), 1);
       if (els.bTime) els.bTime.dataset.preferred = timeStr;
       void loadBookingSlots();
       const bPhoneEl = document.getElementById('bPhone');
@@ -3985,7 +4193,8 @@ import {
     const minutes = svcRows.reduce((acc, r) => acc + (Number(r.duration) || 0), 0);
     if (!startLocal || !masterId || !minutes) { warn.hidden = true; return; }
 
-    const start = new Date(startLocal).getTime();
+    const start = Date.parse(bookingStartTimestamp(startLocal));
+    if (!Number.isFinite(start)) { warn.hidden = true; return; }
     const end = start + minutes * 60_000;
     const conflict = cachedBookings.find((b) => {
       if (b.master_id !== masterId) return false;
@@ -3999,13 +4208,13 @@ import {
     });
 
     if (conflict) {
-      warn.textContent = `Пересекается с записью ${formatTimeRange(conflict.starts_at, conflict.ends_at)}`
+      warn.textContent = `Пересекается с записью ${formatJournalTimeRange(conflict.starts_at, conflict.ends_at)}`
         + (conflict.client_name ? ` · ${conflict.client_name}` : '');
       warn.hidden = false;
     } else if (block) {
-      warn.textContent = `Время занято мастером: ${formatTimeRange(block.starts_at, block.ends_at)}`;
+      warn.textContent = `Время занято мастером: ${formatJournalTimeRange(block.starts_at, block.ends_at)}`;
       warn.hidden = false;
-    } else if (startLocal.slice(0, 10) < todayLocalISO()) {
+    } else if (startLocal.slice(0, 10) < journalToday()) {
       // Записи уходили в прошлый месяц незамеченными: журнал листают
       // календарём, и, промахнувшись месяцем, администратор весь день заводил
       // клиентов на август, а в карточках потом «нет сентябрьских записей».
@@ -4101,9 +4310,8 @@ import {
     const dailyRows = result.data.items.filter(item => item.work_date === date);
     const shift = dailyRows[0];
     const bookingCity = document.getElementById('bCity').value;
-    const supportedShiftCity = shift?.city === 'Москва' || shift?.city === 'Каспийск';
     const replaceDayOff = !editingBookingId && dailyRows.length === 1 && shift.is_day_off === true
-      && (!shift.city || (supportedShiftCity && (!bookingCity || bookingCity === shift.city)));
+      && (!shift.city || (hasKnownCity(shift) && (!bookingCity || bookingCity === shift.city)));
     if (dailyRows.length > 1 || (shift && !replaceDayOff)) {
       bkSlotsMessage(dailyRows.length > 1 ? 'Найдено несколько строк графика. Проверьте график перед изменением.'
         : shift.is_day_off ? `Сохранён выходной${shift.city ? `: ${shift.city}` : ''}. ${editingBookingId
@@ -4254,15 +4462,16 @@ import {
     const session = bookingFormSession;
     if (session === undefined || session !== store.session) return;
     const reqId = ++_slotsReq;
+    bookingSlotInstants = new Map();
     const current = els.bTime.value || els.bTime.dataset.preferred || '';
     if (current) els.bTime.dataset.preferred = current;
     const setOptions = (times, label = 'Выберите время') => {
       els.bTime.innerHTML = `<option value="">${label}</option>` + times.map((time) => `<option value="${time}">${time}</option>`).join('');
       els.bTime.value = times.includes(current) ? current : '';
       const booking = cachedBookings.find((item) => item.id === editingBookingId);
-      const originalTime = booking && new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Moscow', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(booking.starts_at));
-      if (booking && current === originalTime && !times.includes(current)
-        && els.bDate.value === booking.starts_at.slice(0, 10) && els.bMaster.value === booking.master_id
+      const original = booking && journalWall(booking.starts_at, journalClock || makeJournalClock('+03:00'));
+      if (original && current === original.time && !times.includes(current)
+        && els.bDate.value === original.date && els.bMaster.value === booking.master_id
         && document.getElementById('bCity').value === (booking.city || '')) {
         const option = new Option(`${current} · текущее, без переноса`, current, false, true);
         // Текущее время разрешено только при неизменённых дате, мастере и городе.
@@ -4296,7 +4505,7 @@ import {
     bkSlotsMessage('Считаем свободные окна…');
     // Это право только добавления: при переносе остаётся future-only политика.
     const allowBackdate = !editingBookingId && canBackdateBooking(decodeJwt(store.access) || {});
-    const pastWithoutGrant = !editingBookingId && !allowBackdate && bookingTimeIsPast(date, current || '23:59');
+    const pastWithoutGrant = !editingBookingId && !allowBackdate && journalWallInstant(`${date}T${current || '23:59'}`) <= Date.now();
     const pastReason = `${current ? `${current}: ` : ''}время уже прошло. Нужно отдельное право «Добавлять записи задним числом». `;
     const slotsPath = allowBackdate ? 'staff-slots' : 'slots';
     let url = `/api/bookings/${slotsPath}?master_id=${encodeURIComponent(masterId)}`
@@ -4324,7 +4533,22 @@ import {
       await showBookingScheduleSetup({ masterId, date, reqId, session });
       return;
     }
-    const times = bookingSlotTimes(data?.items || [], data?.meta?.timezone || 'Europe/Moscow');
+    const clock = makeJournalClock(data?.meta?.timezone) || journalClock;
+    let times;
+    if (journalClock && clock) {
+      for (const slot of data?.items || []) {
+        const start = journalWall(slot.starts_at, clock);
+        const key = `${start.date}T${start.time}`;
+        // Если сервер предложил оба вхождения, оставляем позднее; если одно — берём именно его.
+        if (start.date === date && start.minutes % 5 === 0
+          && (!bookingSlotInstants.has(key) || Date.parse(slot.starts_at) > Date.parse(bookingSlotInstants.get(key)))) {
+          bookingSlotInstants.set(key, slot.starts_at);
+        }
+      }
+      times = [...bookingSlotInstants.keys()].map(key => key.slice(11)).sort();
+    } else {
+      times = bookingSlotTimes(data?.items || [], data?.meta?.timezone || 'Europe/Moscow');
+    }
     const unavailable = current && !times.includes(current);
     setOptions(times, unavailable ? `${current} · недоступно` : 'Выберите время');
     const reason = pastWithoutGrant ? pastReason : unavailable
@@ -5000,8 +5224,8 @@ import {
   els.journalPeriodBtns?.forEach((btn) => {
     btn.addEventListener('click', () => {
       const p = btn.dataset.period;
-      if (p === 'today') setJournalPeriod('day', todayLocalISO());
-      else if (p === 'tomorrow') setJournalPeriod('day', addDaysISO(todayLocalISO(), 1));
+      if (p === 'today') setJournalPeriod('day', journalToday(), 0);
+      else if (p === 'tomorrow') setJournalPeriod('day', addJournalDays(journalToday(), 1), 1);
       else if (p === 'week') setJournalPeriod('week');
       else if (p === 'month') setJournalPeriod('month');
     });
@@ -5056,7 +5280,7 @@ import {
     resetBookingForm();
     openAddBookingModal();
     if (svcRows.length === 0) addServiceRow();
-    els.bDate.value = els.journalDate.value || todayLocalISO();
+    els.bDate.value = els.journalDate.value || journalToday();
     void refreshBookingCity();
     setTimeout(() => els.bClientSearch?.focus(), 50);
   });
@@ -5089,16 +5313,14 @@ import {
       toast('Заполни сотрудника и время начала');
       return;
     }
-    const startDate = new Date(startLocal);
-    const endDate = new Date(startDate.getTime() + minutes * 60_000);
-    const pad = (n) => String(n).padStart(2, '0');
-    const endLocal = `${dateToISO(endDate)}T${pad(endDate.getHours())}:${pad(endDate.getMinutes())}`;
-
-    const tz = '+03:00'; // как в создании записи — COMPANY_TZ_OFFSET booking-service
+    const starts_at = bookingStartTimestamp(startLocal);
+    if (!starts_at) { toast('Такого времени нет в часовом поясе клиники'); return; }
+    const end = Date.parse(starts_at) + minutes * 60_000;
+    const ends_at = bookingTimestampAt(end, journalClock || makeJournalClock('+03:00'));
     const body = {
       master_id,
-      starts_at: `${startLocal}:00${tz}`,
-      ends_at: `${endLocal}:00${tz}`,
+      starts_at,
+      ends_at,
       color: selectedBlockColor,
       city: document.getElementById('bCity').value || null,
     };
@@ -5126,6 +5348,8 @@ import {
     document.getElementById('bCity').value = journalCity || '';
     // Иначе следующая «Новая запись» молча перезапишет ту, что правили до этого.
     editingBookingId = null;
+    editingBookingStart = null;
+    bookingSlotInstants = new Map();
     clearBookingClientSelection();
     bookingMoneySave = Promise.resolve(true);
     document.getElementById('bFootTopup').hidden = true;
@@ -5160,6 +5384,23 @@ import {
     return d && t ? `${d}T${t}` : '';
   }
 
+  function bookingTimestampAt(ms, clock = journalClock) {
+    const { date, time, offset } = journalWall(ms, clock);
+    if (!date) return null;
+    return `${date}T${time}:00${offset < 0 ? '-' : '+'}${minutesToHHMM(Math.round(Math.abs(offset) / 60_000))}`;
+  }
+
+  function bookingStartTimestamp(local) {
+    if (!journalClock) return `${local}:00+03:00`;
+    if (editingBookingStart) {
+      const { date, time } = journalWall(editingBookingStart);
+      // Часы совпадают в двух вхождениях DST: правка заметки не должна переносить запись.
+      if (`${date}T${time}` === local) return editingBookingStart;
+    }
+    const slot = bookingSlotInstants.get(local);
+    return bookingTimestampAt(slot ? Date.parse(slot) : journalWallInstant(local));
+  }
+
   // Тело запроса собирается отдельно от submit: ровно его же отправляет
   // автосохранение суммы, и разъехаться эти две сборки не должны.
   // Возвращает { body } либо { error } с текстом для тоста.
@@ -5178,8 +5419,8 @@ import {
       return { error: 'Заполни сотрудника, время, телефон и хотя бы одну услугу' };
     }
     const manager_id = String(fd.get('manager_id') || '').trim() || null;
-    const tz = '+03:00'; // соответствует COMPANY_TZ_OFFSET в booking-service
-    const starts_at = `${startsLocal}:00${tz}`;
+    const starts_at = bookingStartTimestamp(startsLocal);
+    if (!starts_at) return { error: 'Такого времени нет в часовом поясе клиники' };
     const body = { master_id, service_ids, starts_at, client_phone, city: document.getElementById('bCity').value || null };
     // Цена позиции = цена из строки; на сервер уходит только то, что реально
     // отличается от прайса, иначе запись навсегда зафиксирует текущие цены.
@@ -5269,6 +5510,78 @@ import {
   // ===== Schedule (DIKIDI-style horizontal grid) =====
   // Структура: scheduleByMaster: Map<masterId, Map<work_date, {start,end,off,dirty,saved}>>
   let scheduleByMaster = new Map();
+  let scheduleLoadErrors = new Set();
+  let schHistoryRequest = 0;
+
+  function schDayEditable(mid, iso) {
+    const days = scheduleByMaster.get(mid);
+    if (!days || scheduleLoadErrors.has(mid)) return false;
+    const row = days.get(iso);
+    return !scheduleCity || !row || row.city === scheduleCity;
+  }
+
+  function refreshSchHistoryStaff() {
+    const select = document.getElementById('schHistoryMaster');
+    const previous = select.value;
+    select.replaceChildren(new Option('Выберите сотрудника', ''));
+    cachedMasters.forEach(m => select.add(new Option(m.display_name || m.id, m.id)));
+    if ([...select.options].some(o => o.value === previous)) select.value = previous;
+  }
+
+  async function loadSchHistory() {
+    const request = ++schHistoryRequest;
+    const panel = document.getElementById('schHistory');
+    const root = document.getElementById('schHistoryResults');
+    const masterId = document.getElementById('schHistoryMaster').value;
+    root.replaceChildren();
+    if (!panel.open || !scheduleMonth || !store.access || !canViewBookingSchedule()) return;
+    const { from, to } = monthRange(scheduleMonth);
+    if (!masterId) { root.textContent = 'Выберите сотрудника. История показана за открытый месяц по всем городам.'; return; }
+    root.textContent = `История за ${from} — ${to}, все города. Загрузка…`;
+    const result = await apiCall('GET', `/api/salons/schedule/${encodeURIComponent(masterId)}/history?from=${from}&to=${to}`);
+    if (request !== schHistoryRequest || !panel.open) return;
+    root.textContent = `История за ${from} — ${to}, все города.`;
+    if (!result.ok || !Array.isArray(result.data?.items)) {
+      const retry = document.createElement('button');
+      retry.type = 'button'; retry.className = 'btn-secondary btn-xs';
+      retry.textContent = 'Повторить'; retry.onclick = () => void loadSchHistory();
+      root.append(' Не удалось загрузить историю.', retry);
+      return;
+    }
+    if (!result.data.items.length) { root.append(' Зарегистрированных изменений нет.'); return; }
+    const list = document.createElement('ul');
+    list.className = 'schedule-audit-list';
+    for (const event of result.data.items) {
+      const li = document.createElement('li');
+      const change = document.createElement('div');
+      const author = document.createElement('small');
+      change.textContent = `${event.date}: ${shiftSummary(event.before)} → ${shiftSummary(event.after)}`;
+      const changed = new Date(event.changed_at);
+      const actor = cachedMasters.find(m => event.actor_id && m.user_id === event.actor_id);
+      author.textContent = `${Number.isFinite(+changed) ? changed.toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' }) + ' МСК' : 'Время не указано'} · ${actor?.display_name || (event.actor_id ? 'Автор: ' + event.actor_id : 'Системное изменение')}`;
+      li.append(change, author);
+      list.appendChild(li);
+    }
+    root.appendChild(list);
+  }
+
+  document.getElementById('schHistory')?.addEventListener('toggle', () => void loadSchHistory());
+  document.getElementById('schHistoryMaster')?.addEventListener('change', () => void loadSchHistory());
+
+  function renderSchAuditNotice() {
+    const root = document.getElementById('schAuditNotice');
+    let unknown = 0;
+    for (const days of scheduleByMaster.values()) for (const row of days.values()) {
+      if (row.saved && !hasKnownCity(row.expected || row)) unknown++;
+    }
+    renderCityAuditNotice(root, unknown, document.getElementById('schCity'), 'смены и выходные');
+    if (scheduleLoadErrors.size) {
+      root.hidden = false;
+      const error = document.createElement('div');
+      error.textContent = `Не удалось загрузить график сотрудников: ${[...scheduleLoadErrors].map(id => cachedMasters.find(m => m.id === id)?.display_name || id).join(', ')}. Обновите страницу перед правкой этих дней.`;
+      root.appendChild(error);
+    }
+  }
   // Выделенные ячейки графика: ключ `${masterId}|${iso}`. Правка идёт пачкой
   // через правую панель — как в DIKIDI, вместо системных prompt() по клику.
   const schSelected = new Set();
@@ -5277,14 +5590,18 @@ import {
 
 
   document.getElementById('schCity')?.addEventListener('change', async (event) => {
-    if ([...scheduleByMaster.values()].some((days) => [...days.values()].some((item) => item.dirty))) {
-      toast('Сначала сохраните несохранённые изменения графика'); event.target.value = scheduleCity; return;
+    if (schHasDraft()) {
+      toast('Сначала сохраните несохранённые изменения графика'); event.target.value = scheduleCity; renderSchAuditNotice(); return;
     }
     scheduleCity = event.target.value;
     document.getElementById('schEditCity').value = 'keep';
     schSelected.clear(); schLastPick = null;
     await loadAllSchedules();
   });
+
+  function schHasDraft() {
+    return schSaving || [...scheduleByMaster.values()].some(days => [...days.values()].some(row => row.dirty));
+  }
 
   async function initScheduleView() {
     if (!cachedMasters.length) await loadMasters();
@@ -5293,9 +5610,11 @@ import {
       return;
     }
     if (!scheduleMonth) scheduleMonth = todayLocalISO().slice(0, 7);
+    refreshSchHistoryStaff();
     updateScheduleMonthLabels();
+    void loadSchHistory();
     if (els.schMastersCount) els.schMastersCount.textContent = String(cachedMasters.filter((m) => m.is_active).length);
-    await loadAllSchedules();
+    if (!schHasDraft()) await loadAllSchedules();
   }
 
   function updateScheduleMonthLabels() {
@@ -5312,38 +5631,35 @@ import {
     const masters = cachedMasters.filter((m) => m.is_active);
     const { from, to } = monthRange(scheduleMonth);
     scheduleByMaster = new Map();
+    scheduleLoadErrors = new Set();
     const loading = scheduleByMaster;
-    // apiCall, а не call: у call нет прозрачного refresh. С протухшим
-    // access-токеном каждый запрос падал в 401, ошибка глоталась молча, и
-    // график рисовался пустым — со стороны неотличимо от «расписание не
-    // сохранилось», хотя в базе оно есть.
-    const failed = [];
-    for (const m of masters) {
-      const { ok, data } = await apiCall('GET', `/api/salons/schedule/${m.id}?from=${from}&to=${to}${scheduleCity ? `&city=${encodeURIComponent(scheduleCity)}` : ''}`);
-      if (loading !== scheduleByMaster) return;
+    // Город — фильтр отображения. Отфильтрованный запрос сделал бы дни другого
+    // города и старые дни без города похожими на отсутствующие строки.
+    const results = await Promise.all(masters.map(async m => {
+      const { ok, data } = await apiCall('GET', `/api/salons/schedule/${encodeURIComponent(m.id)}?from=${from}&to=${to}`);
+      return [m.id, ok && Array.isArray(data?.items) ? data.items : null];
+    }));
+    if (loading !== scheduleByMaster) return;
+    for (const [id, rows] of results) {
+      if (!rows) { scheduleLoadErrors.add(id); continue; }
       const dayMap = new Map();
-      if (!ok) failed.push(m.display_name || m.id);
-      if (ok && data?.items) {
-        data.items.forEach((it) => {
-          dayMap.set(it.work_date, {
-            work_date: it.work_date,
-            expected: { city: it.city ?? null, is_day_off: !!it.is_day_off,
-              start_time: it.start_time || null, end_time: it.end_time || null },
-            city: it.city ?? null,
-            start_time: it.start_time ? it.start_time.slice(0, 5) : '',
-            end_time: it.end_time ? it.end_time.slice(0, 5) : '',
-            is_day_off: !!it.is_day_off,
-            saved: true,
-            dirty: false,
-          });
+      for (const it of rows) {
+        dayMap.set(it.work_date, {
+          work_date: it.work_date,
+          expected: { city: it.city ?? null, is_day_off: !!it.is_day_off,
+            start_time: it.start_time || null, end_time: it.end_time || null },
+          city: it.city ?? null,
+          start_time: it.start_time ? it.start_time.slice(0, 5) : '',
+          end_time: it.end_time ? it.end_time.slice(0, 5) : '',
+          is_day_off: !!it.is_day_off,
+          saved: true,
+          dirty: false,
         });
       }
-      scheduleByMaster.set(m.id, dayMap);
+      scheduleByMaster.set(id, dayMap);
     }
-    if (failed.length) {
-      toast(`График не загрузился: ${failed.length} из ${masters.length} сотрудников. Обновите страницу.`);
-    }
-    await loadAssistantAssignments(from, to);
+    await loadAssistantAssignments(from, to, loading);
+    if (loading !== scheduleByMaster) return;
     renderSchedule();
   }
 
@@ -5354,9 +5670,10 @@ import {
 
   const assistKey = (assistantId, iso) => `${assistantId}|${iso}`;
 
-  async function loadAssistantAssignments(from, to) {
-    assistantByDay = new Map();
+  async function loadAssistantAssignments(from, to, loading) {
     const { ok, data } = await apiCall('GET', `/api/salons/schedule/assistants/all?from=${from}&to=${to}${scheduleCity ? `&city=${encodeURIComponent(scheduleCity)}` : ''}`);
+    if (loading !== scheduleByMaster) return;
+    assistantByDay = new Map();
     if (!ok) return;
     (data?.items || []).forEach((it) => {
       assistantByDay.set(assistKey(it.assistant_id, it.work_date), it.master_id);
@@ -5397,6 +5714,7 @@ import {
   }
 
   function renderSchedule() {
+    renderSchAuditNotice();
     const masters = cachedMasters.filter((m) => m.is_active);
     if (masters.length === 0) {
       els.schGrid.innerHTML = '<div class="empty">Нет активных сотрудников.</div>';
@@ -5434,7 +5752,7 @@ import {
       head.innerHTML = `<div class="sch-day-num">${d}</div><div class="sch-day-dow">${WEEKDAYS_RU[dow].toLowerCase()}</div>`;
       head.title = 'Выделить весь день у всех сотрудников';
       head.addEventListener('click', () => {
-        const rows = cachedMasters.filter((mm) => mm.is_active);
+        const rows = cachedMasters.filter((mm) => mm.is_active && schDayEditable(mm.id, iso));
         const allOn = rows.every((mm) => schSelected.has(schKey(mm.id, iso)));
         rows.forEach((mm) => {
           if (allOn) schSelected.delete(schKey(mm.id, iso));
@@ -5460,9 +5778,9 @@ import {
       mc.addEventListener('click', () => {
         const { days: dCount } = monthRange(scheduleMonth);
         const isoOf = (dd) => `${y}-${String(m).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
-        let allOn = true;
-        for (let dd = 1; dd <= dCount; dd++) if (!schSelected.has(schKey(mst.id, isoOf(dd)))) { allOn = false; break; }
-        for (let dd = 1; dd <= dCount; dd++) {
+        const eligible = Array.from({ length: dCount }, (_, i) => i + 1).filter(dd => schDayEditable(mst.id, isoOf(dd)));
+        const allOn = eligible.every(dd => schSelected.has(schKey(mst.id, isoOf(dd))));
+        for (const dd of eligible) {
           if (allOn) schSelected.delete(schKey(mst.id, isoOf(dd)));
           else schSelected.add(schKey(mst.id, isoOf(dd)));
         }
@@ -5482,8 +5800,12 @@ import {
         const cell = document.createElement('div');
         cell.dataset.iso = iso;
         cell.dataset.masterId = mst.id;
-        cell.dataset.city = it?.city || '';
-        cell.title = it?.city || 'Город не задан';
+        const editable = schDayEditable(mst.id, iso);
+        const status = !scheduleByMaster.has(mst.id) ? 'Не загружено'
+          : !editable ? hasKnownCity(it) ? 'Другой город' : 'Без города' : shiftSummary(it);
+        cell.dataset.city = editable ? it?.city || '' : '';
+        cell.title = status;
+        if (!editable) cell.setAttribute('aria-disabled', 'true');
         const cls = ['sch-cell'];
         if (isWk) cls.push('weekend');
         if (isToday) cls.push('today');
@@ -5495,21 +5817,17 @@ import {
         cell.style.gridColumn = String(d + 1);
         if (schSelected.has(schKey(mst.id, iso))) cell.classList.add('is-selected');
 
-        if (it && it.is_day_off) {
-          // Раньше выходной рисовался пустым, «как у DIKIDI», и был неотличим
-          // от дня без графика: фоны .is-off (#fafbfc) и .empty почти совпадают,
-          // а на субботе-воскресенье они буквально одинаковые. После «Сделать
-          // дни нерабочими» это читалось как «сохранённые смены пропали».
-          cell.innerHTML = '<span class="sch-off-mark">—</span>';
-        } else if (it && it.start_time && it.end_time) {
-          cell.innerHTML = `<div>${escapeHtml(it.start_time)}</div><div>${escapeHtml(it.end_time)}</div>`;
+        if (!editable || !it || it.is_day_off || !shiftTime(it.start_time) || !shiftTime(it.end_time) || it.start_time >= it.end_time) {
+          const label = !editable ? status : !it ? 'Нет смены' : it.is_day_off ? 'Выходной' : 'Нет часов';
+          cell.innerHTML = `<span class="sch-audit-state">${escapeHtml(label)}</span>`;
+          if (editable && it) cell.innerHTML += `<small class="sch-audit-city">${escapeHtml(hasKnownCity(it) ? it.city : 'Без города')}</small>`;
         } else {
-          cell.innerHTML = '';
+          cell.innerHTML = `<div>${escapeHtml(it.start_time)}–${escapeHtml(it.end_time)}</div><small class="sch-audit-city">${escapeHtml(hasKnownCity(it) ? it.city : 'Без города')}</small>`;
         }
 
         // К кому прикреплён в этот день — прямо в ячейке: иначе, чтобы понять,
         // кто с кем работает, пришлось бы тыкать в каждый день по очереди.
-        const dayOff = !!(it && it.is_day_off);
+        const dayOff = !editable || !!it?.is_day_off;
         const assistTo = assistantByDay.get(assistKey(mst.id, iso));
         if (assistTo && !dayOff) {
           const tag = document.createElement('div');
@@ -5532,12 +5850,14 @@ import {
         }
 
         cell.addEventListener('click', (e) => {
+          if (!schDayEditable(mst.id, iso)) return;
           const key = schKey(mst.id, iso);
           if (e.shiftKey && schLastPick && schLastPick.mid === mst.id) {
             // диапазон дней внутри строки сотрудника
             const [a, b] = [schLastPick.day, d].sort((x, y) => x - y);
             for (let dd = a; dd <= b; dd++) {
-              schSelected.add(schKey(mst.id, `${y}-${String(m).padStart(2, '0')}-${String(dd).padStart(2, '0')}`));
+              const day = `${y}-${String(m).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
+              if (schDayEditable(mst.id, day)) schSelected.add(schKey(mst.id, day));
             }
           } else if (schSelected.has(key)) {
             schSelected.delete(key);
@@ -5607,7 +5927,8 @@ import {
         if (it && it.is_day_off) cls.push('is-off');
         if (!it || (!it.is_day_off && !it.start_time)) cls.push('empty');
         let inner = '';
-        if (it && it.is_day_off) {
+        if (!schDayEditable(m.id, d.iso)) inner = '';
+        else if (it && it.is_day_off) {
           inner = '<span class="sch-off-mark">—</span>';
         } else if (it && it.start_time && it.end_time) {
           inner = `<div>${escapeHtml(it.start_time)}</div><div>${escapeHtml(it.end_time)}</div>`;
@@ -5641,18 +5962,14 @@ import {
     const { y, m, days } = monthRange(scheduleMonth);
     const masters = cachedMasters.filter((x) => x.is_active);
     const isoOf = (d) => `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-    const isEmpty = (dayMap, iso) => {
-      const it = dayMap.get(iso);
-      return !(it && (it.is_day_off || it.start_time));
-    };
+    const isEmpty = (mid, iso) => scheduleByMaster.has(mid) && !scheduleLoadErrors.has(mid) && !scheduleByMaster.get(mid).has(iso);
 
     // Считаем до правки: шаблон бьёт по всем активным сотрудникам за месяц и
     // теперь уходит на сервер сразу, без отдельного «Сохранить», — поэтому
     // спрашиваем, а не молча пишем месяц графика на всю команду.
     let touched = 0;
     masters.forEach((mst) => {
-      const dayMap = scheduleByMaster.get(mst.id) || new Map();
-      for (let d = 1; d <= days; d++) if (isEmpty(dayMap, isoOf(d))) touched++;
+      for (let d = 1; d <= days; d++) if (isEmpty(mst.id, isoOf(d))) touched++;
     });
     if (touched === 0) {
       toast('Нет пустых дней для шаблона.');
@@ -5662,7 +5979,7 @@ import {
     const source = scheduleByMaster;
     const defaults = new Map(masters.map(mst => [mst.id, defaultShiftCity(mst.id)]));
     if (masters.some(mst => !defaults.get(mst.id) && Array.from({ length: days }, (_, i) => isoOf(i+1))
-      .some(iso => isEmpty(source.get(mst.id) || new Map(), iso)))) {
+      .some(iso => isEmpty(mst.id, iso)))) {
       toast('Выберите город графика: не у всех сотрудников указан один город работы.');
       return;
     }
@@ -5676,10 +5993,10 @@ import {
       const dayMap = scheduleByMaster.get(mst.id) || new Map();
       for (let d = 1; d <= days; d++) {
         const iso = isoOf(d);
-        if (!isEmpty(dayMap, iso)) continue;
+        if (!isEmpty(mst.id, iso)) continue;
         dayMap.set(iso, { work_date: iso, city: defaults.get(mst.id), cityChanged: true, start_time: '10:00', end_time: '20:00', is_day_off: false, saved: false, dirty: true });
       }
-      scheduleByMaster.set(mst.id, dayMap);
+      if (scheduleByMaster.has(mst.id)) scheduleByMaster.set(mst.id, dayMap);
     });
     renderSchedule();
     void saveSchedule();
@@ -5710,7 +6027,18 @@ import {
     }
   }
 
+  function showSchSaveError(message) {
+    const root = document.getElementById('schSaveErrors');
+    const line = document.createElement('div');
+    line.textContent = message;
+    root.hidden = false;
+    root.appendChild(line);
+  }
+
   async function saveScheduleOnce() {
+    const errorBox = document.getElementById('schSaveErrors');
+    errorBox.replaceChildren();
+    errorBox.hidden = true;
     let savedDays = 0;
     // Правки, которые сервер не принял: их надо вернуть на экран после
     // перезагрузки, иначе loadAllSchedules перетрёт их серверным состоянием
@@ -5737,9 +6065,17 @@ import {
       });
       if (items.length === 0) continue;
       const { ok, data, status } = await apiCall('PUT', `/api/salons/schedule/${masterId}`, { items });
+      if (source !== scheduleByMaster || month !== scheduleMonth) return;
       if (!ok) {
         const who = cachedMasters.find((x) => x.id === masterId)?.display_name || masterId;
-        toast(`Не сохранился график: ${who} — ${data?.error || status}`);
+        const conflict = data?.code === 'SCHEDULE_BOOKING_CONFLICT';
+        const serverDetail = conflict ? (data?.error || data?.message || '') : '';
+        const explanation = conflict ? 'Проверьте записи в журнале на указанные даты. Согласуйте перенос или закройте прошедшие записи вручную, затем повторите.'
+          : data?.code === 'SCHEDULE_CHANGED' ? 'График изменился. Сверьте его с актуальными данными и заново внесите правки.'
+          : status === 403 ? 'Нет права менять график. Обратитесь к администратору.'
+          : !status || status >= 500 ? 'Нет ответа о сохранении. Сверьте график перед повтором.'
+          : 'Проверьте город и время смены, затем повторите.';
+        showSchSaveError(`${who} — ${serverDetail || items.map(item => item.work_date).join(', ')}. ${explanation}`);
         failedMasters.set(masterId, new Map(pending));
         continue;
       }
@@ -5752,7 +6088,7 @@ import {
           && (row.start_time || '').slice(0, 5) === (item.start_time || '')
           && (row.end_time || '').slice(0, 5) === (item.end_time || '');
       })) {
-        toast('Не удалось подтвердить смену. Проверьте график перед повтором.');
+        showSchSaveError('Не удалось подтвердить смену. Проверьте график перед повтором.');
         failedMasters.set(masterId, new Map(pending));
         continue;
       }
@@ -5843,6 +6179,7 @@ import {
     const isDoctor = schSelectionIsDoctor();
     const assistantId = isDoctor ? pairId : staffId;
     const masterId = isDoctor ? staffId : pairId;
+    if ([...schSelected].some(key => !schDayEditable(...key.split('|')))) return;
     const items = [...schSelected].map((k) => ({
       work_date: k.split('|')[1],
       ...(scheduleCity ? { city: scheduleCity } : {}),
@@ -5869,6 +6206,7 @@ import {
     const planned = [];
     for (const key of schSelected) {
       const [mid, iso] = key.split('|');
+      if (!schDayEditable(mid, iso)) return;
       const dayMap = scheduleByMaster.get(mid) || new Map();
       const prev = dayMap.get(iso) || { work_date: iso, saved: false };
       const savedWorkday = prev.saved && prev.expected?.is_day_off === false && !prev.is_day_off;
@@ -5919,19 +6257,31 @@ import {
   els.schApplyTemplate?.addEventListener('click', applyTemplate);
   els.schSave?.addEventListener('click', saveSchedule);
   els.schPrevMonth?.addEventListener('click', () => {
+    if (schHasDraft()) {
+      toast('Сначала сохраните изменения графика или обновите страницу, чтобы их отбросить.'); return;
+    }
     const [y, m] = scheduleMonth.split('-').map(Number);
     const nm = m === 1 ? 12 : m - 1;
     const ny = m === 1 ? y - 1 : y;
     scheduleMonth = `${ny}-${String(nm).padStart(2, '0')}`;
     updateScheduleMonthLabels();
+    schSelected.clear(); schLastPick = null;
+    document.getElementById('schSaveErrors').hidden = true;
+    void loadSchHistory();
     void loadAllSchedules();
   });
   els.schNextMonth?.addEventListener('click', () => {
+    if (schHasDraft()) {
+      toast('Сначала сохраните изменения графика или обновите страницу, чтобы их отбросить.'); return;
+    }
     const [y, m] = scheduleMonth.split('-').map(Number);
     const nm = m === 12 ? 1 : m + 1;
     const ny = m === 12 ? y + 1 : y;
     scheduleMonth = `${ny}-${String(nm).padStart(2, '0')}`;
     updateScheduleMonthLabels();
+    schSelected.clear(); schLastPick = null;
+    document.getElementById('schSaveErrors').hidden = true;
+    void loadSchHistory();
     void loadAllSchedules();
   });
   els.schAddMaster?.addEventListener('click', () => toast('Добавь сотрудника в разделе «Сотрудники».'));

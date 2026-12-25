@@ -1,5 +1,6 @@
 import nodemailer from 'nodemailer';
 import { config } from './config';
+import { formatCompanyDateTime } from './services';
 import pino from 'pino';
 
 const log = pino({ level: config.LOG_LEVEL });
@@ -62,9 +63,8 @@ function baseLayout(title: string, body: string): string {
 </html>`;
 }
 
-function fmtDateTime(dt: string | Date, timezone = 'Europe/Moscow'): string {
-  return new Date(dt).toLocaleString('ru-RU', {
-    timeZone: timezone,
+function fmtDateTime(dt: string | Date, timezone: string | null = 'Europe/Moscow'): string {
+  return formatCompanyDateTime(dt, timezone, {
     day: 'numeric', month: 'long', year: 'numeric',
     hour: '2-digit', minute: '2-digit',
   });
@@ -79,7 +79,7 @@ export function buildConfirmationEmail(opts: {
   services: string;
   startsAt: string | Date;
   totalPrice: number;
-  timezone?: string;
+  timezone?: string | null;
 }): { subject: string; html: string } {
   const subject = `Ваша запись подтверждена — ${fmtDateTime(opts.startsAt, opts.timezone)}`;
   const html = baseLayout('Запись подтверждена', `
@@ -112,10 +112,11 @@ export function buildReminderEmail(opts: {
   services: string;
   startsAt: string | Date;
   hoursAhead: 24 | 2;
-  timezone?: string;
+  timezone?: string | null;
 }): { subject: string; html: string } {
   const when = opts.hoursAhead === 24 ? 'завтра' : 'через 2 часа';
-  const subject = `Напоминание: запись ${when} в ${new Date(opts.startsAt).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', timeZone: opts.timezone || 'Europe/Moscow' })}`;
+  const time = formatCompanyDateTime(opts.startsAt, opts.timezone === undefined ? 'Europe/Moscow' : opts.timezone, { hour: '2-digit', minute: '2-digit' });
+  const subject = `Напоминание: запись ${when} в ${time}`;
   const html = baseLayout('Напоминание о записи', `
     <h2 style="color:#1a1a2e;font-size:20px;margin:0 0 16px;">Напоминание о визите 🌸</h2>
     <p style="color:#374151;font-size:15px;margin:0 0 20px;">
@@ -197,7 +198,7 @@ export function buildMasterNotifyEmail(opts: {
   clientName: string;
   services: string;
   startsAt: string | Date;
-  timezone?: string;
+  timezone?: string | null;
 }): { subject: string; html: string } {
   const subject = `Новая запись: ${opts.clientName}, ${fmtDateTime(opts.startsAt, opts.timezone)}`;
   const html = baseLayout('Новая запись', `

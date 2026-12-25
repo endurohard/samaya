@@ -940,6 +940,10 @@
           <div class="journal-layout">
             <div class="journal-main">
               <span class="counter visually-hidden" id="journalCounter">0</span>
+              <div id="journalAuditNotice" class="schedule-audit-notice" role="status" hidden></div>
+              <div id="journalUnknownCity" class="schedule-audit-notice" hidden></div>
+              <div id="journalPastConfirmed" class="schedule-audit-notice" hidden></div>
+              <div id="journalShiftConflicts" class="schedule-audit-notice" hidden></div>
               <div id="journalCalendar" class="cal-container"></div>
               <div id="journalMonthCalendar" class="journal-month-grid" hidden aria-label="Календарь месяца"></div>
 
@@ -1082,6 +1086,14 @@
             <button class="btn-primary btn-sm" id="schSave" type="button">Сохранить</button>
           </div>
           <div class="journal-city-controls"><label for="schCity">Город графика</label><select id="schCity"><option value="">Все города</option><option>Москва</option><option>Каспийск</option></select></div>
+          <div id="schAuditNotice" class="schedule-audit-notice" role="status" hidden></div>
+          <div id="schSaveErrors" class="schedule-audit-notice" role="status" hidden></div>
+          <details id="schHistory" class="schedule-audit-notice">
+            <summary>История смен</summary>
+            <label for="schHistoryMaster">Сотрудник</label>
+            <select id="schHistoryMaster"><option value="">Выберите сотрудника</option></select>
+            <div id="schHistoryResults" role="status"></div>
+          </details>
           <div class="schedule-layout">
             <div class="schedule-main">
               <div id="schGrid" class="schedule-hgrid"></div>

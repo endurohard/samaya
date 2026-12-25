@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import * as bookingUI from '../src/modules/booking-ui.js';
 const app = readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
 function fn(name, end) { return app.slice(app.indexOf(`  function ${name}(`), app.indexOf(end, app.indexOf(`  function ${name}(`))); }
-const bodyCode = fn('buildBookingBody', '\n  // Отправка формы');
+const bodyCode = 'const journalClock = null;\n' + fn('bookingStartTimestamp', '\n  // Отправка формы');
 function bookingBody(city) {
  const context = { FormData: class { get(k) { return {master_id:'m',client_phone:'+79990000000'}[k]; } }, els:{addBookingForm:{}}, bookingStartLocal:()=> '2026-12-10T10:00',getBookingClientName:()=>'', svcRows:[{service_id:'s',price:100,duration:60}], cachedServices:[{id:'s',price:100,duration_minutes:60}], bookingDiscountSum:()=>0, selectedBookingColor:null, editingBookingId:'b', document:{getElementById:()=>({value:city})} };
  return vm.runInNewContext(bodyCode+'\nbuildBookingBody()',context).body;
@@ -46,8 +46,8 @@ test('keep графика сохраняет город, явное очищен
   // Смена города с одного известного на другой требует предварительной очистки на сервере.
   const city = selected === 'Москва' ? null : 'Каспийск';
   const days=new Map([['2026-12-10',{city,saved:true,expected:{city,is_day_off:false}}]]);
-  const ctx={schSaving:false,scheduleCity:'',schSelected:new Set(['m|2026-12-10']),scheduleByMaster:new Map([['m',days]]),document:{getElementById:()=>({value:selected})},renderSchedule(){},saveSchedule(){},schLastPick:null};
-  vm.runInNewContext(fn('schApplyToSelection',"\n  document.getElementById('schSelClear')")+"\nschApplyToSelection({start_time:'10:00',end_time:'20:00'});",ctx);
+  const ctx={schSaving:false,scheduleCity:'',scheduleLoadErrors:new Set(),schSelected:new Set(['m|2026-12-10']),scheduleByMaster:new Map([['m',days]]),document:{getElementById:()=>({value:selected})},renderSchedule(){},saveSchedule(){},schLastPick:null};
+  vm.runInNewContext(fn('schDayEditable','\n  function refreshSchHistoryStaff')+fn('schApplyToSelection',"\n  document.getElementById('schSelClear')")+"\nschApplyToSelection({start_time:'10:00',end_time:'20:00'});",ctx);
   assert.equal(days.get('2026-12-10').city,expected);
  }
 });

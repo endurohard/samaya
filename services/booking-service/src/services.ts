@@ -96,6 +96,14 @@ function companyOffsetMinutes(): number {
   return sign * (Number(m[2]) * 60 + Number(m[3]));
 }
 
+// Старые Node не принимают '+05:30' как имя зоны: сдвигаем дату и печатаем в UTC.
+export function formatCompanyDateTime(instant: Date | string, tz: string | null, options: Intl.DateTimeFormatOptions): string {
+  const date = new Date(instant);
+  return tz
+    ? date.toLocaleString('ru-RU', { ...options, timeZone: tz })
+    : new Date(date.getTime() + companyOffsetMinutes() * 60_000).toLocaleString('ru-RU', { ...options, timeZone: 'UTC' });
+}
+
 // Локальная (в TZ компании) дата YYYY-MM-DD для момента времени.
 export function companyLocalDate(instant: Date, tz?: string | null): string {
   if (tz) return zonedLocalDate(instant, tz);
@@ -109,10 +117,19 @@ export async function getCompanyTimezone(
   companyId: string,
 ): Promise<string | null> {
   const { rows } = await client.query<{ timezone: string | null }>(
-    `SELECT timezone FROM salons.company_profile WHERE company_id = $1`,
+    `SELECT salons.pg_company_timezone(timezone) AS timezone FROM salons.company_profile WHERE company_id = $1`,
     [companyId],
   );
-  return rows[0]?.timezone ?? null;
+  const timezone = rows[0]?.timezone;
+  if (!timezone) return null;
+  // PostgreSQL принимает также некоторые сокращения и POSIX-зоны, которых нет в Intl.
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: timezone });
+    return timezone;
+  } catch (e) {
+    if (e instanceof RangeError) return null;
+    throw e;
+  }
 }
 
 /**
@@ -128,7 +145,7 @@ export async function assertBookingWithinSchedule(
   startsAt: Date,
   endsAt: Date,
   city?: string | null,
-  options: { allowPast?: boolean } = {},
+  options: { allowPast?: boolean; timezone?: string | null } = {},
 ): Promise<string | null> {
   if (!Number.isFinite(startsAt.getTime()) || !Number.isFinite(endsAt.getTime()) || endsAt <= startsAt) {
     throw new HttpError(400, 'некорректная длительность записи', 'BAD_RANGE');
@@ -136,7 +153,7 @@ export async function assertBookingWithinSchedule(
   if (!options.allowPast && startsAt.getTime() <= Date.now()) {
     throw new HttpError(400, 'время записи в прошлом', 'PAST_TIME');
   }
-  const tz = await getCompanyTimezone(client, companyId);
+  const tz = options.timezone === undefined ? await getCompanyTimezone(client, companyId) : options.timezone;
   const workDate = companyLocalDate(startsAt, tz);
   const schedRes = await client.query(
     `SELECT start_time::text AS start_time, end_time::text AS end_time, is_day_off, city

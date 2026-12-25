@@ -12,6 +12,7 @@ try {
  for(const context of (process.env.SAMAYA_SLOT_CONTEXTS||'ambiguous,shift,explicit,unavailable').split(',')) {
   const knownCity=context==='shift'||context==='explicit';
   const page=await browser.newPage({viewport:{width,height:852},timezoneId:'Europe/Moscow',hasTouch:true,isMobile:width<768});
+  await page.clock.setFixedTime(new Date('2026-12-10T09:00:00+03:00'));
   const errors=[],writes=[],slots=[];
   let failSlots=false, slowNext=false, releaseSlow=null, slowCity=false, releaseCity=null;
   page.on('pageerror',e=>errors.push(e.message));
@@ -32,6 +33,7 @@ try {
     }
     const data=u.pathname==='/api/salons/masters'?{items:masters}
      :u.pathname==='/api/salons/services'?{items:[service]}
+     :u.pathname==='/api/bookings'?{items:[],meta:{timezone:'Europe/Moscow'}}
      :u.pathname==='/api/salons/schedule/m1'?{items:(context==='shift'?['Каспийск']:['Москва','Каспийск']).map(city=>({work_date:'2026-12-10',is_day_off:false,start_time:'09:00:00',end_time:'18:00:00',city}))}
      :['/api/bookings/slots','/api/bookings/staff-slots'].includes(u.pathname)?{items:(JSON.parse(u.searchParams.get('duration_overrides')||'{}').s1===120?['07:00']:context==='unavailable'?['08:00']:['07:00','08:00']).map(time=>({starts_at:`2026-12-10T${time}:00Z`})),meta:{timezone:'Europe/Moscow'}}:{items:[]};
     return route.fulfill({json:data});
@@ -46,7 +48,7 @@ try {
   try{
    await page.goto('http://samaya.test/#journal');
    await page.waitForFunction(()=>document.querySelector('.cal-master-col'));
-   await page.locator('#journalDate').evaluate(el=>{el.value='2026-12-10';el.dispatchEvent(new Event('change',{bubbles:true}));});
+
    if(context==='explicit')await page.locator('#journalCity').selectOption('Каспийск');
    const col=page.locator('.cal-master-col').nth(1);
    await col.tap({position:{x:40,y:61}});

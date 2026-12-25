@@ -1,6 +1,7 @@
 import { pool } from './db';
 import { config } from './config';
 import { sendMail, buildMasterNotifyEmail } from './mailer';
+import { formatCompanyDateTime, getCompanyTimezone } from './services';
 import pino from 'pino';
 
 const log = pino({ level: config.LOG_LEVEL });
@@ -20,8 +21,7 @@ export async function notifyMasterNewBooking(opts: {
         [opts.masterId],
       ),
       pool.query(
-        `SELECT COALESCE(timezone, 'Europe/Moscow') AS timezone,
-                COALESCE((settings_jsonb->'notifications'->>'notify_master_wa')::boolean, FALSE)    AS wa,
+        `SELECT COALESCE((settings_jsonb->'notifications'->>'notify_master_wa')::boolean, FALSE)    AS wa,
                 COALESCE((settings_jsonb->'notifications'->>'notify_master_email')::boolean, FALSE) AS email
          FROM salons.company_profile WHERE company_id = $1`,
         [opts.companyId],
@@ -34,19 +34,19 @@ export async function notifyMasterNewBooking(opts: {
     const settings = settingsRow.rows[0];
     if (!settings || (!settings.wa && !settings.email)) return;
 
+    const timezone = await getCompanyTimezone(pool, opts.companyId);
     const { subject, html } = buildMasterNotifyEmail({
       masterName: master.display_name,
       clientName: opts.clientName,
       services: opts.services,
       startsAt: opts.startsAt,
-      timezone: settings.timezone,
+      timezone,
     });
 
     if (settings.wa && master.phone) {
       try {
-        const d = new Date(opts.startsAt).toLocaleString('ru-RU', {
+        const d = formatCompanyDateTime(opts.startsAt, timezone, {
           day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit',
-          timeZone: settings.timezone,
         });
         const text = `📅 Новая запись!\nКлиент: ${opts.clientName}\nДата: ${d}\nУслуги: ${opts.services}`;
         await fetch(`${config.WHATSAPP_SERVICE_URL}/api/whatsapp/send`, {

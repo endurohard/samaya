@@ -65,3 +65,16 @@
   .city-legend { gap:9px; font-size:11px; }
   .city-legend small { font-size:10px; }
 }
+
+/* Метки аудита не заменяют статус и цвет записи. */
+.schedule-audit-notice:not([hidden]) { margin: 6px 12px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; }
+.schedule-audit-notice button, .schedule-audit-notice select { margin-inline-start: 6px; }
+.schedule-audit-notice summary { cursor: pointer; }
+.schedule-audit-list { padding-inline-start: 20px; max-height: 200px; overflow: auto; }
+.schedule-audit-list button { white-space: normal; text-align: start; }
+.cal-booking.has-audit { box-shadow: inset 0 2px var(--primary), var(--shadow-sm); }
+.cal-booking-audit, .sch-audit-state, .sch-audit-city { font-size: 11px; line-height: 1.15; }
+.cal-booking-audit { font-weight: 600; }
+.cal-master-hours { line-height: 1.12; }
+.sch-audit-city { color: var(--text-dim); }
+.sch-cell[aria-disabled='true'] { cursor: default; opacity: .7; }

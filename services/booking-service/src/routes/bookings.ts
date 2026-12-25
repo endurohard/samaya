@@ -6,7 +6,7 @@ import { isoDate } from '../validators';
 import { pool } from '../db';
 import { authenticate, requireRole, requirePermission, requireBookingPayment, HttpError } from '../middleware';
 import { canBackdateBooking } from '../booking-permissions';
-import { loadServiceSnapshots, assertMaster, assertMasterActor, assertNoTimeBlock, assertBookingWithinSchedule } from '../services';
+import { loadServiceSnapshots, assertMaster, assertMasterActor, assertNoTimeBlock, assertBookingWithinSchedule, getCompanyTimezone } from '../services';
 import { logBookingChange, diffFields } from '../audit';
 import { config } from '../config';
 import { sendMail, buildReviewEmail } from '../mailer';
@@ -42,14 +42,23 @@ const listSchema = z.object({
   by: z.enum(['starts', 'completed']).default('starts'),
 });
 
+const bookingListLocalDateSql = (field: 'b.starts_at' | 'b.completed_at') =>
+  `COALESCE(timezone($4::text, ${field}), timezone($5::interval, ${field}))::date`;
+
 router.get('/', async (req, res, next) => {
   try {
     const q = listSchema.parse(req.query);
-    const params: unknown[] = [req.auth!.company_id, q.from, q.to];
+    const companyId = req.auth!.company_id;
+    const profileTimezone = await getCompanyTimezone(pool, companyId);
+    const offset = config.COMPANY_TZ_OFFSET;
+    const params: unknown[] = [companyId, q.from, q.to, profileTimezone, offset];
     const dateField = q.by === 'completed' ? 'b.completed_at' : 'b.starts_at';
+    // Грубые UTC-границы используют индекс, а локальная дата проверяется
+    // отдельно: в некоторых зонах даже полночь может повториться при DST.
     let where = `b.company_id = $1
-      AND ${dateField} >= $2::date
-      AND ${dateField} < ($3::date + INTERVAL '1 day')`;
+      AND ${dateField} >= (($2::date - 1)::timestamp AT TIME ZONE 'UTC')
+      AND ${dateField} < (($3::date + 2)::timestamp AT TIME ZONE 'UTC')
+      AND ${bookingListLocalDateSql(dateField)} BETWEEN $2::date AND $3::date`;
     if (q.master_id) {
       params.push(q.master_id);
       where += ` AND b.master_id = $${params.length}`;
@@ -89,6 +98,17 @@ router.get('/', async (req, res, next) => {
               -- менялось вместе с ней, показывая деньги, которых в кассе нет.
               ${paidTotalSql} AS paid_total,
               COALESCE(m.display_name, '') AS master_name,
+              CASE
+                WHEN b.status NOT IN ('pending', 'confirmed') THEN ARRAY[]::text[]
+                WHEN s.id IS NULL THEN ARRAY['missing_shift']
+                WHEN s.is_day_off THEN ARRAY['day_off']
+                ELSE array_remove(ARRAY[
+                  CASE WHEN (b.starts_at >= salons.schedule_wall_instant(s.work_date + s.start_time, $4::text, $5::interval)
+                         AND b.ends_at <= salons.schedule_wall_instant(s.work_date + s.end_time, $4::text, $5::interval)) IS NOT TRUE
+                       THEN 'outside_shift' END,
+                  CASE WHEN b.city <> s.city THEN 'city_mismatch' END
+                ], NULL)
+              END AS schedule_conflicts,
               COALESCE(
                 (SELECT json_agg(json_build_object(
                     'service_id', bs.service_id,
@@ -101,12 +121,14 @@ router.get('/', async (req, res, next) => {
                 '[]'::json
               ) AS services
        FROM bookings.bookings b
-       LEFT JOIN salons.masters m ON m.id = b.master_id
+       LEFT JOIN salons.masters m ON m.id = b.master_id AND m.company_id = b.company_id
+       LEFT JOIN salons.master_schedules s ON s.company_id = b.company_id AND s.master_id = b.master_id
+         AND b.status IN ('pending', 'confirmed') AND s.work_date = ${bookingListLocalDateSql('b.starts_at')}
        WHERE ${where}
        ORDER BY b.starts_at${limitClause}`,
       params,
     );
-    return res.json({ items: rows });
+    return res.json({ items: rows, meta: { timezone: profileTimezone ?? offset } });
   } catch (e) { return next(e); }
 });
 

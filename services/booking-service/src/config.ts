@@ -16,7 +16,7 @@ const schema = z.object({
   DEFAULT_COMPANY_ID: z.string().uuid().optional(),
   // Часовой пояс компании для перевода (work_date, start_time/end_time) в UTC.
   // Format: '+03:00', '-05:00'. Для samaya — Europe/Moscow.
-  COMPANY_TZ_OFFSET: z.string().regex(/^[+-]\d{2}:\d{2}$/).default('+03:00'),
+  COMPANY_TZ_OFFSET: z.string().regex(/^[+-](?:[01]\d|2[0-3]):[0-5]\d$/).default('+03:00'),
   SLOT_STEP_MINUTES: z.coerce.number().int().positive().default(15),
   LOG_LEVEL: z.string().default('info'),
   WHATSAPP_SERVICE_URL: z.string().url().default('http://whatsapp-service:3008'),

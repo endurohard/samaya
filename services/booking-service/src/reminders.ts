@@ -2,6 +2,7 @@ import pino from 'pino';
 import { pool } from './db';
 import { config } from './config';
 import { sendMail, buildReminderEmail, buildBirthdayEmail } from './mailer';
+import { companyLocalDate, formatCompanyDateTime, getCompanyTimezone } from './services';
 
 const log = pino({ level: config.LOG_LEVEL });
 
@@ -23,9 +24,8 @@ interface ReminderRow {
   email_sent: boolean;
 }
 
-function fillTemplate(tpl: string, row: ReminderRow, tz: string): string {
-  const d = new Date(row.starts_at);
-  const time = d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', timeZone: tz });
+function fillTemplate(tpl: string, row: ReminderRow, tz: string | null): string {
+  const time = formatCompanyDateTime(row.starts_at, tz, { hour: '2-digit', minute: '2-digit' });
   return tpl
     .replace(/\{client_name\}/g, row.client_name || 'клиент')
     .replace(/\{master_name\}/g, row.master_name || 'мастер')
@@ -72,14 +72,12 @@ const REMINDER_QUERY = (window: string, sentAtCol: string) => `
 async function processReminders(): Promise<void> {
   const companies = await pool.query<{
     company_id: string;
-    timezone: string;
     wa_reminder: boolean;
     email_reminder: boolean;
     tpl_24h: string | null;
     tpl_2h: string | null;
   }>(
     `SELECT company_id,
-            COALESCE(timezone, 'Europe/Moscow') AS timezone,
             COALESCE((settings_jsonb->'notifications'->>'wa_reminder')::boolean, FALSE)    AS wa_reminder,
             COALESCE((settings_jsonb->'notifications'->>'email_reminder')::boolean, FALSE)  AS email_reminder,
             settings_jsonb->'notifications'->>'wa_reminder_tpl_24h' AS tpl_24h,
@@ -92,7 +90,8 @@ async function processReminders(): Promise<void> {
   if (companies.rows.length === 0) return;
 
   for (const company of companies.rows) {
-    const { company_id, timezone, wa_reminder, email_reminder, tpl_24h, tpl_2h } = company;
+    const { company_id, wa_reminder, email_reminder, tpl_24h, tpl_2h } = company;
+    const timezone = await getCompanyTimezone(pool, company_id);
 
     // ── 24h window ──
     const due24 = await pool.query<ReminderRow>(
@@ -163,7 +162,7 @@ async function processReminders(): Promise<void> {
 interface ReminderSendCfg {
   wa_reminder: boolean;
   email_reminder: boolean;
-  timezone: string;
+  timezone: string | null;
   hoursAhead: 2 | 24;
   tpl: string;
   waCol: string;
@@ -221,14 +220,12 @@ async function sendReminderRow(row: ReminderRow, cfg: ReminderSendCfg): Promise<
 async function processBirthdays(): Promise<void> {
   const companies = await pool.query<{
     company_id: string;
-    timezone: string;
     wa_birthday: boolean;
     email_birthday: boolean;
     birthday_tpl: string | null;
     salon_name: string | null;
   }>(
     `SELECT cp.company_id,
-            COALESCE(cp.timezone, 'Europe/Moscow') AS timezone,
             COALESCE((cp.settings_jsonb->'notifications'->>'birthday_wa')::boolean, FALSE)    AS wa_birthday,
             COALESCE((cp.settings_jsonb->'notifications'->>'birthday_email')::boolean, FALSE) AS email_birthday,
             cp.settings_jsonb->'notifications'->>'birthday_tpl' AS birthday_tpl,
@@ -240,10 +237,11 @@ async function processBirthdays(): Promise<void> {
   if (companies.rows.length === 0) return;
 
   for (const company of companies.rows) {
-    const { company_id, timezone, wa_birthday, email_birthday, birthday_tpl, salon_name } = company;
+    const { company_id, wa_birthday, email_birthday, birthday_tpl, salon_name } = company;
+    const timezone = await getCompanyTimezone(pool, company_id);
 
     // today in company timezone
-    const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: timezone }); // YYYY-MM-DD
+    const todayStr = companyLocalDate(new Date(), timezone);
     const [yyyy, mm, dd] = todayStr.split('-');
 
     const clients = await pool.query<{

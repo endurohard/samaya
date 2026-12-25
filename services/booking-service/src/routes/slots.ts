@@ -117,7 +117,7 @@ function createSlotsRouter(staff: boolean) {
           schedule: { start_time: sched.start_time, end_time: sched.end_time },
           // Таймзона салона — чтобы виджет показывал время слотов в TZ салона,
           // а не в TZ браузера клиента (клиент может быть в другом поясе).
-          timezone: tz,
+          timezone: tz ?? config.COMPANY_TZ_OFFSET,
           booked_count: bookRes.rows.length,
           blocked_count: blockRes.rows.length,
         },
