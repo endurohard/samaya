@@ -40,14 +40,19 @@ export async function scanLowStockBatch(after: string | null): Promise<string | 
     ), closed AS (
       UPDATE inventory.low_stock_alerts a SET resolved_at = now() FROM measured m
       WHERE a.company_id = m.company_id AND a.product_id = m.id AND a.resolved_at IS NULL
-        AND (NOT m.eligible OR m.stock_qty >= m.min_stock)
+        AND (NOT m.eligible OR m.stock_qty >= m.min_stock OR NOT EXISTS (
+          SELECT 1 FROM inventory.low_stock_config c
+          JOIN users.users u ON u.id = c.user_id AND u.company_id = c.company_id
+          WHERE c.company_id = m.company_id AND c.assignment_id = a.assignment_id
+            AND u.is_active AND u.role IN ('owner','admin','master')
+        ))
     ), created AS (
       INSERT INTO inventory.low_stock_alerts (company_id, product_id, user_id, assignment_id, product_name, unit, stock_qty, min_stock)
       SELECT m.company_id, m.id, c.user_id, c.assignment_id, m.name, m.unit, m.stock_qty, m.min_stock
       FROM measured m JOIN inventory.low_stock_config c ON c.company_id = m.company_id
       JOIN users.users u ON u.id = c.user_id AND u.company_id = c.company_id
       WHERE m.eligible AND m.stock_qty < m.min_stock AND u.is_active AND u.role IN ('owner','admin','master')
-      ON CONFLICT (company_id, product_id) WHERE resolved_at IS NULL DO NOTHING
+      ON CONFLICT (company_id, product_id, assignment_id) WHERE resolved_at IS NULL DO NOTHING
     ) SELECT id FROM page ORDER BY id`, [after, BATCH_SIZE]);
     await client.query('COMMIT');
     return rows.length === BATCH_SIZE ? rows.at(-1)!.id : null;

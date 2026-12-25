@@ -77,15 +77,15 @@ router.get('/mine', async (req, res, next) => {
   try {
     const { company_id, sub, role } = req.auth!;
     const { rows } = await pool.query(`WITH own AS (
-      SELECT c.user_id, ($1::uuid = $3::uuid AND ${connection}) AS telegram_connected
+      SELECT c.user_id, c.assignment_id, ($1::uuid = $3::uuid AND ${connection}) AS telegram_connected
       FROM inventory.low_stock_config c
       JOIN users.users u ON u.id = c.user_id AND u.company_id = c.company_id
       ${credentials}
       WHERE c.company_id = $1 AND u.id = $2 AND ${employee} AND u.role = $4
     ), inbox AS (
       SELECT a.id, a.product_name, a.unit, a.stock_qty::float8 AS stock_qty, a.min_stock::float8 AS min_stock, a.created_at
-      FROM inventory.low_stock_alerts a JOIN own o ON o.user_id = a.user_id
-      WHERE a.company_id = $1 ORDER BY a.created_at DESC, a.id DESC LIMIT 100
+      FROM inventory.low_stock_alerts a JOIN own o ON o.user_id = a.user_id AND o.assignment_id = a.assignment_id
+      WHERE a.company_id = $1 AND a.resolved_at IS NULL ORDER BY a.created_at DESC, a.id DESC LIMIT 100
     ) SELECT EXISTS (SELECT 1 FROM own) AS assigned,
       COALESCE((SELECT telegram_connected FROM own), false) AS telegram_connected,
       COALESCE((SELECT json_agg(i ORDER BY i.created_at DESC, i.id DESC) FROM inbox i), '[]'::json) AS items`,

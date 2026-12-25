@@ -15,7 +15,8 @@ export async function runReceiptBrowser({db,token,base,product}) {
    if(u.hostname!=='localhost')return route.abort();
    if(u.pathname.startsWith('/api/')) {
     requests.push({method:req.method(),path:u.pathname,body:req.postData()});
-    if(u.pathname.startsWith('/api/inventory/')&&!u.pathname.endsWith('/tech-cards')) {
+    // Реальные маршруты накладных и списания; личный кабинет проверяется отдельным набором с миграцией 098.
+    if(u.pathname.startsWith('/api/inventory/')&&!u.pathname.endsWith('/tech-cards')&&!u.pathname.startsWith('/api/inventory/low-stock/')) {
      const response=await fetch(base+u.pathname+u.search,{method:req.method(),headers:{authorization:'Bearer '+token,'content-type':'application/json'},...(req.postData()?{body:req.postData()}: {})});
      const responseBody=await response.text();
      if(dropPost&&req.method()==='POST'&&u.pathname==='/api/inventory/receipts'){dropPost=false;return route.abort('failed');}

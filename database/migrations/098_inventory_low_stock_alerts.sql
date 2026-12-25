@@ -32,7 +32,7 @@ CREATE TABLE inventory.low_stock_alerts (
 );
 
 CREATE UNIQUE INDEX low_stock_alert_open
-  ON inventory.low_stock_alerts(company_id, product_id) WHERE resolved_at IS NULL;
+  ON inventory.low_stock_alerts(company_id, product_id, assignment_id) WHERE resolved_at IS NULL;
 CREATE INDEX low_stock_alert_inbox
   ON inventory.low_stock_alerts(company_id, user_id, created_at DESC, id DESC);
 CREATE INDEX low_stock_alert_pending

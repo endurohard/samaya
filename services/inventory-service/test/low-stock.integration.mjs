@@ -190,11 +190,12 @@ try {
   await db.query(`UPDATE inventory.stock_lots SET qty_remaining=3 WHERE id=$1`, [lot]);
   await scanLowStockBatch(null);
   assert.ok((await db.query(`SELECT resolved_at FROM inventory.low_stock_alerts WHERE id=$1`, [first[0].id])).rows[0].resolved_at);
+  assert.deepEqual((await mine()).data.items, [], 'Пополнение гасит предупреждение в личном кабинете');
   await db.query(`UPDATE inventory.stock_lots SET qty_remaining=2 WHERE id=$1`, [lot]);
   await scanLowStockBatch(null);
   await send();
   assert.equal(sends.length, 2);
-  assert.equal((await mine()).data.items.length, 2);
+  assert.equal((await mine()).data.items.length, 1);
   assert.notEqual((await mine()).data.items[0].id, first[0].id);
   console.log('PASS склад: остаток по партиям, строгий порог, фильтрация, нет дублей, повтор после пополнения и только личный чат');
 
@@ -206,7 +207,7 @@ try {
   await send();
   assert.equal(sends.length, 3, 'Не повторяем попытку после ошибки транспорта');
   const allFirstEmployee = (await mine()).data.items;
-  assert.equal(allFirstEmployee.length, 3);
+  assert.equal(allFirstEmployee.length, 1);
   const { rows: [failure] } = await db.query(`SELECT telegram_attempted_at, telegram_sent_at FROM inventory.low_stock_alerts WHERE id=$1`, [allFirstEmployee[0].id]);
   assert.ok(failure.telegram_attempted_at);
   assert.equal(failure.telegram_sent_at, null);
@@ -229,12 +230,19 @@ try {
   assert.equal(sends.length, 3, 'Нельзя переслать уведомление, созданное для прошлого назначения');
   assert.deepEqual((await mine(admin, 'admin')).data.items, []);
   assert.equal((await db.query(`SELECT telegram_attempted_at FROM inventory.low_stock_alerts WHERE id=$1`, [noLeak])).rows[0].telegram_attempted_at, null);
+  await scanLowStockBatch(null);
+  const reassigned = (await mine(admin, 'admin')).data.items;
+  assert.equal(reassigned.length, 1, 'Новый ответственный видит текущую нехватку без искусственного пополнения');
+  assert.notEqual(reassigned[0].id, noLeak);
+  await send();
+  assert.equal(sends.length, 4);
+  assert.equal(sends.at(-1).chat_id, '654321');
 
   await replenish();
   await spend();
   await db.query(`UPDATE users.users SET is_active=false WHERE id=$1`, [admin]);
   await send();
-  assert.equal(sends.length, 3, 'Неактивный сотрудник не получает уведомление');
+  assert.equal(sends.length, 4, 'Неактивный сотрудник не получает уведомление');
   assert.deepEqual((await mine(admin, 'admin')).data, empty);
   assert.equal((await call('POST', 'low-stock/link', admin, 'admin')).status, 403);
   console.log('PASS доставка: сбой не теряет CRM и не дублирует DM; ротация токена, переназначение и деактивация закрывают отправку');
