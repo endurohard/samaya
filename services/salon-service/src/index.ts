@@ -6,6 +6,7 @@ import { config } from './config';
 import { pool } from './db';
 import { errorHandler, authenticate, requirePermission } from './middleware';
 import { startTelegramPolling } from './ai/telegram-replies';
+import { startLowStockDelivery } from './ai/low-stock-delivery';
 import type { Request, Response, NextFunction } from 'express';
 import categoriesRoutes from './routes/categories';
 import servicesRoutes from './routes/services';
@@ -73,6 +74,7 @@ app.use('/api/salons/ai', aiRoutes);
 
 app.use(errorHandler);
 
+const stopLowStockDelivery = startLowStockDelivery(config.DEFAULT_COMPANY_ID ?? '');
 const server = app.listen(config.PORT, () => {
   log.info({ port: config.PORT, env: config.NODE_ENV }, 'salon-service listening');
   // Ответы менеджеров из Telegram. Читатель очереди getUpdates должен быть
@@ -82,7 +84,9 @@ const server = app.listen(config.PORT, () => {
 
 const shutdown = (signal: string) => {
   log.info({ signal }, 'shutting down');
+  const lowStockStopped = stopLowStockDelivery();
   server.close(async () => {
+    await lowStockStopped;
     await pool.end();
     process.exit(0);
   });

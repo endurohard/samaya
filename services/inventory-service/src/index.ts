@@ -11,9 +11,11 @@ import warehousesRoutes from './routes/warehouses';
 import receiptsRoutes from './routes/receipts';
 import stockRoutes from './routes/stock';
 import techCardsRoutes from './routes/tech-cards';
+import lowStockRoutes from './routes/low-stock';
 import { startConsumeWorker } from './worker';
+import { startLowStockWorker } from './low-stock-worker';
 
-const log = pino({ level: config.LOG_LEVEL });
+const log = pino({ level: config.LOG_LEVEL, redact: ['req.headers.authorization'] });
 
 const app = express();
 app.set('trust proxy', true);
@@ -29,6 +31,9 @@ app.get('/health', async (_req, res) => {
     return res.status(500).json({ ok: false });
   }
 });
+
+// Личный ящик проверяет назначение, а не выдаёт доступ к остальному складу.
+app.use('/api/inventory/low-stock', lowStockRoutes);
 
 // RBAC (фаза 2): просмотр — inventory.view, изменения — inventory.manage. owner всегда.
 app.use('/api/inventory', authenticate, (req, res, next) => {
@@ -50,11 +55,14 @@ const server = app.listen(config.PORT, () => {
 });
 
 const workerHandle = startConsumeWorker(log);
+const stopLowStockWorker = startLowStockWorker(log);
 
 const shutdown = (signal: string) => {
   log.info({ signal }, 'shutting down');
   if (workerHandle) clearInterval(workerHandle);
+  const lowStockStopped = stopLowStockWorker();
   server.close(async () => {
+    await lowStockStopped;
     await pool.end();
     process.exit(0);
   });

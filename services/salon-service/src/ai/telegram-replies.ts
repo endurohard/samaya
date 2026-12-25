@@ -16,6 +16,7 @@
 import { pool } from '../db';
 import { tgDispatcher, telegramTarget } from './telegram';
 import { telegramManualProof, type TelegramManualIntent } from './telegram-manual-proof';
+import { interceptStockLink } from './telegram-low-stock';
 
 const COMPANY_ID = process.env.DEFAULT_COMPANY_ID || '';
 const IG_URL = process.env.INSTAGRAM_SERVICE_URL || 'http://instagram-service:3010';
@@ -227,7 +228,7 @@ async function note(tok: string, chatId: string, messageId: number, text: string
   } catch { /* подтверждение — не повод ронять цикл */ }
 }
 
-async function tick(): Promise<void> {
+export async function pollTelegramUpdatesOnce(): Promise<void> {
   const tok = await token();
   if (!tok) return;
 
@@ -253,6 +254,8 @@ async function tick(): Promise<void> {
     // поэтому кнопка «Определить» в админке берёт данные отсюда. Иначе
     // новые темы не появлялись бы в списке никогда.
     const any = u.message || u.channel_post || u.my_chat_member || u.chat_member;
+    // Команда привязки — не реплай клиенту. Даже отклонённый код не пишем в telegram_seen.
+    if (await interceptStockLink(COMPANY_ID, tok, any, Boolean(u.message))) continue;
     if (any?.chat) {
       const threadId = any.is_topic_message ? (any.message_thread_id ?? 0) : 0;
       await pool.query(
@@ -360,6 +363,6 @@ export function startTelegramPolling(): void {
   if (timer) return;
   // 5 секунд: менеджер ждёт отправки сразу, а запрос дешёвый — очередь
   // пуста почти всегда.
-  timer = setInterval(() => { void tick().catch(() => {}); }, 5000);
+  timer = setInterval(() => { void pollTelegramUpdatesOnce().catch(() => {}); }, 5000);
   console.log('[tg] опрос ответов менеджеров запущен');
 }
