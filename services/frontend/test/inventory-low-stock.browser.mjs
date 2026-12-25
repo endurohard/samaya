@@ -11,6 +11,7 @@ const api = '/api/inventory/low-stock/';
 const recipient = '11111111-1111-4111-8111-111111111111';
 const other = '22222222-2222-4222-8222-222222222222';
 const people = [{ id: recipient, name: 'Тестовый ответственный' }, { id: other, name: 'Другой сотрудник' }];
+const fixtureVersion = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 const item = { id: 'notice-1', product_name: 'Тестовые простыни', unit: 'шт', stock_qty: '2.5', min_stock: '4', created_at: '2026-12-25T10:00:00Z' };
 const mine = { items: [item], assigned: true, telegram_connected: false };
 const command = '/warehouse_link fixture-code';
@@ -77,7 +78,8 @@ test('Менеджер назначает, меняет и снимает отв
       writes.push(req.postDataJSON());
       selected = writes.at(-1).user_id;
     }
-    return route.fulfill({ json: { user_id: selected, employee_options: people, telegram_connected: selected === other } });
+    return route.fulfill({ json: { user_id: selected, assignment_id: writes.length ? fixtureVersion(writes.length) : null,
+      employee_options: people, telegram_connected: selected === other } });
   });
   const select = page.getByLabel('Ответственный сотрудник');
   await select.waitFor({ timeout: 3000 });
@@ -89,7 +91,48 @@ test('Менеджер назначает, меняет и снимает отв
     await card.getByText(status, { exact: true }).waitFor();
     await card.getByText('Настройка сохранена.', { exact: true }).waitFor();
   }
-  assert.deepEqual(writes, [{ user_id: recipient }, { user_id: other }, { user_id: null }]);
+  assert.deepEqual(writes, [{ user_id: recipient, expected_assignment_id: null },
+    { user_id: other, expected_assignment_id: fixtureVersion(1) }, { user_id: null, expected_assignment_id: fixtureVersion(2) }]);
+});
+
+test('Конфликт назначения перечитывает версию и не повторяет старый PUT', async t => {
+  const firstVersion = '33333333-3333-4333-8333-333333333333';
+  const secondVersion = '44444444-4444-4444-8444-444444444444';
+  const lastVersion = '55555555-5555-4555-8555-555555555555';
+  let version = firstVersion;
+  let selected = null;
+  const writes = [];
+  let reads = 0;
+  const { page } = await fixture(t, accounts.manager, 'inventory', (path, req, route) => {
+    if (path === 'mine') return route.fulfill({ json: unassigned });
+    assert.equal(path, 'config');
+    if (req.method() === 'PUT') {
+      writes.push(req.postDataJSON());
+      if (writes.length === 1) {
+        version = secondVersion;
+        selected = other;
+        return route.fulfill({ status: 409, json: { code: 'ASSIGNMENT_CHANGED' } });
+      }
+      version = lastVersion;
+      selected = writes.at(-1).user_id;
+    } else ++reads;
+    return route.fulfill({ json: { assignment_id: version, user_id: selected, employee_options: people, telegram_connected: false } });
+  });
+  const select = page.getByLabel('Ответственный сотрудник');
+  const save = page.locator('#inventoryLowStockSave');
+  await select.selectOption(recipient);
+  await save.click();
+  await page.waitForFunction(() => document.getElementById('apiLog').textContent.includes('409'));
+  assert.deepEqual(writes, [{ user_id: recipient, expected_assignment_id: firstVersion }]);
+  await page.waitForFunction(expected => document.getElementById('inventoryLowStockUser').value === expected, other);
+  assert.equal(await save.isDisabled(), true);
+  assert.match(await page.locator('#inventoryLowStockMessage').textContent(), /назначение изменилось/i);
+  assert.equal(reads, 2);
+  assert.equal(writes.length, 1);
+  await select.selectOption(recipient);
+  await save.click();
+  await page.getByText('Настройка сохранена.', { exact: true }).waitFor();
+  assert.deepEqual(writes[1], { user_id: recipient, expected_assignment_id: secondVersion });
 });
 
 test('Ответственный без склада видит порог и подключает Telegram в личном кабинете', async t => {
@@ -194,7 +237,8 @@ test('Открытая форма не отправляет PUT после по�
     if (path === 'mine') return route.fulfill({ json: unassigned });
     assert.equal(path, 'config');
     if (req.method() === 'PUT') writes.push(req.postDataJSON());
-    return route.fulfill({ json: { user_id: writes.at(-1)?.user_id ?? null, employee_options: people, telegram_connected: false } });
+    return route.fulfill({ json: { user_id: writes.at(-1)?.user_id ?? null, assignment_id: writes.length ? fixtureVersion(writes.length) : null,
+      employee_options: people, telegram_connected: false } });
   }, { suppressSessionEvents: true });
   const select = page.getByLabel('Ответственный сотрудник');
   const save = page.locator('#inventoryLowStockConfig').getByRole('button', { name: 'Сохранить' });
@@ -207,7 +251,7 @@ test('Открытая форма не отправляет PUT после по�
   await select.selectOption(other);
   await save.click();
   await page.getByText('Настройка сохранена.', { exact: true }).waitFor();
-  assert.deepEqual(writes, [{ user_id: other }]);
+  assert.deepEqual(writes, [{ user_id: other, expected_assignment_id: null }]);
 });
 
 test('Telegram без имени бота: inline-ошибка и команда при повторе', async t => {

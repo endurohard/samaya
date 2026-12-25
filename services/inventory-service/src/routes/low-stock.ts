@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { Router } from 'express';
+import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import { config } from '../config';
 import { pool } from '../db';
@@ -7,7 +8,7 @@ import { authenticate, HttpError, requirePermission, requireRole } from '../midd
 
 const router = Router();
 const uuid = z.string().uuid();
-const assignment = z.object({ user_id: uuid.nullable() }).strict();
+const assignment = z.object({ user_id: uuid.nullable(), expected_assignment_id: uuid.nullable() }).strict();
 const adminOnly = requireRole(['owner', 'admin']);
 const employee = `u.is_active AND u.role IN ('owner','admin','master')`;
 // Только бот из существующего polling обслуживает привязку. Хеш привязывает чат к этому токену, не выдавая токен из API.
@@ -23,21 +24,25 @@ router.use(authenticate, (req, res, next) => {
   next();
 });
 
-async function checkAdmin(companyId: string, userId: string, role: string) {
-  const r = await pool.query(`SELECT 1 FROM users.users u
-    WHERE u.company_id = $1 AND u.id = $2 AND u.role = $3 AND u.is_active`, [companyId, userId, role]);
+async function checkAdmin(companyId: string, userId: string, role: string, db: Pool | PoolClient = pool) {
+  const r = await db.query(`SELECT 1 FROM users.users u
+    WHERE u.company_id = $1 AND u.id = $2 AND u.role = $3 AND u.is_active
+    ${db === pool ? '' : 'FOR SHARE'}`, [companyId, userId, role]);
   if (!r.rowCount) throw new HttpError(403, 'Управлять уведомлениями может действующий владелец или администратор');
 }
 
-async function configResponse(companyId: string) {
-  const { rows } = await pool.query(`WITH options AS (
+async function configResponse(companyId: string, db: Pool | PoolClient = pool) {
+  const { rows } = await db.query(`WITH options AS (
     SELECT u.id, COALESCE(NULLIF(btrim(u.full_name), ''), u.email::text, u.phone) AS name
     FROM users.users u WHERE u.company_id = $1 AND ${employee}
   ), current_assignment AS (
-    SELECT c.user_id, ($1::uuid = $2::uuid AND ${connection}) AS telegram_connected
-    FROM inventory.low_stock_config c JOIN options o ON o.id = c.user_id
+    SELECT assigned.id AS user_id, c.assignment_id, (o.id IS NOT NULL AND $1::uuid = $2::uuid AND ${connection}) AS telegram_connected
+    FROM inventory.low_stock_config c
+    LEFT JOIN users.users assigned ON assigned.id = c.user_id AND assigned.company_id = c.company_id
+    LEFT JOIN options o ON o.id = c.user_id
     ${credentials} WHERE c.company_id = $1
   ) SELECT (SELECT user_id FROM current_assignment) AS user_id,
+    (SELECT assignment_id FROM current_assignment) AS assignment_id,
     COALESCE((SELECT json_agg(o ORDER BY o.name, o.id) FROM options o), '[]'::json) AS employee_options,
     COALESCE((SELECT telegram_connected FROM current_assignment), false) AS telegram_connected`,
   [companyId, config.DEFAULT_COMPANY_ID ?? null]);
@@ -53,24 +58,49 @@ router.get('/config', adminOnly, requirePermission('inventory.view'), async (req
 });
 
 router.put('/config', adminOnly, requirePermission('inventory.manage'), async (req, res, next) => {
+  let client: PoolClient | undefined;
   try {
     const { company_id, sub, role } = req.auth!;
-    await checkAdmin(company_id, sub, role);
-    const { user_id } = assignment.parse(req.body);
-    const { rows } = await pool.query(`WITH recipient AS (
-      SELECT u.id FROM users.users u WHERE u.company_id = $1 AND u.id = $2 AND ${employee}
-    ), saved AS (
-      INSERT INTO inventory.low_stock_config AS c (company_id, user_id)
-      SELECT $1::uuid, $2::uuid WHERE $2::uuid IS NULL OR EXISTS (SELECT 1 FROM recipient)
-      ON CONFLICT (company_id) DO UPDATE SET user_id = EXCLUDED.user_id, assignment_id = uuid_generate_v4(),
-        telegram_chat_id = NULL, telegram_bot_hash = NULL, link_hash = NULL, link_bot_hash = NULL, link_expires_at = NULL
-      WHERE c.user_id IS DISTINCT FROM EXCLUDED.user_id
-    ) SELECT $2::uuid IS NULL OR EXISTS (SELECT 1 FROM recipient) AS allowed`, [company_id, user_id]);
+    client = await pool.connect();
+    await client.query('BEGIN');
+    await checkAdmin(company_id, sub, role, client);
+    const { user_id, expected_assignment_id } = assignment.parse(req.body);
+    // NULL ожидает отсутствие строки; снятое назначение остаётся строкой с новой версией.
+    // UPDATE сверяет версию под блокировкой; повтор не сбрасывает привязку и не перезаписывает другого сотрудника.
+    const { rows } = await client.query(`WITH recipient AS (
+      SELECT u.id FROM users.users u WHERE u.company_id = $1 AND u.id = $2 AND ${employee} FOR SHARE
+    ), requested AS (
+      SELECT $1::uuid AS company_id, $2::uuid AS user_id, $3::uuid AS expected,
+        ($2::uuid IS NULL OR EXISTS (SELECT 1 FROM recipient)) AS allowed
+    ), added AS (
+      INSERT INTO inventory.low_stock_config (company_id, user_id)
+      SELECT company_id, user_id FROM requested WHERE expected IS NULL AND allowed
+      ON CONFLICT (company_id) DO NOTHING RETURNING company_id
+    ), updated AS (
+      UPDATE inventory.low_stock_config c SET user_id = r.user_id,
+        assignment_id = CASE WHEN c.user_id IS DISTINCT FROM r.user_id THEN uuid_generate_v4() ELSE c.assignment_id END,
+        telegram_chat_id = CASE WHEN c.user_id IS NOT DISTINCT FROM r.user_id THEN c.telegram_chat_id END,
+        telegram_bot_hash = CASE WHEN c.user_id IS NOT DISTINCT FROM r.user_id THEN c.telegram_bot_hash END,
+        link_hash = CASE WHEN c.user_id IS NOT DISTINCT FROM r.user_id THEN c.link_hash END,
+        link_bot_hash = CASE WHEN c.user_id IS NOT DISTINCT FROM r.user_id THEN c.link_bot_hash END,
+        link_expires_at = CASE WHEN c.user_id IS NOT DISTINCT FROM r.user_id THEN c.link_expires_at END
+      FROM requested r WHERE c.company_id = r.company_id AND c.assignment_id = r.expected AND r.allowed
+      RETURNING c.company_id
+    ) SELECT allowed, (EXISTS (SELECT 1 FROM added) OR EXISTS (SELECT 1 FROM updated)) AS saved
+      FROM requested`, [company_id, user_id, expected_assignment_id]);
     if (!rows[0].allowed) {
       throw new HttpError(400, 'Выберите действующего сотрудника своей организации', 'INVALID_EMPLOYEE');
     }
-    res.json(await configResponse(company_id));
-  } catch (e) { next(e); }
+    if (!rows[0].saved) {
+      throw new HttpError(409, 'Назначение изменилось. Проверьте нового ответственного перед сохранением.', 'ASSIGNMENT_CHANGED');
+    }
+    const data = await configResponse(company_id, client);
+    await client.query('COMMIT');
+    res.json(data);
+  } catch (e) {
+    if (client) await client.query('ROLLBACK');
+    next(e);
+  } finally { client?.release(); }
 });
 
 router.get('/mine', async (req, res, next) => {

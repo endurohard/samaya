@@ -1,5 +1,6 @@
 import type { Logger } from 'pino';
 import { pool } from './db';
+import { lockStockProducts } from './stock-episodes';
 import { config } from './config';
 
 /**
@@ -157,6 +158,7 @@ async function processEvent(client: import('pg').PoolClient, eventId: string, lo
       }
     }
 
+    await lockStockProducts(client, [...qtyByProduct.keys()], ev.company_id);
     for (const [productId, qty] of qtyByProduct) {
       const remaining = await consumeFifo(
         client,

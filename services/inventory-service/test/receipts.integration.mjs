@@ -28,7 +28,7 @@ async function counts() {
 }
 try {
  await db.query('DROP SCHEMA IF EXISTS inventory CASCADE; CREATE SCHEMA inventory; CREATE EXTENSION IF NOT EXISTS "uuid-ossp"');
- for (const name of ['004_inventory.sql','010_inventory_tracking_mode.sql']) await db.query(await readFile(new URL('../../../database/migrations/'+name,import.meta.url),'utf8'));
+ for (const name of ['004_inventory.sql','010_inventory_tracking_mode.sql','098_inventory_low_stock_alerts.sql']) await db.query(await readFile(new URL('../../../database/migrations/'+name,import.meta.url),'utf8'));
  await db.query('INSERT INTO inventory.warehouses(id,company_id,name,is_default) VALUES($1,$2,\'Test\',true),($3,$4,\'Other\',true)',[warehouse,company,foreignWarehouse,other]);
  await db.query('INSERT INTO inventory.products(id,company_id,name) VALUES($1,$2,\'Test\'),($3,$4,\'Other\')',[product,company,foreignProduct,other]);
  await db.query('INSERT INTO inventory.suppliers(id,company_id,name) VALUES($1,$2,\'Other\')',[foreignSupplier,other]);

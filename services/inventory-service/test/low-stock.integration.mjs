@@ -36,7 +36,8 @@ async function call(method, path, user, role, permissions, body, tenant = compan
   return { status: res.status, data: res.headers.get('content-type')?.includes('json') ? await res.json() : null };
 }
 const cfg = (user = owner, role = 'owner', perms) => call('GET', 'low-stock/config', user, role, perms);
-const assign = user_id => call('PUT', 'low-stock/config', owner, 'owner', undefined, { user_id });
+const assign = async user_id => call('PUT', 'low-stock/config', owner, 'owner', undefined,
+  { user_id, expected_assignment_id: (await cfg()).data.assignment_id });
 const mine = (user = employee, role = 'master', tenant = company) => call('GET', 'low-stock/mine', user, role, undefined, undefined, tenant);
 const link = (user = employee) => call('POST', 'low-stock/link', user, 'master');
 const empty = { items: [], assigned: false, telegram_connected: false };
@@ -95,7 +96,8 @@ try {
   assert.deepEqual(await mine(), { status: 200, data: empty });
   assert.equal((await link()).status, 403);
   for (const user of [patient, inactive, stranger]) assert.equal((await assign(user)).status, 400);
-  const assigned = await call('PUT', 'low-stock/config', admin, 'admin', { 'inventory.manage': true }, { user_id: employee });
+  const assigned = await call('PUT', 'low-stock/config', admin, 'admin', { 'inventory.manage': true },
+    { user_id: employee, expected_assignment_id: start.data.assignment_id });
   assert.equal(assigned.status, 200);
   assert.equal(assigned.data.user_id, employee);
   assert.deepEqual((await cfg()).data, assigned.data);

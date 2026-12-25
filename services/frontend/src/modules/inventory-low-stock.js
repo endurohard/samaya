@@ -1,6 +1,9 @@
 const ROOT = '/api/inventory/low-stock';
 const amountFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 12 });
 const alertDateFormat = new Intl.DateTimeFormat('ru-RU', { dateStyle: 'medium', timeStyle: 'short' });
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isConfig = data => Array.isArray(data?.employee_options)
+  && (data.assignment_id === null ? data.user_id === null : typeof data.assignment_id === 'string' && uuid.test(data.assignment_id));
 
 function quantity(value, unit) {
   const amount = value == null || value === '' || !Number.isFinite(Number(value)) ? '—' : amountFormat.format(Number(value));
@@ -127,7 +130,7 @@ export function createInventoryLowStock({ apiCall, identity, isInventoryOpen, op
     syncSave(s);
   }
 
-  async function loadConfig(s = scope) {
+  async function loadConfig(s = scope, notice = '') {
     if (!canEdit(s) || s.configBusy || !isInventoryOpen()) return;
     s.configBusy = true;
     s.config = null;
@@ -138,12 +141,12 @@ export function createInventoryLowStock({ apiCall, identity, isInventoryOpen, op
     if (!current(s)) return;
     s.configBusy = false;
     if (!canEdit(s) || result.status === 401 || result.status === 403) { clearConfig(); return; }
-    if (!result.ok || !Array.isArray(result.data?.employee_options)) {
-      message.textContent = 'Не удалось загрузить настройку уведомлений.';
+    if (!result.ok || !isConfig(result.data)) {
+      message.textContent = `${notice ? `${notice} ` : ''}Не удалось загрузить настройку уведомлений.`;
       retry.hidden = false;
       return;
     }
-    message.textContent = '';
+    message.textContent = notice;
     renderConfig(s, result.data);
   }
 
@@ -167,10 +170,11 @@ export function createInventoryLowStock({ apiCall, identity, isInventoryOpen, op
     if (!canEdit(s) || !isInventoryOpen() || !s.config || s.configBusy) { sync(); return; }
     const user_id = select.value || null;
     if (user_id === s.config.user_id || (user_id && !s.config.employee_options.some(employee => employee.id === user_id))) return;
+    const expected_assignment_id = s.config.assignment_id;
     s.configBusy = true;
     save.disabled = select.disabled = true;
     message.textContent = 'Сохранение…';
-    const result = await apiCall('PUT', `${ROOT}/config`, { user_id }, s.session);
+    const result = await apiCall('PUT', `${ROOT}/config`, { user_id, expected_assignment_id }, s.session);
     if (!current(s)) return;
     s.configBusy = false;
     if (!canEdit(s) || result.status === 401 || result.status === 403) {
@@ -178,11 +182,14 @@ export function createInventoryLowStock({ apiCall, identity, isInventoryOpen, op
       clearConfig();
       return;
     }
-    if (!result.ok || result.data?.user_id !== user_id || !Array.isArray(result.data.employee_options)) {
-      message.textContent = 'Не удалось подтвердить сохранение. Можно повторить или загрузить настройку заново.';
-      retry.hidden = false;
-      select.disabled = false;
-      syncSave(s);
+    if (!result.ok || !isConfig(result.data) || result.data.user_id !== user_id
+        || result.data.assignment_id === null || result.data.assignment_id === expected_assignment_id) {
+      // Не заменяем версию под старым выбором: новое сохранение — только после GET и явного выбора.
+      s.config = null;
+      await loadConfig(s, result.status === 409
+        ? 'Назначение изменилось. Проверьте нового ответственного перед сохранением.'
+        : 'Не удалось подтвердить сохранение. Проверьте текущее назначение.');
+      if (current(s)) void loadMine(s);
       return;
     }
     retry.hidden = true;

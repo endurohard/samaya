@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { isoDate } from '../validators';
 import { pool } from '../db';
+import { closeReplenishedEpisodes, lockStockProducts } from '../stock-episodes';
 import { authenticate, requireRole, HttpError } from '../middleware';
 
 const router = Router();
@@ -100,11 +101,8 @@ router.post('/', requireRole(['owner', 'admin']), async (req, res, next) => {
 
     // Проверка product_ids принадлежат компании
     const productIds = input.items.map((i) => i.product_id);
-    const productsRes = await client.query(
-      `SELECT id FROM inventory.products WHERE company_id = $1 AND id = ANY($2::uuid[])`,
-      [companyId, productIds],
-    );
-    if (productsRes.rows.length !== new Set(productIds).size) {
+    const lockedProducts = await lockStockProducts(client, productIds, companyId);
+    if (lockedProducts.length !== new Set(productIds).size) {
       throw new HttpError(400, 'some product ids invalid', 'INVALID_PRODUCTS');
     }
 
@@ -194,6 +192,7 @@ router.post('/', requireRole(['owner', 'admin']), async (req, res, next) => {
         [companyId, input.request_key, JSON.stringify(response)],
       );
     }
+    await closeReplenishedEpisodes(client, companyId, lockedProducts);
     await client.query('COMMIT');
     res.status(201).json(response);
   } catch (e) {

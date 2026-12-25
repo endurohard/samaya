@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { isoDate } from '../validators';
 import type { PoolClient } from 'pg';
 import { pool } from '../db';
+import { closeReplenishedEpisodes, lockStockProducts } from '../stock-episodes';
 import { authenticate, requireRole, HttpError } from '../middleware';
 import { config } from '../config';
 
@@ -129,6 +130,7 @@ router.post('/consumption', requireRole(['owner', 'admin', 'master']), async (re
   try {
     const input = consumptionSchema.parse(req.body);
     await client.query('BEGIN');
+    await lockStockProducts(client, input.items.map(i => i.product_id), req.auth!.company_id);
     // Берём дефолтный склад
     const wh = await client.query(
       `SELECT id FROM inventory.warehouses WHERE company_id = $1 ORDER BY is_default DESC, created_at ASC LIMIT 1`,
@@ -194,6 +196,7 @@ router.post('/inventory-check', requireRole(['owner', 'admin']), async (req, res
   try {
     const input = inventoryCheckSchema.parse(req.body);
     await client.query('BEGIN');
+    await lockStockProducts(client, input.items.map(i => i.product_id), req.auth!.company_id);
     const wh = await client.query(
       `SELECT id FROM inventory.warehouses WHERE company_id = $1 ORDER BY is_default DESC, created_at ASC LIMIT 1`,
       [req.auth!.company_id],
@@ -252,6 +255,7 @@ router.post('/inventory-check', requireRole(['owner', 'admin']), async (req, res
       }
       variances.push({ product_id: item.product_id, expected: stockQty, actual: item.actual_qty, variance });
     }
+    await closeReplenishedEpisodes(client, req.auth!.company_id, variances.map(i => i.product_id));
     await client.query('COMMIT');
     return res.status(201).json({
       check_session_id: checkSessionId,

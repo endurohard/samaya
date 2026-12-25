@@ -1,5 +1,6 @@
 import type { Logger } from 'pino';
 import { pool } from './db';
+import { lockStockProducts } from './stock-episodes';
 
 const BATCH_SIZE = 100;
 const INTERVAL_MS = 15_000;
@@ -15,9 +16,7 @@ export async function scanLowStockBatch(after: string | null): Promise<string | 
       await client.query('COMMIT');
       return after;
     }
-    const { rows } = await client.query<{ id: string }>(`WITH page AS MATERIALIZED (
-      SELECT p.id, p.company_id, p.name, p.unit, p.min_stock,
-        (p.is_active AND p.tracking_mode <> 'expense_only' AND p.min_stock > 0 AND p.min_stock <> 'NaN'::numeric) AS eligible
+    const { rows } = await client.query<{ id: string }>(`SELECT p.id
       FROM inventory.products p
       WHERE ($1::uuid IS NULL OR p.id > $1)
         AND (EXISTS (SELECT 1 FROM inventory.low_stock_config WHERE user_id IS NOT NULL)
@@ -30,7 +29,14 @@ export async function scanLowStockBatch(after: string | null): Promise<string | 
             WHERE a.company_id = p.company_id AND a.product_id = p.id AND a.resolved_at IS NULL
           )
         )
-      ORDER BY p.id LIMIT $2
+      ORDER BY p.id LIMIT $2`, [after, BATCH_SIZE]);
+    const productIds = await lockStockProducts(client, rows.map(({ id }) => id), null);
+    // Снимок остатка берётся отдельным запросом ПОСЛЕ блокировок: иначе
+    // SELECT, начатый до commit приёмки, может вернуть устаревшие партии.
+    if (productIds.length) await client.query(`WITH page AS (
+      SELECT p.id, p.company_id, p.name, p.unit, p.min_stock,
+        (p.is_active AND p.tracking_mode <> 'expense_only' AND p.min_stock > 0 AND p.min_stock <> 'NaN'::numeric) AS eligible
+      FROM inventory.products p WHERE p.id = ANY($1::uuid[])
     ), measured AS MATERIALIZED (
       SELECT p.*, COALESCE(s.stock_qty, 0) AS stock_qty
       FROM page p LEFT JOIN LATERAL (
@@ -46,14 +52,12 @@ export async function scanLowStockBatch(after: string | null): Promise<string | 
           WHERE c.company_id = m.company_id AND c.assignment_id = a.assignment_id
             AND u.is_active AND u.role IN ('owner','admin','master')
         ))
-    ), created AS (
-      INSERT INTO inventory.low_stock_alerts (company_id, product_id, user_id, assignment_id, product_name, unit, stock_qty, min_stock)
+    ) INSERT INTO inventory.low_stock_alerts (company_id, product_id, user_id, assignment_id, product_name, unit, stock_qty, min_stock)
       SELECT m.company_id, m.id, c.user_id, c.assignment_id, m.name, m.unit, m.stock_qty, m.min_stock
       FROM measured m JOIN inventory.low_stock_config c ON c.company_id = m.company_id
       JOIN users.users u ON u.id = c.user_id AND u.company_id = c.company_id
       WHERE m.eligible AND m.stock_qty < m.min_stock AND u.is_active AND u.role IN ('owner','admin','master')
-      ON CONFLICT (company_id, product_id, assignment_id) WHERE resolved_at IS NULL DO NOTHING
-    ) SELECT id FROM page ORDER BY id`, [after, BATCH_SIZE]);
+      ON CONFLICT (company_id, product_id, assignment_id) WHERE resolved_at IS NULL DO NOTHING`, [productIds]);
     await client.query('COMMIT');
     return rows.length === BATCH_SIZE ? rows.at(-1)!.id : null;
   } catch (e) {
