@@ -26,6 +26,8 @@ export function createInventoryLowStock({ apiCall, identity, isInventoryOpen, op
   const items = byId('lowStockItems');
   const empty = byId('lowStockEmpty');
   const telegram = byId('lowStockTelegramStatus');
+  const telegramIdentity = byId('lowStockTelegramIdentity');
+  const telegramId = byId('lowStockTelegramId');
   const link = byId('lowStockLink');
   const refresh = byId('lowStockRefresh');
   const details = byId('lowStockLinkDetails');
@@ -49,6 +51,9 @@ export function createInventoryLowStock({ apiCall, identity, isInventoryOpen, op
 
   function clearMine() {
     today.hidden = bell.hidden = cabinet.hidden = true;
+    telegramIdentity.hidden = true;
+    telegramId.value = '';
+    telegramId.disabled = false;
     todayCount.textContent = telegram.textContent = '';
     bell.setAttribute('aria-label', 'Уведомления');
     bell.title = 'Уведомления';
@@ -93,9 +98,11 @@ export function createInventoryLowStock({ apiCall, identity, isInventoryOpen, op
       return row;
     }));
     telegram.textContent = telegramText(connected);
+    telegramIdentity.hidden = connected === true;
+    telegramId.disabled = !!s.linking;
     link.hidden = connected === true;
     link.disabled = !!s.linking;
-    if (connected) clearLink();
+    if (connected) { telegramId.value = ''; clearLink(); }
   }
 
   async function loadMine(s = scope) {
@@ -209,17 +216,25 @@ export function createInventoryLowStock({ apiCall, identity, isInventoryOpen, op
   byId('lowStockOpen').addEventListener('click', openCabinet);
   refresh.addEventListener('click', () => { sync(); void loadMine(); });
   command.addEventListener('focus', () => command.select());
+  telegramId.addEventListener('input', clearLink);
   link.addEventListener('click', async () => {
     const s = scope;
     if (!current(s) || !s.mine || s.mine.telegram_connected || s.linking) { sync(); return; }
+    const id = telegramId.value.trim();
+    clearLink();
+    if (!/^[1-9][0-9]{0,15}$/.test(id) || !Number.isSafeInteger(Number(id))) {
+      linkError.textContent = 'Укажите числовой ID личного аккаунта Telegram.';
+      linkError.hidden = false;
+      telegramId.focus();
+      return;
+    }
     const attempt = {};
     s.linking = attempt;
-    link.disabled = true;
-    clearLink();
-    const result = await apiCall('POST', `${ROOT}/link`, null, s.session);
+    link.disabled = telegramId.disabled = true;
+    const result = await apiCall('POST', `${ROOT}/link`, { telegram_user_id: id }, s.session);
     if (!current(s) || s.linking !== attempt) return;
     s.linking = null;
-    link.disabled = false;
+    link.disabled = telegramId.disabled = false;
     if (!result.ok || typeof result.data?.command !== 'string' || !result.data.command.trim()) {
       linkError.textContent = result.data?.code === 'TELEGRAM_UNAVAILABLE'
         ? 'Бот для склада недоступен. Обратитесь к администратору.'

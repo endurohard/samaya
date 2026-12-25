@@ -39,7 +39,7 @@ const cfg = (user = owner, role = 'owner', perms) => call('GET', 'low-stock/conf
 const assign = async user_id => call('PUT', 'low-stock/config', owner, 'owner', undefined,
   { user_id, expected_assignment_id: (await cfg()).data.assignment_id });
 const mine = (user = employee, role = 'master', tenant = company) => call('GET', 'low-stock/mine', user, role, undefined, undefined, tenant);
-const link = (user = employee) => call('POST', 'low-stock/link', user, 'master');
+const link = (user = employee, telegram_user_id = '123456') => call('POST', 'low-stock/link', user, 'master', undefined, { telegram_user_id });
 const empty = { items: [], assigned: false, telegram_connected: false };
 const require = createRequire(import.meta.url);
 const telegramPath = '../../../services/salon-service/dist';
@@ -106,13 +106,18 @@ try {
   assert.deepEqual((await mine(employee, 'master', other)).data, empty);
   assert.equal((await call('GET', 'products', employee, 'master')).status, 403);
   console.log('PASS HTTP: конфигурация, роли/права, списки сотрудников и изоляция inbox');
+  for (const invalid of ['', '0', '-123456', '0123456', '9007199254740992', 123456]) {
+    assert.equal((await link(employee, invalid)).status, 400, 'Не принимать неверный Telegram ID');
+  }
   const intent = await link();
   assert.equal(intent.status, 200);
   assert.deepEqual(Object.keys(intent.data), ['command']);
   assert.match(intent.data.command, /^\/warehouse_link [0-9a-f]{32}$/);
   assert.notEqual((await link()).data.command, intent.data.command);
   assert.equal((await mine()).data.telegram_connected, false, 'Выданный код не равен привязке');
+  assert.equal((await db.query('SELECT link_chat_id FROM inventory.low_stock_config WHERE company_id=$1',[company])).rows[0].link_chat_id, '123456');
   assert.equal((await assign(null)).data.user_id, null);
+  assert.equal((await db.query('SELECT link_chat_id FROM inventory.low_stock_config WHERE company_id=$1',[company])).rows[0].link_chat_id, null);
   assert.deepEqual((await mine()).data, empty);
   assert.equal((await link()).status, 403);
   console.log('PASS HTTP: выдача одноразовой команды и снятие назначения');
@@ -133,16 +138,20 @@ try {
   await db.query(`UPDATE inventory.low_stock_config SET link_expires_at = now() - interval '1 minute' WHERE company_id=$1`, [company]);
   await polling(update(expired));
   assert.equal((await mine()).data.telegram_connected, false, 'Просроченный код отклонён');
-  const valid = (await link()).data.command;
-  await polling(update(valid, -123456, 'group'), update(valid, 123456, 'private', { forward_origin: { type: 'user' } }),
-    update(valid, 123456, 'private', { from: { id: 21, is_bot: false } }), update(expired));
+  const exposed = (await link()).data.command;
+  await polling(update(exposed, -123456, 'group'), update(exposed), update(expired));
+  assert.equal((await mine()).data.telegram_connected, false, 'Код, показанный в группе, уже погашен');
+  await polling(update((await link()).data.command, 123456, 'private', { forward_origin: { type: 'user' } }));
+  await polling(update((await link()).data.command, 123456, 'private', { from: { id: 21, is_bot: false } }));
+  await polling(update((await link()).data.command, 654321));
   assert.equal((await mine()).data.telegram_connected, false, 'Пересылка, группа и чужой отправитель не привязывают чат');
+  const valid = (await link()).data.command;
   await mockTelegram([update(valid), update(valid, 654321)], () => Promise.all([pollTelegramUpdatesOnce(), pollTelegramUpdatesOnce()]));
   assert.equal((await mine()).data.telegram_connected, true);
   assert.equal((await cfg()).data.telegram_connected, true);
-  const persisted = (await db.query(`SELECT telegram_chat_id, link_hash FROM inventory.low_stock_config WHERE company_id=$1`, [company])).rows[0];
-  assert.deepEqual(persisted, { telegram_chat_id: '123456', link_hash: null });
-  assert.equal((await db.query(`SELECT count(*)::int AS n FROM ai.telegram_seen WHERE company_id=$1 AND last_text LIKE '/warehouse_link%'`, [company])).rows[0].n, 0);
+  const persisted = (await db.query(`SELECT telegram_chat_id, link_hash, link_chat_id FROM inventory.low_stock_config WHERE company_id=$1`, [company])).rows[0];
+  assert.deepEqual(persisted, { telegram_chat_id: '123456', link_hash: null, link_chat_id: null });
+  assert.equal((await db.query(`SELECT count(*)::int AS n FROM ai.telegram_seen WHERE company_id=$1 AND chat_id < '0' AND last_text LIKE '/warehouse_link%'`, [company])).rows[0].n, 0);
   console.log('PASS Telegram getUpdates (мок транспорта): только исходное личное сообщение, срок, повтор, атомарное потребление и отсутствие кода в журнале');
 
   const warehouse = randomUUID(), active = randomUUID(), foreign = randomUUID();
@@ -225,7 +234,7 @@ try {
   const noLeak = (await mine()).data.items[0].id;
   assert.equal((await assign(admin)).data.telegram_connected, false);
   assert.deepEqual((await mine()).data, empty);
-  const newLink = await call('POST', 'low-stock/link', admin, 'admin');
+  const newLink = await call('POST', 'low-stock/link', admin, 'admin', undefined, { telegram_user_id: '654321' });
   assert.equal(newLink.status, 200);
   await polling(update(newLink.data.command, 654321));
   await send();
@@ -246,7 +255,7 @@ try {
   await send();
   assert.equal(sends.length, 4, 'Неактивный сотрудник не получает уведомление');
   assert.deepEqual((await mine(admin, 'admin')).data, empty);
-  assert.equal((await call('POST', 'low-stock/link', admin, 'admin')).status, 403);
+  assert.equal((await call('POST', 'low-stock/link', admin, 'admin', undefined, { telegram_user_id: '654321' })).status, 403);
   console.log('PASS доставка: сбой не теряет CRM и не дублирует DM; ротация токена, переназначение и деактивация закрывают отправку');
 } finally {
   if (child && child.exitCode === null) { child.kill(); await once(child, 'exit'); }

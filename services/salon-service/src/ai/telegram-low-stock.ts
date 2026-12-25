@@ -37,21 +37,30 @@ function exactCode(value: unknown): string | undefined {
 
 type LinkResult = { consumed: boolean; redactText: boolean; redactCaption: boolean };
 
-export async function inspectStockLink(companyId: string, token: string, m: Incoming | undefined, isMessage: boolean): Promise<LinkResult> {
-  const result = { consumed: false, redactText: false, redactCaption: false };
-  const textCode = exactCode(m?.text);
-  const captionCode = exactCode(m?.caption);
-  if (!companyId || (!textCode && !captionCode)) return result;
-
+function directPrivateChat(m: Incoming | undefined): number | null {
   const chatId = m?.chat?.id;
-  const direct = isMessage && m?.chat?.type === 'private' && typeof chatId === 'number'
+  return m?.chat?.type === 'private' && typeof chatId === 'number'
     && Number.isSafeInteger(chatId) && chatId > 0 && m.from?.id === chatId && m.from.is_bot === false
     && !m.sender_chat && !m.sender_business_bot && !m.business_connection_id && !m.guest_query_id
     && !m.forward_origin && !m.forward_date && !m.forward_from && !m.forward_from_chat
     && !m.forward_sender_name && !m.forward_from_message_id && !m.forward_signature && !m.via_bot
     && !m.is_automatic_forward && !m.is_from_offline && !m.edit_date
     && !m.reply_to_message && !m.external_reply && !m.reply_to_story && !m.quote
-    && m.reply_to_checklist_task_id === undefined && m.reply_to_poll_option_id === undefined && m.caption === undefined;
+    && m.reply_to_checklist_task_id === undefined && m.reply_to_poll_option_id === undefined && m.caption === undefined
+    ? chatId : null;
+}
+
+export function stockIdRequest(m: Incoming | undefined): number | null {
+  return m?.text === '/warehouse_id' ? directPrivateChat(m) : null;
+}
+
+export async function inspectStockLink(companyId: string, token: string, m: Incoming | undefined, isMessage: boolean): Promise<LinkResult> {
+  const textCode = exactCode(m?.text);
+  const captionCode = exactCode(m?.caption);
+  // Точная служебная команда никогда не должна стать текстом ответа клиенту, даже если код уже погашен.
+  const result = { consumed: false, redactText: !!textCode, redactCaption: !!captionCode };
+  if (!companyId || (!textCode && !captionCode)) return result;
+  const chatId = isMessage ? directPrivateChat(m) : null;
 
   const handle = async (code: string, claim: number | null) => {
     // Код не выбирает получателя: ID личного чата задан назначенным сотрудником в CRM
@@ -75,10 +84,9 @@ export async function inspectStockLink(companyId: string, token: string, m: Inco
   };
 
   if (textCode) {
-    const outcome = await handle(textCode, direct ? chatId : null);
+    const outcome = await handle(textCode, chatId);
     result.consumed = outcome?.bound === true;
-    result.redactText = Boolean(outcome);
   }
-  if (captionCode) result.redactCaption = captionCode === textCode ? result.redactText : Boolean(await handle(captionCode, null));
+  if (captionCode && captionCode !== textCode) await handle(captionCode, null);
   return result;
 }

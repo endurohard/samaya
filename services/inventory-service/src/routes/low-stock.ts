@@ -9,6 +9,10 @@ import { authenticate, HttpError, requirePermission, requireRole } from '../midd
 const router = Router();
 const uuid = z.string().uuid();
 const assignment = z.object({ user_id: uuid.nullable(), expected_assignment_id: uuid.nullable() }).strict();
+const linkInput = z.object({
+  telegram_user_id: z.string().regex(/^[1-9][0-9]{0,15}$/).refine(value =>
+    Number.isSafeInteger(Number(value)) && String(Number(value)) === value),
+}).strict();
 const adminOnly = requireRole(['owner', 'admin']);
 const employee = `u.is_active AND u.role IN ('owner','admin','master')`;
 // Только бот из существующего polling обслуживает привязку. Хеш привязывает чат к этому токену, не выдавая токен из API.
@@ -83,7 +87,8 @@ router.put('/config', adminOnly, requirePermission('inventory.manage'), async (r
         telegram_bot_hash = CASE WHEN c.user_id IS NOT DISTINCT FROM r.user_id THEN c.telegram_bot_hash END,
         link_hash = CASE WHEN c.user_id IS NOT DISTINCT FROM r.user_id THEN c.link_hash END,
         link_bot_hash = CASE WHEN c.user_id IS NOT DISTINCT FROM r.user_id THEN c.link_bot_hash END,
-        link_expires_at = CASE WHEN c.user_id IS NOT DISTINCT FROM r.user_id THEN c.link_expires_at END
+        link_expires_at = CASE WHEN c.user_id IS NOT DISTINCT FROM r.user_id THEN c.link_expires_at END,
+        link_chat_id = CASE WHEN c.user_id IS NOT DISTINCT FROM r.user_id THEN c.link_chat_id END
       FROM requested r WHERE c.company_id = r.company_id AND c.assignment_id = r.expected AND r.allowed
       RETURNING c.company_id
     ) SELECT allowed, (EXISTS (SELECT 1 FROM added) OR EXISTS (SELECT 1 FROM updated)) AS saved
@@ -127,6 +132,7 @@ router.get('/mine', async (req, res, next) => {
 router.post('/link', async (req, res, next) => {
   try {
     const { company_id, sub, role } = req.auth!;
+    const { telegram_user_id } = linkInput.parse(req.body);
     const code = randomBytes(16).toString('hex');
     const hash = createHash('sha256').update(code).digest();
     const { rows } = await pool.query(`WITH own AS (
@@ -135,13 +141,13 @@ router.post('/link', async (req, res, next) => {
       WHERE c.company_id = $1 AND u.id = $2 AND ${employee} AND u.role = $4
     ), issued AS (
       UPDATE inventory.low_stock_config c SET link_hash = $5, link_bot_hash = sha256(convert_to(t.token, 'UTF8')),
-        link_expires_at = clock_timestamp() + interval '10 minutes'
+        link_expires_at = clock_timestamp() + interval '10 minutes', link_chat_id = $6::bigint
       FROM own o, salons.integration_credentials t
       WHERE c.company_id = o.company_id AND c.assignment_id = o.assignment_id AND c.company_id = $3::uuid
         AND t.company_id = c.company_id AND t.provider = 'telegram' AND NULLIF(btrim(t.token), '') IS NOT NULL
       RETURNING c.company_id
     ) SELECT EXISTS (SELECT 1 FROM own) AS assigned, EXISTS (SELECT 1 FROM issued) AS issued`,
-    [company_id, sub, config.DEFAULT_COMPANY_ID ?? null, role, hash]);
+    [company_id, sub, config.DEFAULT_COMPANY_ID ?? null, role, hash, telegram_user_id]);
     if (!rows[0].assigned) throw new HttpError(403, 'Привязка доступна только назначенному сотруднику', 'NOT_ASSIGNED');
     if (!rows[0].issued) throw new HttpError(409, 'Бот Telegram для склада не настроен или назначение изменилось', 'TELEGRAM_UNAVAILABLE');
     res.json({ command: `/warehouse_link ${code}` });

@@ -16,7 +16,7 @@
 import { pool } from '../db';
 import { tgDispatcher, telegramTarget } from './telegram';
 import { telegramManualProof, type TelegramManualIntent } from './telegram-manual-proof';
-import { inspectStockLink } from './telegram-low-stock';
+import { inspectStockLink, stockIdRequest } from './telegram-low-stock';
 
 const COMPANY_ID = process.env.DEFAULT_COMPANY_ID || '';
 const IG_URL = process.env.INSTAGRAM_SERVICE_URL || 'http://instagram-service:3010';
@@ -249,6 +249,12 @@ export async function pollTelegramUpdatesOnce(): Promise<void> {
   let last = offset;
   for (const u of body.result) {
     const any = u.message || u.channel_post || u.my_chat_member || u.chat_member;
+    const requestedId = COMPANY_ID && stockIdRequest(u.message);
+    if (requestedId && Number.isSafeInteger(u.message.message_id) && u.message.message_id > 0) {
+      await note(tok, String(requestedId), u.message.message_id, `Ваш Telegram ID: ${requestedId}. Укажите его в личном кабинете CRM для привязки складских уведомлений.`);
+      last = Math.max(last, Number(u.update_id) + 1);
+      continue;
+    }
     let stockLink;
     try {
       const linkInput = u.message || u.channel_post || u.edited_message || u.edited_channel_post;

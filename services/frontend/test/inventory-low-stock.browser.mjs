@@ -145,6 +145,7 @@ test('Ответственный без склада видит порог и п
     if (path === 'mine') return route.fulfill({ json: { ...mine, items, telegram_connected: connected } });
     assert.equal(path, 'link');
     assert.equal(req.method(), 'POST');
+    assert.deepEqual(req.postDataJSON(), { telegram_user_id: '123456' });
     return route.fulfill({ json: { command, bot_username: '@SamayaFixtureBot' } });
   }, { width: 393 });
   await page.getByRole('button', { name: /Критические остатки: 1/ }).waitFor({ timeout: 3000 });
@@ -154,6 +155,11 @@ test('Ответственный без склада видит порог и п
   const card = page.locator('#lowStockCabinet');
   await card.getByText(item.product_name, { exact: true }).waitFor();
   assert.match(await card.innerText(), /Остаток: 2,5 шт.*Минимум: 4 шт/s);
+  await card.getByLabel('Ваш Telegram ID').fill('-123456');
+  await card.getByRole('button', { name: 'Получить команду для Telegram' }).tap();
+  await card.getByText('Укажите числовой ID личного аккаунта Telegram.', { exact: true }).waitFor();
+  assert.equal(requests.filter(([method]) => method === 'POST').length, 0);
+  await card.getByLabel('Ваш Telegram ID').fill('123456');
   await card.getByRole('button', { name: 'Получить команду для Telegram' }).tap();
   await card.getByLabel('Команда для Telegram').waitFor();
   assert.equal(await card.getByLabel('Команда для Telegram').inputValue(), command);
@@ -205,6 +211,7 @@ test('Запоздалые ответы старой сессии не возв�
     if (count++) await new Promise(resolve => { releaseMine = resolve; markMine(); });
     return route.fulfill({ json: mine });
   });
+  await page.getByLabel('Ваш Telegram ID').fill('123456');
   await page.getByRole('button', { name: 'Получить команду для Telegram' }).click({ timeout: 3000 });
   await linkStarted;
   await page.getByRole('button', { name: 'Обновить' }).click();
@@ -266,6 +273,7 @@ test('Telegram без имени бота: inline-ошибка и команда
       : route.fulfill({ json: { command } });
   });
   const issue = page.getByRole('button', { name: 'Получить команду для Telegram' });
+  await page.getByLabel('Ваш Telegram ID').fill('123456');
   await issue.click();
   const error = page.getByText('Бот для склада недоступен. Обратитесь к администратору.', { exact: true });
   await error.waitFor();

@@ -27,8 +27,12 @@ async function counts() {
  return (await db.query(`SELECT (SELECT count(*)::int FROM inventory.supplier_invoices) invoices, (SELECT count(*)::int FROM inventory.stock_lots) lots, (SELECT count(*)::int FROM inventory.stock_movements) movements`)).rows[0];
 }
 try {
- await db.query('DROP SCHEMA IF EXISTS inventory CASCADE; CREATE SCHEMA inventory; CREATE EXTENSION IF NOT EXISTS "uuid-ossp"');
- for (const name of ['004_inventory.sql','010_inventory_tracking_mode.sql','098_inventory_low_stock_alerts.sql']) await db.query(await readFile(new URL('../../../database/migrations/'+name,import.meta.url),'utf8'));
+ await db.query('DROP SCHEMA IF EXISTS inventory CASCADE');
+ // Миграция оповещений ссылается на реальные таблицы пользователей: тест сам готовит чистую БД.
+ await db.query(await readFile(new URL('../../../database/init/01-create-schemas.sql', import.meta.url), 'utf8'));
+ for (const name of ['001_users.sql','004_inventory.sql','010_inventory_tracking_mode.sql','098_inventory_low_stock_alerts.sql','099_inventory_low_stock_link_recipient.sql']) {
+  await db.query(await readFile(new URL('../../../database/migrations/'+name,import.meta.url),'utf8'));
+ }
  await db.query('INSERT INTO inventory.warehouses(id,company_id,name,is_default) VALUES($1,$2,\'Test\',true),($3,$4,\'Other\',true)',[warehouse,company,foreignWarehouse,other]);
  await db.query('INSERT INTO inventory.products(id,company_id,name) VALUES($1,$2,\'Test\'),($3,$4,\'Other\')',[product,company,foreignProduct,other]);
  await db.query('INSERT INTO inventory.suppliers(id,company_id,name) VALUES($1,$2,\'Other\')',[foreignSupplier,other]);

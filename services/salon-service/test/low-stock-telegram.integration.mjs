@@ -111,6 +111,21 @@ test('обычные групповые сообщения и клиентски
   assert.deepEqual(await seen(), { last_text: caption });
 });
 
+test('запрос своего Telegram ID отвечает только в исходный личный чат и не создаёт привязку', async () => {
+  const sends=[];
+  const replies=[];
+  await mockTelegram(() => pollTelegramUpdatesOnce(), { sends, replies, updates: [
+    update('/warehouse_id', groupChat, 'group', { reply_to_message: { message_id: 42 } }),
+    update('/warehouse_id', 123456, 'private', { forward_origin: { type: 'user' } }),
+    update('/warehouse_id', 123456, 'private'),
+  ] });
+  assert.equal(sends.length,1);
+  assert.equal(sends[0].chat_id,'123456');
+  assert.match(sends[0].text,/123456/);
+  assert.deepEqual(replies,[{phone:'777',message:'/warehouse_id'}]);
+  assert.equal((await cfg()).telegram_chat_id,null);
+});
+
 test('точная команда, раскрытая в группе, отзывается без передачи в CRM-реплай или журнал', async () => {
   await db.query(`DELETE FROM ai.telegram_seen WHERE company_id=$1`, [company]);
   const command = await issue();

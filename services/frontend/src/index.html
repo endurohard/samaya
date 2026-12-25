@@ -290,6 +290,11 @@
               <p id="lowStockEmpty" class="low-stock-note" hidden>Критических остатков нет.</p>
               <ul id="lowStockItems" class="low-stock-items"></ul>
               <p id="lowStockTelegramStatus" class="low-stock-note" role="status"></p>
+              <div id="lowStockTelegramIdentity" class="form" hidden>
+                <p class="low-stock-note">Отправьте <code>/warehouse_id</code> боту «Самая» в личном чате и впишите ID из его ответа.</p>
+                <label for="lowStockTelegramId">Ваш Telegram ID</label>
+                <input id="lowStockTelegramId" type="text" inputmode="numeric" autocomplete="off" />
+              </div>
               <div class="low-stock-actions">
                 <button id="lowStockLink" class="btn-secondary btn-sm" type="button">Получить команду для Telegram</button>
                 <button id="lowStockRefresh" class="btn-ghost btn-sm" type="button">Обновить</button>
