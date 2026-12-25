@@ -5515,6 +5515,17 @@ import {
   let scheduleLoadErrors = new Set();
   let schHistoryRequest = 0;
 
+  function schCityMasters() {
+    return cachedMasters.filter(master => {
+      if (!master.is_active) return false;
+      if (!scheduleCity) return true;
+      if (master.work_cities?.length) return master.work_cities.includes(scheduleCity);
+      // У старой карточки без городов учитываем только подтверждённую рабочую смену этого месяца.
+      return Array.from(scheduleByMaster.get(master.id)?.values() || []).some(row =>
+        row.saved && row.expected?.city === scheduleCity && !row.expected.is_day_off && row.expected.start_time && row.expected.end_time);
+    });
+  }
+
   function schDayEditable(mid, iso) {
     const days = scheduleByMaster.get(mid);
     if (!days || scheduleLoadErrors.has(mid)) return false;
@@ -5630,7 +5641,7 @@ import {
   }
 
   async function loadAllSchedules() {
-    const masters = cachedMasters.filter((m) => m.is_active);
+    const masters = cachedMasters.filter(m => m.is_active);
     const { from, to } = monthRange(scheduleMonth);
     scheduleByMaster = new Map();
     scheduleLoadErrors = new Set();
@@ -5717,9 +5728,12 @@ import {
 
   function renderSchedule() {
     renderSchAuditNotice();
-    const masters = cachedMasters.filter((m) => m.is_active);
+    schRenderMasterFilter();
+    const masters = schCityMasters().filter(m => schIsMasterSelected(m.id));
     if (masters.length === 0) {
-      els.schGrid.innerHTML = '<div class="empty">Нет активных сотрудников.</div>';
+      els.schGrid.innerHTML = `<div class="empty">${scheduleCity ? 'Нет выбранных сотрудников для этого города.' : 'Нет выбранных активных сотрудников.'}</div>`;
+      renderSchEditPanel();
+      renderSchedulePreview();
       return;
     }
     const { y, m, days } = monthRange(scheduleMonth);
@@ -5754,7 +5768,7 @@ import {
       head.innerHTML = `<div class="sch-day-num">${d}</div><div class="sch-day-dow">${WEEKDAYS_RU[dow].toLowerCase()}</div>`;
       head.title = 'Выделить весь день у всех сотрудников';
       head.addEventListener('click', () => {
-        const rows = cachedMasters.filter((mm) => mm.is_active && schDayEditable(mm.id, iso));
+        const rows = masters.filter(mm => schDayEditable(mm.id, iso));
         const allOn = rows.every((mm) => schSelected.has(schKey(mm.id, iso)));
         rows.forEach((mm) => {
           if (allOn) schSelected.delete(schKey(mm.id, iso));
@@ -5819,37 +5833,22 @@ import {
         cell.style.gridColumn = String(d + 1);
         if (schSelected.has(schKey(mst.id, iso))) cell.classList.add('is-selected');
 
-        if (!editable || !it || it.is_day_off || !shiftTime(it.start_time) || !shiftTime(it.end_time) || it.start_time >= it.end_time) {
-          const label = !editable ? status : !it ? 'Нет смены' : it.is_day_off ? 'Выходной' : 'Нет часов';
-          cell.innerHTML = `<span class="sch-audit-state">${escapeHtml(label)}</span>`;
-          if (editable && it) cell.innerHTML += `<small class="sch-audit-city">${escapeHtml(hasKnownCity(it) ? it.city : 'Без города')}</small>`;
-        } else {
-          cell.innerHTML = `<div>${escapeHtml(it.start_time)}–${escapeHtml(it.end_time)}</div><small class="sch-audit-city">${escapeHtml(hasKnownCity(it) ? it.city : 'Без города')}</small>`;
+        if (editable && it?.is_day_off) {
+          cell.innerHTML = '<span class="sch-off-mark" aria-hidden="true">—</span>';
+        } else if (editable && it && shiftTime(it.start_time) && shiftTime(it.end_time) && it.start_time < it.end_time) {
+          cell.innerHTML = `<div>${escapeHtml(it.start_time)}</div><div>${escapeHtml(it.end_time)}</div>`;
         }
 
-        // К кому прикреплён в этот день — прямо в ячейке: иначе, чтобы понять,
-        // кто с кем работает, пришлось бы тыкать в каждый день по очереди.
-        const dayOff = !editable || !!it?.is_day_off;
-        const assistTo = assistantByDay.get(assistKey(mst.id, iso));
-        if (assistTo && !dayOff) {
-          const tag = document.createElement('div');
-          tag.className = 'sch-assist';
-          tag.textContent = `→ ${masterShortName(assistTo)}`;
-          tag.title = `Ассистирует: ${cachedMasters.find((x) => x.id === assistTo)?.display_name || ''}`;
-          cell.appendChild(tag);
+        // Подробности оставляем в подсказке и редакторе, чтобы часы не терялись в ячейке.
+        const details = [status];
+        if (editable && !it?.is_day_off) {
+          const doctor = cachedMasters.find(m => m.id === assistantByDay.get(assistKey(mst.id, iso)));
+          const helpers = assistantsOf(mst.id, iso).map(id => cachedMasters.find(m => m.id === id)?.display_name).filter(Boolean);
+          if (doctor?.display_name) details.push(`Ассистирует: ${doctor.display_name}`);
+          if (helpers.length) details.push(`Ассистируют: ${helpers.join(', ')}`);
         }
-        // У врача — обратная подпись: кто ему сегодня помогает. Иначе состав
-        // пары виден только в строке ассистента, а смотрят обычно на врача.
-        const helpers = dayOff ? [] : assistantsOf(mst.id, iso);
-        if (helpers.length) {
-          const tag = document.createElement('div');
-          tag.className = 'sch-assist is-helper';
-          tag.textContent = `+ ${helpers.map(masterShortName).join(', ')}`;
-          tag.title = 'Ассистируют: ' + helpers
-            .map((id) => cachedMasters.find((x) => x.id === id)?.display_name || '')
-            .join(', ');
-          cell.appendChild(tag);
-        }
+        cell.title = details.join(' · ');
+        cell.setAttribute('aria-label', cell.title);
 
         cell.addEventListener('click', (e) => {
           if (!schDayEditable(mst.id, iso)) return;
@@ -5895,7 +5894,7 @@ import {
   function renderSchedulePreview() {
     const root = document.getElementById('schPreview');
     if (!root) return;
-    const masters = cachedMasters.filter((m) => m.is_active).slice(0, 6);
+    const masters = schCityMasters().filter(m => schIsMasterSelected(m.id)).slice(0, 6);
     if (masters.length === 0) { root.innerHTML = ''; return; }
 
     // Берём ближайшие 6 дней начиная с завтра
@@ -5962,7 +5961,7 @@ import {
 
   async function applyTemplate() {
     const { y, m, days } = monthRange(scheduleMonth);
-    const masters = cachedMasters.filter((x) => x.is_active);
+    const masters = schCityMasters();
     const isoOf = (d) => `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
     const isEmpty = (mid, iso) => scheduleByMaster.has(mid) && !scheduleLoadErrors.has(mid) && !scheduleByMaster.get(mid).has(iso);
 
@@ -5986,7 +5985,7 @@ import {
       return;
     }
     const ok = await confirmInline(els.schApplyTemplate,
-      `Поставить 10:00–20:00 на ${touched} пустых дней у всех активных сотрудников `
+      `Поставить 10:00–20:00 на ${touched} пустых дней у активных сотрудников ${scheduleCity ? `города ${scheduleCity} ` : ''}`
       + `(${masters.length}) за ${MONTHS_RU[m - 1].toLowerCase()}?\n\nИзменения сохранятся сразу.`,
     );
     if (!ok || source !== scheduleByMaster || schSaving) return;
@@ -7409,7 +7408,7 @@ import {
   let schSelectedMasters = null; // Set<id> — null означает «все»
   function schGroupMasters() {
     const groups = new Map();
-    cachedMasters.filter((m) => m.is_active).forEach((m) => {
+    schCityMasters().forEach((m) => {
       // Группируем по должности из справочника: specialization заполняют
       // редко, и весь список сваливался в одну кучу «Другие».
       const role = (m.position || '').trim() || (m.specialization || '').trim() || 'Без должности';
@@ -7429,10 +7428,12 @@ import {
     const triggerCount = document.getElementById('schMastersCount');
     if (!root) return;
     const groups = schGroupMasters();
-    const total = cachedMasters.filter((m) => m.is_active).length;
-    const selectedCount = schSelectedMasters ? schSelectedMasters.size : total;
+    const eligible = schCityMasters();
+    const total = eligible.length;
+    const selected = eligible.filter(m => schIsMasterSelected(m.id));
+    const selectedCount = selected.length;
 
-    if (allCb) allCb.checked = !schSelectedMasters || schSelectedMasters.size === total;
+    if (allCb) allCb.checked = total > 0 && selectedCount === total;
     if (allCount) allCount.textContent = String(total);
 
     // trigger label
@@ -7441,8 +7442,7 @@ import {
       triggerCount.textContent = String(total);
       triggerCount.hidden = false;
     } else if (selectedCount === 1) {
-      const id = [...schSelectedMasters][0];
-      const m = cachedMasters.find((x) => x.id === id);
+      const m = selected[0];
       trigger.textContent = m ? (m.display_name || '—') : '—';
       triggerCount.hidden = true;
     } else {

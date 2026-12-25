@@ -10,7 +10,7 @@ async function scenario(view, check, { failed = false, timezone = 'Europe/Moscow
   const errors = [], writes = [];
   page.on('pageerror', e => errors.push(e.message));
   const masters = ['Смена', 'Выходной', 'Без смены', 'Без часов'].map((display_name, i) => ({
-    id: `m${i}`, display_name, is_active: true, provides_services: true, work_cities: ['Москва', 'Каспийск'],
+    id: `m${i}`, display_name, is_active: true, provides_services: true, work_cities: i === 2 ? ['Каспийск'] : ['Москва', 'Каспийск'],
   }));
   const date = dst ? '2026-10-25' : '2026-03-15';
   const shift = { work_date: date, city: 'Каспийск', start_time: dst ? '02:30:00' : midnight ? '21:00:00' : '10:00:00', end_time: dst ? '04:00:00' : midnight ? '23:59:00' : '18:00:00', is_day_off: false };
@@ -205,10 +205,45 @@ test('График: смена без города не считается пу�
   const notice = page.locator('#schAuditNotice');
   await notice.getByText(/Без города: 1/).waitFor();
   const cell = page.locator(`.sch-cell[data-iso="${date}"][data-master-id="m1"]`);
-  await cell.getByText('Без города', {exact:true}).waitFor();
+  await cell.waitFor();
+  assert.equal(await cell.getAttribute('title'), 'Без города');
+  assert.equal((await cell.textContent()).trim(), '');
   await cell.click();
   assert.equal(await page.locator('#schEditPanel').isVisible(), false);
   await notice.getByRole('button', {name:'Показать все города'}).click();
-  await cell.getByText('Выходной', {exact:true}).waitFor();
+  await cell.locator('.sch-off-mark').getByText('—', {exact:true}).waitFor();
+  assert.match(await cell.getAttribute('title'), /Выходной/);
+  assert.deepEqual(writes, []);
+}));
+
+test('График: пустые ячейки без текста, часы в две строки, история компактной кнопкой', () => scenario('schedule', async ({page, date}) => {
+  const working = page.locator(`.sch-cell[data-iso="${date}"][data-master-id="m0"]`);
+  await working.getByText('10:00', {exact:true}).waitFor();
+  assert.deepEqual(await working.locator(':scope > div').allTextContents(), ['10:00','18:00']);
+  assert.match(await working.getAttribute('title'), /Каспийск/);
+  const empty = page.locator('.sch-cell.empty').first();
+  assert.equal((await empty.textContent()).trim(), '');
+  assert.equal(await empty.getAttribute('title'), 'Нет смены');
+  const history = page.locator('#schHistory > summary');
+  assert.ok((await history.boundingBox()).width < 180);
+  assert.equal(await page.locator('#schHistoryResults').isVisible(), false);
+  assert.equal(await working.evaluate(el => getComputedStyle(el).borderRightColor), 'rgb(22, 132, 124)');
+  if (process.env.SAMAYA_SCHEDULE_STYLE_SCREENSHOT) {
+    await working.evaluate(el => el.scrollIntoView({block:'nearest', inline:'center'}));
+    await page.screenshot({path:process.env.SAMAYA_SCHEDULE_STYLE_SCREENSHOT, animations:'disabled'});
+  }
+}));
+
+test('График: город скрывает сотрудников другой площадки в сетке и списке', () => scenario('schedule', async ({page, date, writes}) => {
+  const onlyKaspiysk = page.locator(`.sch-cell[data-iso="${date}"][data-master-id="m2"]`);
+  await onlyKaspiysk.waitFor({state:'attached'});
+  await page.selectOption('#schCity', 'Москва');
+  await onlyKaspiysk.waitFor({state:'detached'});
+  await page.locator('#schMasterFilterTrigger').click();
+  assert.equal(await page.locator('#schMfGroups [data-master-id="m2"]').count(), 0);
+  assert.equal(await page.locator('#schMfGroups [data-master-id="m0"]').count(), 1);
+  await page.locator('#schMasterFilterTrigger').click();
+  await page.selectOption('#schCity', 'Каспийск');
+  await onlyKaspiysk.waitFor({state:'attached'});
   assert.deepEqual(writes, []);
 }));
