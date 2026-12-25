@@ -16,7 +16,7 @@
 import { pool } from '../db';
 import { tgDispatcher, telegramTarget } from './telegram';
 import { telegramManualProof, type TelegramManualIntent } from './telegram-manual-proof';
-import { interceptStockLink } from './telegram-low-stock';
+import { inspectStockLink } from './telegram-low-stock';
 
 const COMPANY_ID = process.env.DEFAULT_COMPANY_ID || '';
 const IG_URL = process.env.INSTAGRAM_SERVICE_URL || 'http://instagram-service:3010';
@@ -248,14 +248,25 @@ export async function pollTelegramUpdatesOnce(): Promise<void> {
 
   let last = offset;
   for (const u of body.result) {
+    const any = u.message || u.channel_post || u.my_chat_member || u.chat_member;
+    let stockLink;
+    try {
+      const linkInput = u.message || u.channel_post || u.edited_message || u.edited_channel_post;
+      stockLink = await inspectStockLink(COMPANY_ID, tok, linkInput, Boolean(u.message));
+    } catch {
+      // Пока нельзя ни погасить, ни проверить код, не передаём его дальше.
+      // Сохраняем обработанный префикс, чтобы не повторить предыдущие реплаи.
+      console.warn('[tg] Не удалось обработать привязку складских уведомлений');
+      break;
+    }
     last = Math.max(last, Number(u.update_id) + 1);
+    if (stockLink.consumed) continue;
 
     // Попутно запоминаем группы и темы: очередь читает только этот цикл,
     // поэтому кнопка «Определить» в админке берёт данные отсюда. Иначе
     // новые темы не появлялись бы в списке никогда.
-    const any = u.message || u.channel_post || u.my_chat_member || u.chat_member;
-    // Команда привязки — не реплай клиенту. Даже отклонённый код не пишем в telegram_seen.
-    if (await interceptStockLink(COMPANY_ID, tok, any, Boolean(u.message))) continue;
+    const text = stockLink.redactText ? '' : any?.text;
+    const caption = stockLink.redactCaption ? '' : any?.caption;
     if (any?.chat) {
       const threadId = any.is_topic_message ? (any.message_thread_id ?? 0) : 0;
       await pool.query(
@@ -271,7 +282,7 @@ export async function pollTelegramUpdatesOnce(): Promise<void> {
           COMPANY_ID, String(any.chat.id), threadId,
           any.chat.title || any.chat.username || 'без названия',
           any.forum_topic_created?.name ?? any.reply_to_message?.forum_topic_created?.name ?? null,
-          String(any.text || any.caption || '').slice(0, 60),
+          String(text || caption || '').slice(0, 60),
         ],
       ).catch(() => {});
     }
@@ -280,7 +291,7 @@ export async function pollTelegramUpdatesOnce(): Promise<void> {
     // Реплай без текста и без вложения разбирать нечего.
     if (!m?.reply_to_message) continue;
     const hasMedia = !!(m.photo?.length || m.video || m.document);
-    if (!m.text && !m.caption && !hasMedia) continue;
+    if (!text && !caption && !hasMedia) continue;
 
     const r = await pool.query<{ channel: string; thread_key: string; who: string | null }>(
       `SELECT channel, thread_key, who FROM ai.telegram_outbox
@@ -331,18 +342,20 @@ export async function pollTelegramUpdatesOnce(): Promise<void> {
       why = await deliverMedia(tok, link.channel, link.thread_key, fileId, mime, proof);
       // Подпись к фото уходит отдельным сообщением: Instagram не принимает
       // текст и вложение одним запросом.
-      const caption = m.caption?.trim();
-      if (!why && caption) why = await deliver(link.channel, link.thread_key, caption, proof);
-    } else if (SHORTCUT_RE.test(m.text.trim())) {
+      const trimmedCaption = caption?.trim();
+      if (!why && trimmedCaption) why = await deliver(link.channel, link.thread_key, trimmedCaption, proof);
+    } else if (text && SHORTCUT_RE.test(text.trim())) {
       // Ответ из одних цифр — это код быстрого шаблона, а не текст клиенту.
       // Обычное сообщение клиенту из одних цифр не состоит, поэтому
       // распознаём смело; промах виден по ответу бота в теме.
-      const code = m.text.trim();
+      const code = text.trim();
       const out = await deliverShortcut(link.channel, link.thread_key, code, proof);
       why = out.why;
       if (!why) shortcutNote = `шаблон «${out.title ?? code}»`;
+    } else if (text) {
+      why = await deliver(link.channel, link.thread_key, text, proof);
     } else {
-      why = await deliver(link.channel, link.thread_key, m.text, proof);
+      continue;
     }
 
     await react(tok, String(m.chat.id), Number(m.message_id), !why, why ?? undefined);
