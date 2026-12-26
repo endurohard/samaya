@@ -17,6 +17,11 @@ export function createInventoryLowStock({ apiCall, identity, isInventoryOpen, op
   const select = byId('inventoryLowStockUser');
   const save = byId('inventoryLowStockSave');
   const retry = byId('inventoryLowStockRetry');
+  const staffPanel = byId('mcWarehouse');
+  const staffStatus = byId('mcWarehouseStatus');
+  const staffAction = byId('mcWarehouseAction');
+  const staffCancel = byId('mcWarehouseCancel');
+  let staffCard = null;
   const configTelegram = byId('inventoryLowStockTelegram');
   const message = byId('inventoryLowStockMessage');
   const today = byId('lowStockToday');
@@ -157,11 +162,94 @@ export function createInventoryLowStock({ apiCall, identity, isInventoryOpen, op
     renderConfig(s, result.data);
   }
 
+  function renderStaff(card, notice = '') {
+    staffAction.hidden = staffCancel.hidden = true;
+    staffAction.disabled = !!card?.busy;
+    staffPanel.hidden = !card;
+    staffStatus.textContent = '';
+    if (!card) return;
+    const data = card.data;
+    const mine = !!data && data.user_id === card.userId;
+    const say = text => { staffStatus.textContent = [notice, text].filter(Boolean).join(' '); };
+    if (!card.active) { say('Назначить можно только действующего сотрудника.'); return; }
+    if (!card.userId) { say('Сначала привяжите учётную запись во вкладке «Доступ».'); return; }
+    if (!data) { say(card.busy ? 'Загрузка настройки…' : ''); return; }
+    if (!data.employee_options.some(employee => employee.id === card.userId)) {
+      say('Связанная учётная запись недоступна для назначения.'); return;
+    }
+    const previous = data.employee_options.find(employee => employee.id === data.user_id)?.name;
+    const assigned = data.user_id ? `Сейчас ответственный: ${previous || 'другой сотрудник'}.` : 'Ответственный не назначен.';
+    staffAction.hidden = false;
+    staffCancel.hidden = !card.confirm || card.busy;
+    staffAction.textContent = mine ? 'Снять назначение' : card.confirm ? 'Подтвердить замену' : 'Назначить ответственным';
+    say(card.busy ? 'Сохранение…' : mine
+      ? `Этот сотрудник отвечает за склад. ${telegramText(data.telegram_connected)}.`
+      : card.confirm ? `${assigned} После замены новый ответственный подключит свой Telegram.` : assigned);
+  }
+
+  const staffCurrent = card => card && card === staffCard && canEdit(card.scope);
+
+  async function loadStaffConfig(card, notice = '') {
+    if (!staffCurrent(card)) return;
+    card.busy = true;
+    card.data = null;
+    card.confirm = false;
+    renderStaff(card);
+    const result = await apiCall('GET', `${ROOT}/config`, null, card.scope.session);
+    if (!staffCurrent(card)) return;
+    card.busy = false;
+    if (result.status === 401 || result.status === 403) { setStaffCard(null); return; }
+    card.data = result.ok && isConfig(result.data) ? result.data : null;
+    renderStaff(card, card.data ? notice : 'Не удалось загрузить настройку. Откройте карточку повторно.');
+  }
+
+  function setStaffCard(staff) {
+    if (!staff || !canEdit(scope)) {
+      staffCard = null;
+      renderStaff(null);
+      return;
+    }
+    if (staffCard?.generation === staff.generation && staffCard.userId === staff.userId && staffCard.active === staff.active) return;
+    staffCard = { ...staff, scope };
+    renderStaff(staffCard);
+    if (staff.userId && staff.active) void loadStaffConfig(staffCard);
+  }
+
+  staffAction.addEventListener('click', async () => {
+    const card = staffCard;
+    if (!staffCurrent(card) || card.busy || !card.active || !card.data?.employee_options.some(item => item.id === card.userId)) return;
+    const { user_id: assigned, assignment_id: expected_assignment_id } = card.data;
+    if (assigned && assigned !== card.userId && !card.confirm) {
+      card.confirm = true;
+      renderStaff(card);
+      return;
+    }
+    const user_id = assigned === card.userId ? null : card.userId;
+    card.busy = true;
+    renderStaff(card);
+    const result = await apiCall('PUT', `${ROOT}/config`, { user_id, expected_assignment_id }, card.scope.session);
+    if (!staffCurrent(card)) return;
+    card.busy = false;
+    if (result.status === 401 || result.status === 403) { setStaffCard(null); return; }
+    // После конфликта не повторяем запись: перечитываем назначение и спрашиваем заново.
+    await loadStaffConfig(card, result.status === 409
+      ? 'Ответственный изменился. Проверьте текущее назначение.'
+      : result.ok && isConfig(result.data) && result.data.user_id === user_id
+        ? '' : 'Не удалось подтвердить сохранение. Проверьте текущее назначение.');
+    if (staffCurrent(card)) void loadMine(card.scope);
+  });
+  staffCancel.addEventListener('click', () => {
+    if (!staffCurrent(staffCard) || staffCard.busy) return;
+    staffCard.confirm = false;
+    renderStaff(staffCard);
+  });
+
   function sync() {
     const id = identity();
     if (!id || id.key !== scope?.key || id.canManage !== scope?.canManage) {
       clearMine();
       clearConfig();
+      setStaffCard(null);
       scope = id ? { ...id } : null;
       if (scope) {
         void loadMine(scope);
@@ -263,5 +351,5 @@ export function createInventoryLowStock({ apiCall, identity, isInventoryOpen, op
   };
   document.addEventListener('visibilitychange', refreshVisible);
   window.setInterval(refreshVisible, 45000);
-  return { sync, openInventory: () => { sync(); void loadConfig(); } };
+  return { sync, setStaffCard, openInventory: () => { sync(); void loadConfig(); } };
 }

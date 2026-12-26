@@ -256,6 +256,7 @@ body.guest .auth-card { margin: 32px auto 0; }
   box-shadow: var(--ring-danger);
 }
 .low-stock-card { margin-bottom: 12px; min-width: 0; overflow-wrap: anywhere; }
+#mcWarehouse { margin-top: 16px; }
 #lowStockCabinet { margin-top: 12px; }
 .low-stock-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .low-stock-note { margin: 0; color: var(--text-dim); font-size: 13px; }

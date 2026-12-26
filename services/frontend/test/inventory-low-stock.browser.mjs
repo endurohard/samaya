@@ -28,7 +28,7 @@ function writeSession({ account, generation }) {
   localStorage.setItem('user', JSON.stringify({ id: account.id, role: account.role, full_name: 'Фикстура' }));
   localStorage.setItem('access_token', account.token);
 }
-async function fixture(t, account, hash, handle, { width = 1280, suppressSessionEvents = false } = {}) {
+async function fixture(t, account, hash, handle, { width = 1280, suppressSessionEvents = false, staff = [] } = {}) {
   const context = await browser.newContext({ viewport: { width, height: 900 }, hasTouch: width < 400 });
   t.after(() => context.close());
   const page = await context.newPage();
@@ -43,6 +43,11 @@ async function fixture(t, account, hash, handle, { width = 1280, suppressSession
     if (url.pathname.startsWith(api)) {
       const who = Object.keys(accounts).find(key => `Bearer ${accounts[key].token}` === request.headers().authorization);
       return handle(url.pathname.slice(api.length), request, route, who);
+    }
+    if (url.pathname === '/api/salons/masters') return route.fulfill({ json: { items: staff } });
+    if (url.pathname.startsWith('/api/salons/masters/')) {
+      const person = staff.find(m => url.pathname === `/api/salons/masters/${m.id}`);
+      if (person) return route.fulfill({ json: person });
     }
     if (url.pathname.startsWith('/api/')) return route.fulfill({ json: { items: [] } });
     const file = url.pathname === '/' || url.pathname === '/session-writer' ? 'index.html' : url.pathname.slice(1);
@@ -66,6 +71,73 @@ async function fixture(t, account, hash, handle, { width = 1280, suppressSession
 
 const heading = 'Критические остатки';
 const unassigned = { assigned: false, items: [], telegram_connected: false };
+
+test('Карточка сотрудника меняет штатное назначение, не сохраняя поля профиля', async t => {
+  const staff = [recipient, other, null].map((id, i) => ({ id: fixtureVersion(i+40), user_id: id, is_active:true,
+    first_name:`Сотрудник ${i+1}`, display_name:`Сотрудник ${i+1}`, position:'Администратор' }));
+  let assigned = other, version = fixtureVersion(20);
+  const writes = [];
+  const { page } = await fixture(t, accounts.manager, 'masters', (path, req, route) => {
+    if (path === 'mine') return route.fulfill({ json: unassigned });
+    if (req.method() === 'PUT') {
+      const data = req.postDataJSON();
+      writes.push(data);
+      assert.equal(data.expected_assignment_id, version);
+      assigned = data.user_id; version = fixtureVersion(20+writes.length);
+    }
+    return route.fulfill({ json:{ user_id:assigned, assignment_id:version, employee_options:people, telegram_connected:assigned===recipient } });
+  }, { staff });
+  const modal = page.locator('#mcModal');
+  const warehouse = modal.locator('#mcWarehouse');
+  await page.locator('#mastersList').getByText('Сотрудник 1',{exact:true}).click();
+  await warehouse.getByText('Другой сотрудник',{exact:false}).waitFor();
+  await modal.getByLabel('Имя *').fill('Черновик');
+  await warehouse.getByRole('button',{name:'Назначить ответственным'}).click();
+  assert.equal(writes.length,0);
+  await warehouse.getByRole('button',{name:'Подтвердить замену'}).click();
+  await warehouse.getByText('Telegram подключён',{exact:false}).waitFor();
+  assert.equal(await modal.getByLabel('Имя *').inputValue(),'Черновик');
+  await warehouse.getByRole('button',{name:'Снять назначение'}).click();
+  await warehouse.getByText('Ответственный не назначен',{exact:false}).waitFor();
+  assert.deepEqual(writes,[{ user_id:recipient, expected_assignment_id:fixtureVersion(20) },{ user_id:null, expected_assignment_id:fixtureVersion(21) }]);
+  await modal.getByRole('button',{name:'Закрыть',exact:true}).click();
+  await modal.getByRole('button',{name:'Не сохранять и закрыть'}).click();
+  await page.locator('#mastersList').getByText('Сотрудник 3',{exact:true}).click();
+  await warehouse.getByText('Сначала привяжите учётную запись',{exact:false}).waitFor();
+  assert.equal(await warehouse.getByRole('button',{name:'Назначить ответственным'}).isVisible(),false);
+  const { page: readerPage } = await fixture(t, accounts.reader, 'masters', (path, req, route) => {
+    assert.equal(path, 'mine', 'Сотрудник без управления не запрашивает настройку');
+    return route.fulfill({ json: unassigned });
+  }, { staff });
+  await readerPage.locator('#mastersList').getByText('Сотрудник 1',{exact:true}).click();
+  await readerPage.locator('#mcModal').waitFor();
+  assert.equal(await readerPage.locator('#mcWarehouse').isVisible(),false);
+});
+
+test('Карточка не повторяет старое назначение после 409 и следующая запись берёт новую версию', async t => {
+  const person = { id: fixtureVersion(40), user_id: recipient, is_active:true, display_name:'Карточка сотрудника' };
+  let conflict = false;
+  const writes = [];
+  const { page } = await fixture(t, accounts.manager, 'masters', (path, req, route) => {
+    if (path === 'mine') return route.fulfill({ json: unassigned });
+    if (req.method() === 'PUT') {
+      writes.push(req.postDataJSON());
+      if (!conflict) { conflict=true; return route.fulfill({status:409,json:{code:'ASSIGNMENT_CHANGED'}}); }
+    }
+    return route.fulfill({ json:{ user_id:writes.length===2?recipient:conflict?other:null,
+      assignment_id:conflict?fixtureVersion(30+writes.length):null, employee_options:people,telegram_connected:false } });
+  }, { staff:[person], width:393 });
+  await page.locator('#mastersList').getByText(person.display_name,{exact:true}).tap();
+  const panel = page.locator('#mcWarehouse');
+  const assign = panel.getByRole('button',{name:'Назначить ответственным'});
+  await assign.tap();
+  await panel.getByText('Ответственный изменился.',{exact:false}).waitFor();
+  assert.deepEqual(writes,[{user_id:recipient,expected_assignment_id:null}]);
+  await assign.tap();
+  await panel.getByRole('button',{name:'Подтвердить замену'}).tap();
+  await panel.getByRole('button',{name:'Снять назначение'}).waitFor();
+  assert.deepEqual(writes[1],{user_id:recipient,expected_assignment_id:fixtureVersion(31)});
+});
 
 test('Менеджер назначает, меняет и снимает ответственного без Telegram ID', async t => {
   let selected = null;

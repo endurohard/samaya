@@ -14203,8 +14203,10 @@ function waAttachChatToClient(phoneDigits, row) {
   async function openMasterCard(masterId) {
     if (mcProfileSaving) return;
     const generation = ++mcCardGeneration;
-    const r = await apiCall('GET', `/api/salons/masters/${masterId}`);
-    if (generation !== mcCardGeneration || (r.ok && r.data?.id !== masterId)) return;
+    const session = store.session;
+    inventoryLowStock.setStaffCard(null);
+    const r = await apiCall('GET', `/api/salons/masters/${masterId}`, null, session);
+    if (session !== store.session || generation !== mcCardGeneration || (r.ok && r.data?.id !== masterId)) return;
     if (!r.ok) { toast('Не удалось загрузить сотрудника: ' + (r.data?.error || r.status)); return; }
     mcCurrentMaster = r.data;
     document.getElementById('mcBackdrop').hidden = false;
@@ -14231,6 +14233,7 @@ function waAttachChatToClient(phoneDigits, row) {
     document.getElementById('mcModal').hidden = true;
     ++mcCardGeneration;
     mcCurrentMaster = null;
+    inventoryLowStock.setStaffCard(null);
     mcProfileClean = '';
     document.getElementById('mcProfileDiscard').hidden = true;
     const errEl = document.getElementById('mcProfileError');
@@ -14240,6 +14243,7 @@ function waAttachChatToClient(phoneDigits, row) {
   function mcRenderHead() {
     if (!mcCurrentMaster) return;
     const m = mcCurrentMaster;
+    inventoryLowStock.setStaffCard({ generation: mcCardGeneration, userId: m.user_id, active: m.is_active });
     const name = m.display_name || `${m.last_name || ''} ${m.first_name || ''}`.trim() || '—';
     const initials = (name[0] || '?').toUpperCase();
     const headAv = document.getElementById('mcHeadAvatar');
@@ -14412,6 +14416,7 @@ function waAttachChatToClient(phoneDigits, row) {
         return;
       }
       mcCurrentMaster.user_id = newUserId;
+      mcRenderHead();
       toast('Доступ создан — сотрудник может войти');
       await loadMasters({ force: true });
       void mcLoadAccess();
