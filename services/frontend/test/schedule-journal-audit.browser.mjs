@@ -10,7 +10,7 @@ async function scenario(view, check, { failed = false, timezone = 'Europe/Moscow
   const errors = [], writes = [];
   page.on('pageerror', e => errors.push(e.message));
   const masters = ['Смена', 'Выходной', 'Без смены', 'Без часов'].map((display_name, i) => ({
-    id: `m${i}`, display_name, is_active: true, provides_services: true, work_cities: i === 2 ? ['Каспийск'] : ['Москва', 'Каспийск'],
+    id: `m${i}`, display_name, is_active: true, provides_services: true, work_cities: i === 2 ? ['Каспийск'] : i === 3 ? null : ['Москва', 'Каспийск'],
   }));
   const date = dst ? '2026-10-25' : '2026-03-15';
   const shift = { work_date: date, city: 'Каспийск', start_time: dst ? '02:30:00' : midnight ? '21:00:00' : '10:00:00', end_time: dst ? '04:00:00' : midnight ? '23:59:00' : '18:00:00', is_day_off: false };
@@ -245,5 +245,21 @@ test('График: город скрывает сотрудников друг�
   await page.locator('#schMasterFilterTrigger').click();
   await page.selectOption('#schCity', 'Каспийск');
   await onlyKaspiysk.waitFor({state:'attached'});
+  assert.deepEqual(writes, []);
+}));
+
+test('Журнал: город фильтрует сотрудников по карточке и не показывает часы чужой смены', () => scenario('journal', async ({page,writes}) => {
+  const headers = page.locator('.cal-master-name');
+  await headers.getByText('Без смены', {exact:true}).waitFor();
+  await page.selectOption('#journalCity','Москва');
+  assert.deepEqual(await headers.allTextContents(), ['Смена','Выходной']);
+  await page.locator('.cal-master-head').filter({has:page.locator('.cal-master-name').filter({hasText:/^Смена$/})}).getByText('Нет смены в Москве',{exact:true}).waitFor();
+  await page.locator('#jrnMasterFilterTrigger').click();
+  assert.equal(await page.locator('#jrnMfGroups [data-jmaster-cb="m2"], #jrnMfGroups [data-jmaster-cb="m3"]').count(),0);
+  await page.selectOption('#journalCity','Каспийск');
+  assert.deepEqual(await headers.allTextContents(), ['Смена','Выходной','Без смены']);
+  await page.locator('.cal-master-hours').getByText('10:00–18:00 · Каспийск',{exact:true}).waitFor();
+  await page.selectOption('#journalCity','');
+  assert.equal(await headers.count(),4);
   assert.deepEqual(writes, []);
 }));

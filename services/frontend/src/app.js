@@ -1413,6 +1413,11 @@ import {
     return m.is_active && m.provides_services !== false && positionShowsInJournal(m.position);
   }
 
+  function isJournalCityMaster(master) {
+    // Место конкретной смены не заменяет список городов из карточки сотрудника.
+    return isJournalMaster(master) && (!journalCity || (Array.isArray(master.work_cities) && master.work_cities.includes(journalCity)));
+  }
+
   // Базовые должности плюс всё, что уже заведено в компании: список открытый,
   // и введённая однажды «Ассистент» должна подсказываться в следующий раз.
   const BASE_POSITIONS = [
@@ -2132,7 +2137,7 @@ import {
       await loadMasters();
       if (request !== journalLoad) return;
       if (!canViewBookingSchedule()) { renderJournal(); return; }
-      const results = await Promise.all(cachedMasters.filter(isJournalMaster).map(async master => {
+      const results = await Promise.all(cachedMasters.filter(isJournalCityMaster).map(async master => {
         const result = await apiCall('GET', `/api/salons/schedule/${encodeURIComponent(master.id)}?${query}`);
         return [master.id, result.ok && Array.isArray(result.data?.items)
           ? new Map(result.data.items.map(row => [row.work_date, row])) : null];
@@ -2276,7 +2281,7 @@ import {
     if (els.filterMaster) {
       const cur = journalFilters.master_id;
       els.filterMaster.innerHTML = '<option value="">Все</option>' +
-        cachedMasters.filter(isJournalMaster)
+        cachedMasters.filter(isJournalCityMaster)
           .map((m) => `<option value="${m.id}">${escapeHtml(m.display_name)}</option>`).join('');
       els.filterMaster.value = cur;
     }
@@ -2332,7 +2337,7 @@ import {
 
   function renderCalendar() {
     if (!els.journalCalendar) return;
-    const masters = cachedMasters.filter((m) => isJournalMaster(m)
+    const masters = cachedMasters.filter((m) => isJournalCityMaster(m)
       && (!jrnSelectedMasters || jrnSelectedMasters.has(m.id)));
     if (masters.length === 0) {
       els.journalCalendar.innerHTML = `
@@ -2342,8 +2347,8 @@ import {
               <path d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM4 21v-1a7 7 0 0114 0v1" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
           </div>
-          <div class="cal-empty-title">Нет ни одного сотрудника</div>
-          <div class="cal-empty-desc">Чтобы журнал стал похож на DIKIDI, добавьте хотя бы одного сотрудника и его расписание.</div>
+          <div class="cal-empty-title">${journalCity ? 'Нет выбранных сотрудников для этого города' : 'Нет выбранных сотрудников'}</div>
+          <div class="cal-empty-desc">${journalCity ? 'Проверьте рабочие города в карточках сотрудников или выберите «Все города».' : 'Проверьте настройки сотрудников и фильтр журнала.'}</div>
           <div class="cal-empty-actions">
             <a href="#masters" class="btn-primary btn-sm" data-empty-go="masters">Перейти в «Сотрудники»</a>
             <a href="#schedule" class="btn-secondary btn-sm" data-empty-go="schedule">Открыть «График работы»</a>
@@ -2400,8 +2405,10 @@ import {
       head.className = 'cal-master-head';
       head.style.gridRow = '1'; head.style.gridColumn = String(i + 2);
       const rows = journalShiftRows.get(m.id);
+      const shift = rows?.get(dayISO);
       const summary = !canViewBookingSchedule() ? 'Нет доступа к графику'
-        : journalShiftRows.has(m.id) ? rows ? shiftSummary(rows.get(dayISO)) : 'Не удалось загрузить смену'
+        : journalShiftRows.has(m.id) ? !rows ? 'Не удалось загрузить смену'
+          : journalCity && shift?.city !== journalCity ? `Нет смены в ${journalCity === 'Москва' ? 'Москве' : 'Каспийске'}` : shiftSummary(shift)
         : 'Загружаем смену…';
       head.title = summary;
       const initials = (m.display_name || '?').split(' ').map((p) => p[0]).filter(Boolean).slice(0, 2).join('').toUpperCase();
@@ -2969,6 +2976,9 @@ import {
   });
   document.getElementById('journalCity')?.addEventListener('change', (event) => {
     journalCity = event.target.value;
+    jrnSelectedMasters = null;
+    journalFilters.master_id = '';
+    populateJournalFilters();
     void loadBookings();
   });
   document.getElementById('journalSort')?.addEventListener('change', (event) => {
@@ -7293,7 +7303,7 @@ import {
   // ===== Journal master filter (DIKIDI-style dropdown с группировкой) =====
   function jrnGroupMasters() {
     const groups = new Map();
-    cachedMasters.filter(isJournalMaster).forEach((m) => {
+    cachedMasters.filter(isJournalCityMaster).forEach((m) => {
       // Группируем по должности из справочника: specialization заполняют
       // редко, и весь список сваливался в одну кучу «Другие».
       const role = (m.position || '').trim() || (m.specialization || '').trim() || 'Без должности';
@@ -7310,7 +7320,7 @@ import {
     const triggerCount = document.getElementById('jrnMastersCount');
     if (!root) return;
     const groups = jrnGroupMasters();
-    const total = cachedMasters.filter(isJournalMaster).length;
+    const total = cachedMasters.filter(isJournalCityMaster).length;
     const selectedCount = jrnSelectedMasters ? jrnSelectedMasters.size : total;
 
     if (allCb) allCb.checked = !jrnSelectedMasters || jrnSelectedMasters.size === total;
@@ -7357,7 +7367,7 @@ import {
     root.querySelectorAll('[data-jmaster-cb]').forEach((cb) => {
       cb.addEventListener('change', () => {
         const id = cb.dataset.jmasterCb;
-        const all = cachedMasters.filter(isJournalMaster);
+        const all = cachedMasters.filter(isJournalCityMaster);
         if (jrnSelectedMasters === null) jrnSelectedMasters = new Set(all.map((m) => m.id));
         if (cb.checked) jrnSelectedMasters.add(id); else jrnSelectedMasters.delete(id);
         if (jrnSelectedMasters.size === all.length) jrnSelectedMasters = null;
@@ -7369,7 +7379,7 @@ import {
       cb.addEventListener('change', () => {
         const role = cb.dataset.jgrpCb;
         const groupMasters = (jrnGroupMasters().get(role) || []).map((m) => m.id);
-        const all = cachedMasters.filter(isJournalMaster);
+        const all = cachedMasters.filter(isJournalCityMaster);
         if (jrnSelectedMasters === null) jrnSelectedMasters = new Set(all.map((m) => m.id));
         if (cb.checked) groupMasters.forEach((id) => jrnSelectedMasters.add(id));
         else groupMasters.forEach((id) => jrnSelectedMasters.delete(id));
